@@ -1,0 +1,454 @@
+//! Whether the host has a free block of memory for an open of the card, as `gaudium_decisions::host_preflight` reads
+//! it from the texts of `/proc/self/status` and `/proc/buddyinfo`, and that the answer only ever warns.
+//!
+//! Nothing here says that an open will succeed or fail. The texts are a moment of the past: the kernel can make a
+//! block free when the driver asks, and somebody else can take the last one. "No free block" says that every count
+//! that was read is 0, and "not known" that a text was not understood.
+//!
+//! What the contracts leave open, and `gaudium/decisions/tests/rattle/free_blocks.rs` tests in both languages (#1217):
+//! - that a node's blocks are the sum of the counts on its line (`counts`), and that no line that counts is left out;
+//! - that a node's number and the ranges are those the text has at their places (`number` and `part` are proved for the
+//!   piece of text they get, not which piece that is);
+//! - what the texts mean: that the kernel wrote them so, and that the driver allocates from zone Normal.
+#![dialect(Rust)]
+
+use super::admission::sat_add;
+
+ghost { from native.List use drop, get_elem?, take };
+ghost { from Rattle.core.specs.Numbers.Decimal use ReadsAs };
+
+/// What the driver allocates in one piece each time the card opens.
+pub(crate) const BLOCK: u64 = 2 << 20;
+/// The answer for a number that is no page size.
+pub(crate) const NO_ORDER: u32 = 255;
+
+const LIST: [u8; 18] = *b"Mems_allowed_list:";
+const NODE: [u8; 4] = *b"Node";
+const ZONE: [u8; 4] = *b"zone";
+const NORMAL: [u8; 6] = *b"Normal";
+
+/// The first order of the kernel's free lists whose blocks hold `BLOCK` bytes, for pages of `page` bytes.
+pub(crate) fn order_of(page: u64) -> u32
+    ensures an_order_or_none { (result ≤ 21) ⊎ (result ≡ 255) }
+    ensures holds_a_block { result ≤ 21 → 2097152 ≤ page * 2 ^ result }
+    ensures holds_no_more { 0 < result → result ≤ 21 → page * 2 ^ result ≡ 2097152 }
+    ensures no_smaller_order { result ≤ 21 → (less : ℕ) → less < result → page * 2 ^ less < 2097152 }
+    ensures only_no_size { result ≡ 255 → (order : ℕ) → page * 2 ^ order ≢ 2097152 }
+{
+    if page == 0 {
+        return NO_ORDER;
+    }
+    let mut size = page;
+    let mut order = 0u32;
+    while size < BLOCK {
+        size = size * 2;
+        order += 1;
+    }
+    if order > 0 && size != BLOCK { NO_ORDER } else { order }
+}
+
+/// Whether `word` stands in `text` from `at` on.
+pub(crate) fn stands_at(text: &[u8], at: usize, word: &[u8]) -> bool
+    ensures inside { result ≡ true → at + length word.now ≤ length text.now }
+    ensures each { result ≡ true → (i : ℕ) → i < length word.now → get_elem? text.now (at + i) ≡ get_elem? word.now i }
+    ensures no_other {
+        result ≡ false → at + length word.now ≤ length text.now →
+        ((i : ℕ) → i < length word.now → get_elem? text.now (at + i) ≡ get_elem? word.now i) → ⊥
+    }
+{
+    if at > text.len() || text.len() - at < word.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < word.len() {
+        if text[at + i] != word[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_space(byte: u8) -> bool
+    ensures space { result ≡ true → (byte ≡ 32) ⊎ (byte ≡ 9) }
+    ensures none { result ≡ false → (byte ≢ 32) × (byte ≢ 9) }
+{
+    byte == b' ' || byte == b'\t'
+}
+
+/// A word of a line: `start..end`, empty at the end of the line.
+#[derive(Clone, Copy)]
+pub struct Word {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// The first word of `text[from..end]`.
+fn word(text: &[u8], from: usize, end: usize) -> Word
+    requires { (from ≤ end) × (end ≤ length text.now) }
+    ensures inside { (from ≤ result.start) × (result.start ≤ result.end) × (result.end ≤ end) }
+    ensures spaces_before {
+        (at : ℕ) → (byte : ℕ) → from ≤ at → at < result.start → get_elem? text.now at ≡ Some byte → (byte ≡ 32) ⊎ (byte ≡ 9)
+    }
+    ensures no_space_in_it {
+        (at : ℕ) → (byte : ℕ) → result.start ≤ at → at < result.end → get_elem? text.now at ≡ Some byte → (byte ≢ 32) × (byte ≢ 9)
+    }
+    ensures empty_only_at_the_end { result.start ≡ result.end → result.end ≡ end }
+{
+    let mut start = from;
+    while start < end && is_space(text[start]) {
+        start += 1;
+    }
+    let mut stop = start;
+    while stop < end && !is_space(text[stop]) {
+        stop += 1;
+    }
+    Word { start, end: stop }
+}
+
+/// The first place of `byte` in `text[from..end]`, or `end`.
+fn find(text: &[u8], from: usize, end: usize, byte: u8) -> usize
+    requires { (from ≤ end) × (end ≤ length text.now) }
+    ensures inside { (from ≤ result) × (result ≤ end) }
+    ensures there { result < end → get_elem? text.now result ≡ Some byte }
+    ensures first { (at : ℕ) → from ≤ at → at < result → get_elem? text.now at ≢ Some byte }
+{
+    let mut at = from;
+    while at < end && text[at] != byte {
+        at += 1;
+    }
+    at
+}
+
+#[derive(Clone, Copy)]
+pub struct Number {
+    pub(crate) found: bool,
+    pub(crate) value: u64,
+}
+
+/// The decimal number that `text` is, if it is one that 64 bits hold.
+pub(crate) fn number(text: &[u8]) -> Number
+    ensures read { result.found ≡ true → ReadsAs text.now result.value }
+    ensures refused { result.found ≡ false → (n : ℕ) → ReadsAs text.now n → 18446744073709551615 < n }
+{
+    let Ok(text) = std::str::from_utf8(text) else { return Number { found: false, value: 0 } };
+    match text.parse::<u64>() {
+        Ok(value) => Number { found: true, value },
+        Err(_) => Number { found: false, value: 0 },
+    }
+}
+
+/// Memory nodes `first..=last`, a part of the kernel's list.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Range {
+    pub(crate) first: u64,
+    pub(crate) last: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Part {
+    pub(crate) found: bool,
+    pub(crate) range: Range,
+}
+
+const NO_PART: Part = Part { found: false, range: Range { first: 0, last: 0 } };
+
+/// The nodes that a part of the list names: `3` or `0-1`.
+pub(crate) fn part(text: &[u8]) -> Part
+    ensures one {
+        result.found ≡ true → ((at : ℕ) → get_elem? text.now at ≢ Some 45) →
+        ReadsAs text.now result.range.first × (result.range.last ≡ result.range.first)
+    }
+    ensures several {
+        result.found ≡ true → (dash : ℕ) → get_elem? text.now dash ≡ Some 45 → ((at : ℕ) → at < dash → get_elem? text.now at ≢ Some 45) →
+        ReadsAs (take dash text.now) result.range.first × ReadsAs (drop (dash + 1) text.now) result.range.last
+    }
+{
+    let dash = find(text, 0, text.len(), b'-');
+    if dash == text.len() {
+        let one = number(text);
+        if !one.found {
+            return NO_PART;
+        }
+        return Part { found: true, range: Range { first: one.value, last: one.value } };
+    }
+    let first = number(&text[..dash]);
+    let last = number(&text[dash + 1..]);
+    if !first.found || !last.found {
+        return NO_PART;
+    }
+    Part { found: true, range: Range { first: first.value, last: last.value } }
+}
+
+// What a text says.
+/// The text was understood.
+pub(crate) const KNOWN: u8 = 0;
+/// `status` has no such line: a kernel without cpusets, which allows every node.
+pub(crate) const EVERY: u8 = 1;
+/// A line is not as the kernel writes it.
+pub(crate) const BAD: u8 = 2;
+
+/// What became of a text, and how many entries were written for it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Read {
+    pub(crate) code: u8,
+    pub(crate) count: usize,
+}
+
+/// The parts of the list `text[from..end]`, in their order.
+// TODO(proof #1217): each range is the answer of `part` for its own piece between two commas.
+fn list(text: &[u8], from: usize, end: usize, out: &mut [Range]) -> Read
+    requires { (from ≤ end) × (end ≤ length text.now) }
+    ensures as_many { length out.new ≡ length out.old }
+    ensures code { (result.code ≡ 0) ⊎ (result.code ≡ 2) }
+    ensures room { result.count ≤ length out.new }
+    ensures at_least_one { result.code ≡ 0 → 0 < result.count }
+    ensures none_of_a_bad_one { result.code ≡ 2 → result.count ≡ 0 }
+{
+    let mut at = from;
+    let mut count = 0;
+    loop {
+        let comma = find(text, at, end, b',');
+        let one = part(&text[at..comma]);
+        if !one.found || count >= out.len() {
+            return Read { code: BAD, count: 0 };
+        }
+        out[count] = one.range;
+        count += 1;
+        if comma == end {
+            return Read { code: KNOWN, count };
+        }
+        at = comma + 1;
+    }
+}
+
+/// The memory nodes that a process may use, from its `/proc/self/status`. `out` needs room for one more range than the
+/// text has commas.
+pub(crate) fn allowed(status: &[u8], out: &mut [Range]) -> Read
+    ensures as_many { length out.new ≡ length out.old }
+    ensures code { result.code ≤ 2 }
+    ensures room { result.count ≤ length out.new }
+    ensures at_least_one { result.code ≡ 0 → 0 < result.count }
+    ensures none_otherwise { 0 < result.code → result.count ≡ 0 }
+    ensures every_node_only_without_a_list {
+        result.code ≡ 1 → (at : ℕ) → ((at ≡ 0) ⊎ ((0 < at) × (get_elem? status.now (at - 1) ≡ Some 10))) →
+        at + 18 ≤ length status.now →
+        ((i : ℕ) → i < 18 → get_elem? status.now (at + i) ≡ get_elem? types.hostmem-free_blocks-LIST i) → ⊥
+    }
+{
+    let mut at = 0;
+    while at < status.len() {
+        let end = find(status, at, status.len(), b'\n');
+        if stands_at(status, at, &LIST) {
+            // (the text has its 18 bytes, and none of them ends a line)
+            let names = word(status, at + LIST.len(), end);
+            if word(status, names.end, end).start != end {
+                return Read { code: BAD, count: 0 };
+            }
+            return list(status, names.start, names.end, out);
+        }
+        at = if end < status.len() { end + 1 } else { end };
+    }
+    Read { code: EVERY, count: 0 }
+}
+
+/// The first of the `ranges` with `node`, or their number.
+pub(crate) fn range_with(ranges: &[Range], node: u64) -> usize
+    ensures inside { result ≤ length ranges.now }
+    ensures has_it { (r : _) → get_elem? ranges.now result ≡ Some r → (r.first ≤ node) × (node ≤ r.last) }
+    ensures none { result ≡ length ranges.now → (i : ℕ) → (r : _) → get_elem? ranges.now i ≡ Some r → (node < r.first) ⊎ (r.last < node) }
+{
+    let mut i = 0;
+    while i < ranges.len() {
+        if ranges[i].first <= node && node <= ranges[i].last {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// One count of a line, added to those before it if its blocks are large enough.
+pub(crate) fn with_count(blocks: u64, at: u32, order: u32, count: u64) -> u64
+    ensures small_blocks_do_not_count { at < order → result ≡ blocks }
+    ensures large_blocks_count { order ≤ at → (count ≤ result) × (blocks ≤ result) }
+    ensures zero_only_of_zeros { order ≤ at → result ≡ 0 → (count ≡ 0) × (blocks ≡ 0) }
+    ensures zeros_are_zero { blocks ≡ 0 → count ≡ 0 → result ≡ 0 }
+{
+    if at < order { blocks } else { sat_add(blocks, count) }
+}
+
+#[derive(Clone, Copy)]
+pub struct Counts {
+    pub(crate) found: bool,
+    pub(crate) blocks: u64,
+}
+
+/// The blocks of `order` and up in `text[from..end]`, the counts of each order from 0.
+// TODO(proof #1217): the sum over the words from `order` on, each read by `number`.
+fn counts(text: &[u8], from: usize, end: usize, order: u32) -> Counts
+    requires { (from ≤ end) × (end ≤ length text.now) }
+{
+    let mut at = from;
+    let mut seen = 0u32;
+    let mut blocks = 0u64;
+    loop {
+        let next = word(text, at, end);
+        if next.start == next.end {
+            return Counts { found: seen > order, blocks };
+        }
+        let count = number(&text[next.start..next.end]);
+        if !count.found || seen == u32::MAX {
+            return Counts { found: false, blocks: 0 };
+        }
+        blocks = with_count(blocks, seen, order, count.value);
+        seen += 1;
+        at = next.end;
+    }
+}
+
+/// A line of `buddyinfo`: its node, and where the name of its zone begins.
+#[derive(Clone, Copy)]
+pub struct Line {
+    pub(crate) found: bool,
+    pub(crate) node: u64,
+    pub(crate) zone: Word,
+}
+
+const NO_LINE: Line = Line { found: false, node: 0, zone: Word { start: 0, end: 0 } };
+
+/// The head of the line `text[from..end]`: `Node 0, zone   Normal`.
+// TODO(proof #1217): `node` is the number between `Node` and the comma.
+fn line(text: &[u8], from: usize, end: usize) -> Line
+    requires { (from ≤ end) × (end ≤ length text.now) }
+    ensures inside { result.found ≡ true → (from ≤ result.zone.start) × (result.zone.start < result.zone.end) × (result.zone.end ≤ end) }
+{
+    let head = word(text, from, end);
+    let node = word(text, head.end, end);
+    let zone = word(text, node.end, end);
+    let name = word(text, zone.end, end);
+    if head.start != from || !is_word(text, head, &NODE) || !is_word(text, zone, &ZONE) || name.start == name.end || node.start == node.end {
+        return NO_LINE;
+    }
+    if text[node.end - 1] != b',' {
+        return NO_LINE;
+    }
+    let index = number(&text[node.start..node.end - 1]);
+    if !index.found {
+        return NO_LINE;
+    }
+    Line { found: true, node: index.value, zone: name }
+}
+
+/// Whether a word is `name`, all of it.
+fn is_word(text: &[u8], at: Word, name: &[u8]) -> bool
+    requires { (at.start ≤ at.end) × (at.end ≤ length text.now) }
+    ensures long { result ≡ true → at.start + length name.now ≡ at.end }
+    ensures each { result ≡ true → (i : ℕ) → i < length name.now → get_elem? text.now (at.start + i) ≡ get_elem? name.now i }
+    ensures no_other {
+        result ≡ false → at.start + length name.now ≡ at.end →
+        ((i : ℕ) → i < length name.now → get_elem? text.now (at.start + i) ≡ get_elem? name.now i) → ⊥
+    }
+{
+    at.end - at.start == name.len() && stands_at(text, at.start, name)
+}
+
+/// A memory node with its free blocks. `zone` is where the text says `Normal`, and `range` the part of the list that
+/// allows the node.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Node {
+    pub(crate) node: u64,
+    pub(crate) blocks: u64,
+    pub(crate) zone: usize,
+    pub(crate) range: usize,
+}
+
+/// The nodes of `buddyinfo` whose free blocks an open can use: zone `Normal` alone, on the nodes that `ranges` allows
+/// (`every`: on all). `out` needs room for one more node than the text has ends of lines.
+///
+/// A text without `Normal`, as one that lists `DMA32` alone, gives none, and so does one whose nodes are not allowed.
+pub(crate) fn nodes(text: &[u8], every: bool, ranges: &[Range], order: u32, out: &mut [Node]) -> Read
+    ensures as_many { length out.new ≡ length out.old }
+    ensures code { (result.code ≡ 0) ⊎ (result.code ≡ 2) }
+    ensures room { result.count ≤ length out.new }
+    ensures none_of_a_bad_one { result.code ≡ 2 → result.count ≡ 0 }
+    ensures zone_normal {
+        (at : ℕ) → (node : _) → at < result.count → get_elem? out.new at ≡ Some node →
+        (i : ℕ) → i < 6 → get_elem? text.now (node.zone + i) ≡ get_elem? types.hostmem-free_blocks-NORMAL i
+    }
+    ensures on_an_allowed_node {
+        (at : ℕ) → (node : _) → at < result.count → get_elem? out.new at ≡ Some node → every ≡ false →
+        (node.range < length ranges.now) × ((r : _) → get_elem? ranges.now node.range ≡ Some r → (r.first ≤ node.node) × (node.node ≤ r.last))
+    }
+    ensures no_normal_none {
+        ((zone : ℕ) → ((i : ℕ) → i < 6 → get_elem? text.now (zone + i) ≡ get_elem? types.hostmem-free_blocks-NORMAL i) → ⊥) →
+        result.count ≡ 0
+    }
+    ensures none_allowed_none { every ≡ false → length ranges.now ≡ 0 → result.count ≡ 0 }
+{
+    let mut at = 0;
+    let mut count = 0;
+    while at < text.len() {
+        let end = find(text, at, text.len(), b'\n');
+        let line = line(text, at, end);
+        if !line.found {
+            return Read { code: BAD, count: 0 };
+        }
+        let range = range_with(ranges, line.node);
+        if is_word(text, line.zone, &NORMAL) && (every || range < ranges.len()) {
+            let large = counts(text, line.zone.end, end, order);
+            if !large.found || count >= out.len() {
+                return Read { code: BAD, count: 0 };
+            }
+            out[count] = Node { node: line.node, blocks: large.blocks, zone: line.zone.start, range };
+            count += 1;
+        }
+        at = if end < text.len() { end + 1 } else { end };
+    }
+    Read { code: KNOWN, count }
+}
+
+/// The free blocks of all nodes together, as many as 64 bits hold.
+pub(crate) fn total(nodes: &[Node]) -> u64
+    ensures zero_only_of_zeros { result ≡ 0 → (at : ℕ) → (node : _) → get_elem? nodes.now at ≡ Some node → node.blocks ≡ 0 }
+    ensures zeros_are_zero { ((at : ℕ) → (node : _) → get_elem? nodes.now at ≡ Some node → node.blocks ≡ 0) → result ≡ 0 }
+{
+    let mut sum = 0u64;
+    let mut i = 0;
+    while i < nodes.len() {
+        sum = sat_add(sum, nodes[i].blocks);
+        i += 1;
+    }
+    sum
+}
+
+// What the counts say, in the order of `HpBlocksVerdict`.
+pub(crate) const FREE: u8 = 0;
+pub(crate) const NONE: u8 = 1;
+pub(crate) const UNKNOWN: u8 = 2;
+
+/// What `free` blocks say, `known` or not.
+pub(crate) fn check(known: bool, free: u64) -> u8
+    ensures unknown { (known ≡ false → result ≡ 2) × (result ≡ 2 → known ≡ false) }
+    ensures none { (known ≡ true → free ≡ 0 → result ≡ 1) × (result ≡ 1 → (known ≡ true) × (free ≡ 0)) }
+    ensures some { (known ≡ true → 0 < free → result ≡ 0) × (result ≡ 0 → (known ≡ true) × (0 < free)) }
+{
+    if !known { UNKNOWN } else if free == 0 { NONE } else { FREE }
+}
+
+// What the checks before an open say together, in the order of `HpOverall`.
+pub(crate) const PASS: u8 = 0;
+pub(crate) const WARN: u8 = 1;
+pub(crate) const BLOCKED: u8 = 2;
+
+/// The checks together: `block` and `warn` are what the others say, `blocks` is the answer of `check`.
+pub(crate) fn overall(block: bool, warn: bool, blocks: u8) -> u8
+    ensures only_the_others_block { (result ≡ 2 → block ≡ true) × (block ≡ true → result ≡ 2) }
+    ensures none_warns { block ≡ false → blocks ≡ 1 → result ≡ 1 }
+    ensures unknown_changes_nothing { block ≡ false → blocks ≢ 1 → (warn ≡ true → result ≡ 1) × (warn ≡ false → result ≡ 0) }
+{
+    if block { BLOCKED } else if warn || blocks == NONE { WARN } else { PASS }
+}

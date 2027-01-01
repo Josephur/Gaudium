@@ -362,6 +362,10 @@ mod cases {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(levels, ["low", "high", "max"]);
+        // no level "none": it always reasons, and a request to go without is refused
+        assert_eq!(at(&props, &["chat_template_caps", "supports_thinking_off"]).as_bool(), Some(false));
+        let (st, why) = h.chat(",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+        assert_eq!(st, 400, "{why:?}");
         let (st, slots_raw) = h.get("/slots");
         assert_eq!(st, 200, "{slots_raw}");
         let slots = json::parse_json(&slots_raw).unwrap();
@@ -456,7 +460,7 @@ mod cases {
     fn nemochonk_two_aliases_share_checkpoint_but_keep_their_own_load_and_props() {
         use crate::engine::nemochonk::spec::tests::{FLASH_PARAMS, NANO_PARAMS};
         use crate::server::ctx_budget::CtxBudget;
-        use crate::verified::KvDtype::{KvBf16, KvFp8};
+        use crate::decisions::KvDtype::{KvBf16, KvFp8};
 
         for (params, cards) in [(NANO_PARAMS, "01:00.0"), (FLASH_PARAMS, "01:00.0,02:00.0,03:00.0,04:00.0")] {
             let dir = super::checkpoint(params);
@@ -555,7 +559,7 @@ mod cases {
             "nc".into(),
             ModelRunOptions {
                 vision_patches: Some(4096),
-                vision_device: Some(crate::verified::VisDevice::VisHost),
+                vision_device: Some(crate::decisions::VisDevice::VisHost),
                 ..Default::default()
             },
         ));
@@ -575,18 +579,18 @@ mod cases {
         let mut c_bf16 = cfg.clone();
         c_bf16.per_model.push((
             "nc".into(),
-            ModelRunOptions { kv_dtype: Some(crate::verified::KvDtype::KvBf16), ..Default::default() },
+            ModelRunOptions { kv_dtype: Some(crate::decisions::KvDtype::KvBf16), ..Default::default() },
         ));
         direct::prepare(&mut c_bf16, [None, None, None, None, None, Some(&aliases)]).unwrap();
         let mut c_fp8 = cfg.clone();
         c_fp8.per_model.push((
             "nc".into(),
-            ModelRunOptions { kv_dtype: Some(crate::verified::KvDtype::KvFp8), ..Default::default() },
+            ModelRunOptions { kv_dtype: Some(crate::decisions::KvDtype::KvFp8), ..Default::default() },
         ));
         direct::prepare(&mut c_fp8, [None, None, None, None, None, Some(&aliases)]).unwrap();
 
         // Every word of --precision that a Direct NemoChonk load runs is admitted; lossless packed
-        // weights and an FP8 head of the target, which it has not, are refused while the options are read.
+        // weights and an output layer with exact row scales, which it has not, are refused while the options are read.
         {
             use crate::engine::fp8_graph::WeightPrecision as P;
             for word in [P::Auto, P::Bf16, P::HybridMoeFp8, P::Fp8, P::Fp8All] {
@@ -598,11 +602,15 @@ mod cases {
             c.per_model.push(("nc".into(), ModelRunOptions { precision: Some(P::Lbf16), ..Default::default() }));
             let err = direct::prepare(&mut c, [None, None, None, None, None, Some(&aliases)]).unwrap_err();
             assert!(err.contains("--precision lbf16"), "unexpected err: {err}");
-            let mut c = cfg.clone();
-            let lm_head = Some(crate::engine::lm_head::LmHeadPrecision::Fp8);
-            c.per_model.push(("nc".into(), ModelRunOptions { precision: Some(P::Fp8), lm_head, ..Default::default() }));
-            let err = direct::prepare(&mut c, [None, None, None, None, None, Some(&aliases)]).unwrap_err();
-            assert!(err.contains("--lm-head"), "unexpected err: {err}");
+            // (the output layer runs in BF16 or FP8, with one kind of row scales)
+            use crate::engine::lm_head::LmHeadPrecision as Head;
+            for (head, runs) in [(Head::Bf16, true), (Head::Fp8, true), (Head::Fp8Amax, false)] {
+                let mut c = cfg.clone();
+                c.per_model.push(("nc".into(), ModelRunOptions { precision: Some(P::Fp8), lm_head: Some(head), ..Default::default() }));
+                let got = direct::prepare(&mut c, [None, None, None, None, None, Some(&aliases)]);
+                assert_eq!(got.is_ok(), runs, "{head:?}: {got:?}");
+                assert!(got.err().is_none_or(|e| e.contains("--lm-head")), "{head:?}");
+            }
         }
 
         let mut c_mixed = cfg.clone();
@@ -616,14 +624,14 @@ mod cases {
         let mut c_k8v4 = cfg.clone();
         c_k8v4.per_model.push((
             "nc".into(),
-            ModelRunOptions { kv_dtype: Some(crate::verified::KvDtype::KvK8v4), ..Default::default() },
+            ModelRunOptions { kv_dtype: Some(crate::decisions::KvDtype::KvK8v4), ..Default::default() },
         ));
         let err = direct::prepare(&mut c_k8v4, [None, None, None, None, None, Some(&aliases)]).unwrap_err();
         assert!(err.contains("--kv-cache bf16"), "unexpected err: {err}");
 
         // Selectable --indexer-cache fp8 (default) and bf16 admitted pre-open with exact HBM scaling;
         // invalid indexer formats and non-NemoChonk aliases refuse pre-open.
-        for idx in [crate::verified::KvDtype::KvFp8, crate::verified::KvDtype::KvBf16] {
+        for idx in [crate::decisions::KvDtype::KvFp8, crate::decisions::KvDtype::KvBf16] {
             let mut c_idx = cfg.clone();
             c_idx.per_model.push((
                 "nc".into(),
@@ -635,7 +643,7 @@ mod cases {
         c_idx_bad.per_model.push((
             "nc".into(),
             ModelRunOptions {
-                indexer_kv_dtype: Some(crate::verified::KvDtype::KvK8v4),
+                indexer_kv_dtype: Some(crate::decisions::KvDtype::KvK8v4),
                 ..Default::default()
             },
         ));
@@ -744,11 +752,7 @@ mod cases {
         let member = crate::engine::option_support::props_member(Some(&dec2.options_off));
         for expected in [
             "--observatory",
-            "--flight-recorder-nic",
-            "--nic-firmware",
-            "--nic-selftest",
             "--direct-nic",
-            "--prefix-park-copy edma",
         ] {
             assert!(member.contains(expected), "options_off missing {expected}: {member}");
         }
@@ -805,8 +809,8 @@ mod cases {
             "T=0.2 k=40 p=1 mp=0"
         );
 
-        // Omitted / "default" gaudium_method leaves spec_k=None (paced via shared LanePace);
-        // explicit numeric gaudium_method ("3") pins spec_k=Some(3) on NemoChonk.
+        // Omitted / "default" gaudium_method leaves the number of drafts to the engine (paced via the shared
+        // LanePace); an explicit numeric gaudium_method ("3") names that many on NemoChonk.
         {
             let mut facts = h_nc.state.run_facts(0);
             facts.from_engine = true;
@@ -820,18 +824,18 @@ mod cases {
             });
             h_nc.state.slot.lock().unwrap().facts = Some(facts);
         }
-        h_nc.script("{spec_k}");
+        h_nc.script("{draft_tokens}");
         let (st, body3) = h_nc.chat("");
         assert_eq!(st, 200, "{}", body3.dump());
-        assert_eq!(s(&body3, &["choices", "0", "message", "reasoning_content"]), "None");
-        h_nc.script("{spec_k}");
+        assert_eq!(s(&body3, &["choices", "0", "message", "reasoning_content"]), "auto");
+        h_nc.script("{draft_tokens}");
         let (st, body3d) = h_nc.chat(r#","gaudium_method":"default""#);
         assert_eq!(st, 200, "{}", body3d.dump());
-        assert_eq!(s(&body3d, &["choices", "0", "message", "reasoning_content"]), "None");
-        h_nc.script("{spec_k}");
+        assert_eq!(s(&body3d, &["choices", "0", "message", "reasoning_content"]), "auto");
+        h_nc.script("{draft_tokens}");
         let (st, body4) = h_nc.chat(r#","gaudium_method":"3""#);
         assert_eq!(st, 200, "{}", body4.dump());
-        assert_eq!(s(&body4, &["choices", "0", "message", "reasoning_content"]), "Some(3)");
+        assert_eq!(s(&body4, &["choices", "0", "message", "reasoning_content"]), "3");
         // Exercise the complete streaming request used for concurrent MTP vs K=0 comparisons.
         for method in ["0", "3"] {
             for temperature in [0.0, 0.7] {
@@ -892,7 +896,7 @@ mod cases {
         let (props, slots, _) = said(Some(P::HybridMoeFp8));
         assert_eq!(s(&props, &["model_desc", "precision", "weights"]), "BF16 dense + FP8 experts");
         assert_eq!((part(&props, "experts"), part(&props, "dense+shared"), part(&props, "recurrent")), ("fp8-v2".into(), "bf16".into(), "bf16".into()));
-        assert!(part(&props, "draft-head").starts_with("fp8"));
+        assert_eq!(part(&props, "draft-head"), "bf16");
         assert_eq!(s(&slots, &["0", "precision"]), "bf16+fp8");
         assert_eq!((s(&slots, &["0", "dense"]), s(&slots, &["0", "experts"])), ("bf16", "fp8"));
 
@@ -901,7 +905,7 @@ mod cases {
             assert_eq!(s(&props, &["model_desc", "precision", "weights"]), "FP8 dense + FP8 experts + FP8 recurrent mixers");
             assert_eq!((s(&props, &["model_desc", "precision", "dense"]), s(&props, &["model_desc", "precision", "experts"])), ("FP8", "FP8"));
             assert_eq!((part(&props, "experts"), part(&props, "dense+shared"), part(&props, "recurrent")), ("fp8-v2".into(), "fp8".into(), "fp8".into()));
-            assert!(part(&props, "draft-head").starts_with("fp8"));
+            assert_eq!(part(&props, "draft-head"), "bf16");
             // what this word leaves in BF16 is never called FP8
             for name in ["attention", "latent", "router", "target-head", "drafter-layers"] {
                 assert_eq!(part(&props, name), "bf16", "{word:?} {name}");
@@ -1406,8 +1410,8 @@ mod cases {
             ("default", None, None, "BF16", "FP8", "bf16", "fp8"),
             (
                 "fp8-kv-fp8-idx",
-                Some(crate::verified::KvDtype::KvFp8),
-                Some(crate::verified::KvDtype::KvFp8),
+                Some(crate::decisions::KvDtype::KvFp8),
+                Some(crate::decisions::KvDtype::KvFp8),
                 "FP8",
                 "FP8",
                 "fp8",
@@ -1415,8 +1419,8 @@ mod cases {
             ),
             (
                 "bf16-kv-bf16-idx",
-                Some(crate::verified::KvDtype::KvBf16),
-                Some(crate::verified::KvDtype::KvBf16),
+                Some(crate::decisions::KvDtype::KvBf16),
+                Some(crate::decisions::KvDtype::KvBf16),
                 "BF16",
                 "BF16",
                 "bf16",
@@ -1487,7 +1491,7 @@ mod cases {
         cfg.per_model.push((
             "q3".into(),
             ModelRunOptions {
-                indexer_kv_dtype: Some(crate::verified::KvDtype::KvBf16),
+                indexer_kv_dtype: Some(crate::decisions::KvDtype::KvBf16),
                 ..Default::default()
             },
         ));

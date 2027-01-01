@@ -1,3 +1,5 @@
+//! The model screen's requests: what can be loaded, and the start of a load.
+//!
 //! The engine admin endpoint exposes registered choices only. A load always
 //! resolves an existing id, never a filesystem path supplied by the client.
 use super::*;
@@ -9,19 +11,42 @@ pub(super) fn available(state: &AppState, idx: usize) -> u8 {
     if m.is_embedding {
         return 0;
     }
-    // (the process's own options: a tap switched off for the last load can be switched on again)
+    // (the process's own options: a tap switched off at start or for the last load can be switched on again)
     let o = crate::nic::options::configured();
-    let own = crate::nic::probes::of_configured(Some(&m.id)).map(|p| p.hidden);
+    let own = crate::nic::probes::of_when_enabled(Some(&m.id)).map(|p| p.hidden);
     let width = crate::engine::insight::hidden_width(&m.spec);
-    let asked = asked(o, &m.id, width, own);
+    let mut asked = asked(o, &m.id, width, own);
+    if state.comparison.as_ref().is_some_and(|c| c.no_spare_nic(&m.id)) {
+        asked &= !spare_nic_bits();
+    }
     state.insight_off(idx).unwrap_or_default().iter().fold(asked, |bits, note| bits & !tap_bit(note.flag))
 }
 
-/// What the options give model `id`: `probes` is the hidden width of the probes it has.
-// TODO(rusty-bends-overhaul): a tap is offered only to a model the options name it for.
+/// The taps switched off at start for model `id` (`--mind-reader <id>=off` or `--mind-reader off`).
+pub(super) fn initial_disabled(o: &crate::nic::options::Options, id: &str) -> u8 {
+    if o.probes_off_for(id) { tap_bit(crate::nic::options::PROBES_FLAG) } else { 0 }
+}
+
+/// The taps currently switched off for model `idx`: what the model screen (or `first_load`) chose,
+/// or the start option's default.
+pub(super) fn disabled(state: &AppState, idx: usize) -> u8 {
+    let s = state.slot.lock().unwrap();
+    disabled_in(&s, &state.models, idx)
+}
+
+pub(super) fn disabled_in(slot: &EngineSlot, models: &[RegisteredModel], idx: usize) -> u8 {
+    slot.disabled_taps
+        .get(&idx)
+        .copied()
+        .unwrap_or_else(|| models.get(idx).map_or(0, |m| initial_disabled(crate::nic::options::configured(), &m.id)))
+}
+
+/// What the options give model `id` when its switches on the model screen are on: `probes` is
+/// the hidden width of the probes it has.
+// TODO(proof #1217): a tap is offered only to a model the options name it for.
 fn asked(o: &crate::nic::options::Options, id: &str, hidden: u64, probes: Option<u64>) -> u8 {
     // a model without a file makes its probes at its first load
-    let own = o.probes_for(Some(id)).is_some_and(|p| crate::nic::options::probes_auto(&p));
+    let own = o.probes_when_enabled(Some(id)).is_some_and(|p| crate::nic::options::probes_auto(&p));
     let mind = probes.map_or(own, |width| width == hidden);
     o.radar as u8 | (o.observatory as u8) << 1 | (mind as u8) << 2
 }
@@ -59,6 +84,19 @@ fn a_tap_is_offered_where_the_options_give_it() {
     assert_eq!(asked(&named, "m", 64, None), 0, "a named file that was not read");
     assert_eq!(asked(&named, "m", 64, Some(64)), 4);
     assert_eq!(asked(&named, "m", 64, Some(32)), 0, "probes of another width");
+    let start_off = Options {
+        radar: true,
+        probes_file: Some("auto".into()),
+        probes_by_model: vec![("b".into(), "off".into())],
+        ..Options::default()
+    };
+    assert_eq!((asked(&start_off, "a", 64, None), initial_disabled(&start_off, "a")), (5, 0));
+    assert_eq!((asked(&start_off, "b", 64, None), initial_disabled(&start_off, "b")), (5, 4));
+    let only_off = Options {
+        probes_by_model: vec![("b".into(), "off".into())],
+        ..Options::default()
+    };
+    assert_eq!((asked(&only_off, "b", 64, None), initial_disabled(&only_off, "b")), (0, 4));
     assert_eq!(asked(&Options::default(), "m", 64, None), 0);
     assert_eq!(["--context-radar", "--observatory", "--mind-reader", "--steer"].map(tap_bit), [1, 2, 4, 0]);
     assert_eq!(spare_nic_bits(), 7, "each of the three runs on a NIC engine");
@@ -82,12 +120,12 @@ pub(super) fn catalog(state: &AppState) -> String {
         // the largest size that can be asked for (over the slots) and what the checkpoint offers one request
         let cap = context::cap_of(registry::served(state), &m.id, m.n_ctx_max);
         let taps = available(state, idx);
-        let disabled = state.slot.lock().unwrap().disabled_taps.get(&idx).copied().unwrap_or_default();
-        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":true,"embedding":{},"fusion":{},"fusionOff":{},"taps":{},"disabled":{},"context":{},"contextMax":{cap},"modelMax":{},"slots":{},{},"refused":{}}}"#,
+        let disabled = disabled(state, idx);
+        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":true,"embedding":{},"fusion":{},"fusionOff":{},"taps":{},"disabled":{},"context":{},"contextMax":{cap},"modelMax":{},"slots":{},{},{},"refused":{}}}"#,
             jq(&m.id), jq(&m.dir.to_string_lossy()), jq(kind),
             jq(&path.unwrap_or_default().to_string_lossy()),
             m.is_embedding, fusion::selected(&state.cfg, &m.id), fusion::off(&state.cfg, &m.id).map_or("null".into(), jq), taps, disabled & taps, total,
-            m.n_ctx_max.map_or("null".into(), |n| n.to_string()), budget.slots, formats::catalog(registry::served(state), &m.id), state.refusal(idx).map_or("null".into(), jq))
+            m.n_ctx_max.map_or("null".into(), |n| n.to_string()), budget.slots, room::catalog(registry::served(state), &m.id), formats::catalog(registry::served(state), &m.id), state.refusal(idx).map_or("null".into(), jq))
     }).collect::<Vec<_>>();
     format!(r#"{{"profiles":[{}],"spareNic":{},"management":{},"storage":{},"instance":{}}}"#, rows.join(","), spare_nic_bits(), std::env::var_os("GAUDIUM_MODEL_REGISTRY").is_some(), state.cfg.dfusion.is_some(), instance())
 }

@@ -12,7 +12,7 @@ use crate::live_report::{CardCounts, LiveReporter};
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The reporter of the process that runs the requests on `cards` cards of other processes.
 pub(crate) fn cluster_reporter(cards: usize) -> Arc<LiveReporter> {
@@ -47,10 +47,36 @@ struct LaneLog {
     last: Option<(u64, u64)>,
 }
 
+/// Bytes in READ frames that the worker has returned or the coordinator has received.
+pub(crate) struct ExportProgress {
+    bytes: u64,
+    last_update: Instant,
+}
+
+impl ExportProgress {
+    pub(crate) fn begin(live: &LiveReporter) -> Self {
+        live.set_phase("prefix-export", "Reading the prompt checkpoint");
+        Self { bytes: 0, last_update: Instant::now() }
+    }
+
+    pub(crate) fn frame(&mut self, live: &LiveReporter, bytes: usize) {
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        if self.last_update.elapsed() >= Duration::from_millis(250) {
+            live.set_phase("prefix-export", format!("Read {} MiB of checkpoint frames", self.bytes >> 20));
+            self.last_update = Instant::now();
+        }
+    }
+
+    pub(crate) fn end(live: &LiveReporter) {
+        live.set_phase("idle", "Ready");
+    }
+}
+
 /// Reports what the commands of a worker did to the record of its card.
 #[derive(Default)]
 pub(crate) struct CardLog {
     lanes: BTreeMap<usize, LaneLog>,
+    export: Option<ExportProgress>,
 }
 
 /// What a finished command means to the record.
@@ -59,6 +85,7 @@ pub(crate) enum Did {
     Read { lane: usize, rows: u64 },
     /// Lane, position and drafts of each part of a step.
     Wrote(Vec<(usize, u64, u64)>),
+    ExportFrame,
     Ended { lane: usize, outcome: Outcome },
 }
 
@@ -77,6 +104,17 @@ impl CardLog {
                 Did::Nothing
             }
             WorkerCmd::LaneNote { lane, note: LaneNote::End(outcome) } => Did::Ended { lane: *lane, outcome: *outcome },
+            WorkerCmd::LaneNote { note: LaneNote::ExportStart, .. } => {
+                self.export = Some(ExportProgress::begin(live));
+                Did::Nothing
+            }
+            WorkerCmd::LaneNote { note: LaneNote::ExportEnd, .. } => {
+                if self.export.take().is_some() {
+                    ExportProgress::end(live);
+                }
+                Did::Nothing
+            }
+            WorkerCmd::Prefix { part, .. } if self.export.is_some() && part.op.reads_frame() => Did::ExportFrame,
             WorkerCmd::RunTile { tile, .. } => Did::Read { lane: tile.lane, rows: tile.start_pos + u64::from(tile.active_rows) },
             WorkerCmd::RunStep { slices, .. } => {
                 slices.iter().for_each(|s| self.writes(live, s.lane));
@@ -103,7 +141,7 @@ impl CardLog {
     }
 
     /// After the command that [`Self::before`] described; `rep` takes along what the card counted.
-    // TODO(rusty-bends-overhaul): counts leave the reporter only with an answer that carries them.
+    // TODO(proof #1217): counts leave the reporter only with an answer that carries them.
     pub(crate) fn after(&mut self, live: Option<&LiveReporter>, did: Did, rep: &mut WorkerReply) {
         let Some(live) = live else { return };
         match did {
@@ -129,6 +167,11 @@ impl CardLog {
                 }
                 if known {
                     live.step(emitted, drafted, accepted);
+                }
+            }
+            Did::ExportFrame => {
+                if let (Some(export), WorkerReply::Prefix { data, .. }) = (&mut self.export, &*rep) {
+                    export.frame(live, data.bytes.len());
                 }
             }
             Did::Ended { lane, outcome } => {
@@ -184,7 +227,7 @@ impl LaneFeed for ReportedFeed<'_> {
 
 /// `out` of a request of `prompt` tokens, which also tells `live` how it goes. It is called on the
 /// thread that runs the steps, whose time marks become the split of a step.
-// TODO(rusty-bends-overhaul): a request that started ends once, and the last one of the card ends the
+// TODO(proof #1217): a request that started ends once, and the last one of the card ends the
 // report.
 fn reported(
     mut out: Box<dyn FnMut(LaneOut) + Send>,
@@ -241,6 +284,7 @@ fn reported(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::multi_card::worker::{PrefixData, PrefixOp, PrefixPart};
     use crate::engine::{GenReport, LaneDone};
     use std::sync::Mutex;
 
@@ -293,6 +337,31 @@ mod tests {
         drop(live);
         LiveReporter::wait_for_removal_for_test(&path);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn worker_export_reports_read_bytes_until_the_checkpoint_finishes() {
+        let live = cluster_reporter(1);
+        let summary = live.profile_handle();
+        let mut log = CardLog::default();
+        let phase = |log: &mut CardLog, note| {
+            log.before(Some(&live), || "test".into(), &WorkerCmd::LaneNote { lane: 0, note });
+            summary.request_summary().unwrap().phase
+        };
+        let read = WorkerCmd::Prefix {
+            step_seq: 1,
+            epoch: 0,
+            part: PrefixPart { lane: 0, pos: 16, valid: 0, op: PrefixOp::Read { offset: 0 } },
+        };
+        let data = PrefixData { total: 4, rows_bytes: 4, bytes: vec![1, 2, 3, 4] };
+        let mut reply = WorkerReply::Prefix { step_seq: 1, epoch: 0, rank: 0, data };
+        assert_eq!(phase(&mut log, LaneNote::ExportStart), "prefix-export");
+        let frame = log.before(Some(&live), || "test".into(), &read);
+        log.after(Some(&live), frame, &mut reply);
+        assert_eq!(log.export.as_ref().unwrap().bytes, 4);
+        assert_eq!(summary.request_summary().unwrap().phase, "prefix-export");
+        assert_eq!(phase(&mut log, LaneNote::ExportEnd), "idle");
+        assert!(log.export.is_none());
     }
 
     #[test]

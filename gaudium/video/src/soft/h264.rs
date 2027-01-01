@@ -337,7 +337,7 @@ impl<S: Sample> Engine<S> {
         Ok(Some(Coded { frame, order: poc[0].min(poc[1]), first: h.idr || reset, restart_after: reset, reorder: s.reorder }))
     }
 
-    // TODO(rusty-bends-overhaul): a picture that comes out has every macroblock from exactly one slice.
+    // TODO(proof #1217): a picture that comes out has every macroblock from exactly one slice.
     fn draw(&self, sets: &Sets, s: &Sps, first: &Slice, units: &[&[u8]], order: i32, out: Picture<S>) -> Result<Picture<S>, String> {
         let until = Instant::now() + LIMIT;
         let all = out.motion.len();

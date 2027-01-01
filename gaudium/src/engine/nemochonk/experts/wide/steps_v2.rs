@@ -2,7 +2,7 @@
 
 use super::pieces::WIDE_GROUP_CORES;
 use super::plan_v2::{V2ScratchLayout, V2WidePlan};
-use super::schedule::WideMoeSchedule;
+use super::schedule::{V2CompactPlan, WideMoeSchedule};
 use crate::engine::direct_dense;
 use crate::engine::nemochonk::cards::fp8_linear::emit_fp8_linear_bf16;
 use crate::engine::nemochonk::experts::direct_kernels::{
@@ -12,9 +12,9 @@ use crate::engine::nemochonk::experts::moe::{emit_bf16_nk_rows, MoeBlockConfig};
 use crate::engine::nemochonk::experts::weights::{DensePrecision, MoeWeightSpans, SpanSlice, V2Fp8WeightSpans, V2Matrices};
 use crate::engine::w4::v2_w2_chunks_shift;
 use g2cf_exec::arena::Span;
-use g2cf_exec::packets::dag::{Node, Operation};
+use g2cf_exec::packets::dag::{CompactTrain, Node, Operation};
 use g2cf_exec::tpc::Launch;
-use g2cf_mme_desc::{BLayout, Fp32Gemm, Fp32Matrix, Fp8Matrix};
+use g2cf_mme_desc::{BLayout, Fp32Gemm, Fp32Matrix, Fp8Matrix, Input};
 
 /// What the steps of one FP8 program share.
 pub(super) struct V2Steps<'a> {
@@ -29,11 +29,12 @@ pub(super) struct V2Steps<'a> {
     /// where they lie in SRAM instead of `scratch`.
     routed: [Option<Span>; 2],
     shared: Option<Span>,
+    v2_compact: Option<(V2CompactPlan, Span)>,
 }
 
 /// The two weight banks of a program. They are written in turn, each only after the products that
 /// read it last.
-// TODO(rusty-bends-overhaul): a bank is written again only after every product that read it, and
+// TODO(proof #1217): a bank is written again only after every product that read it, and
 // first only after the plan that says what belongs in it.
 pub(super) struct BankTurns<'r> {
     banks: [Span; 2],
@@ -92,7 +93,8 @@ impl<'a> V2Steps<'a> {
     ) -> Result<Self, String> {
         let (_, sc, v2) = sched.v2.ok_or("internal: V2 steps of a schedule without V2 experts")?;
         let (routed, shared) = (sched.routed_activation, sched.shared_activation);
-        Ok(Self { routed, shared, ..Self::new(launcher, cfg, w, sc, v2, sched.scratch) })
+        let v2_compact = sched.v2_compact.map(|vc| (vc, sched.routed_span));
+        Ok(Self { routed, shared, v2_compact, ..Self::new(launcher, cfg, w, sc, v2, sched.scratch) })
     }
 
     pub(super) fn new(
@@ -103,7 +105,18 @@ impl<'a> V2Steps<'a> {
         v2: V2Fp8WeightSpans,
         scratch: Span,
     ) -> Self {
-        Self { launcher, cfg, w, vp: sc.plan, sc, v2, scratch, routed: [None; 2], shared: None }
+        Self {
+            launcher,
+            cfg,
+            w,
+            vp: sc.plan,
+            sc,
+            v2,
+            scratch,
+            routed: [None; 2],
+            shared: None,
+            v2_compact: None,
+        }
     }
 
     /// What the first products of the experts read.
@@ -159,7 +172,7 @@ impl<'a> V2Steps<'a> {
     }
 
     /// A product between the model's width and the experts', in the format of its weights.
-    // TODO(rusty-bends-overhaul): FP8 weights are never multiplied without their scales.
+    // TODO(proof #1217): FP8 weights are never multiplied without their scales.
     pub(super) fn latent_product(
         &self,
         [k, n]: [u32; 2],
@@ -183,6 +196,13 @@ impl<'a> V2Steps<'a> {
         }
     }
 
+    /// Output span where `V2RoutePlanR` / `V2PlanPlaceR` publishes all `vc.total_route_words`
+    /// (`staging` when multi-chunk route staging is active, otherwise `routed_span` directly).
+    fn route_plan_output(&self) -> Option<(V2CompactPlan, Span)> {
+        self.v2_compact
+            .map(|(vc, active)| (vc, vc.staged_routes.unwrap_or(active)))
+    }
+
     /// Picks the experts of every row and plans the slots, up to the last pass where there are three.
     pub(super) fn route(&self, router: Vec<usize>, nodes: &mut Vec<Node>) -> Result<SlotPlan, String> {
         let (cfg, vp, sc) = (self.cfg, &self.vp, &self.sc);
@@ -197,20 +217,38 @@ impl<'a> V2Steps<'a> {
         )?;
         let routed = push(nodes, l, router);
         if !vp.use_3pass_plan {
-            let l = self.launcher.launch(
-                K::V2RoutePlan,
-                &[
-                    (ids, &[kr, rows]),
-                    (rw_in, &[kr, rows]),
-                    (self.v2.exp_meta, &[4, e]),
-                    (self.bind(sc.row_map)?, &[vp.m_total()]),
-                    (self.bind(sc.slot_map)?, &[4, kr, rows]),
-                    (rw_sorted, &[kr, rows]),
-                    (self.bind(sc.slot_meta)?, &[4, vp.n_slots]),
-                ],
-                &[vp.h_shift | (vp.d_lat << 16), vp.n_slots],
-                space_1d(1)?,
-            )?;
+            let l = if let Some((vc, route_out)) = self.route_plan_output() {
+                self.launcher.launch(
+                    K::V2RoutePlanR,
+                    &[
+                        (ids, &[kr, rows]),
+                        (rw_in, &[kr, rows]),
+                        (self.v2.exp_meta, &[4, e]),
+                        (self.bind(sc.row_map)?, &[vp.m_total()]),
+                        (self.bind(sc.slot_map)?, &[4, kr, rows]),
+                        (rw_sorted, &[kr, rows]),
+                        (self.bind(sc.slot_meta)?, &[4, vp.n_slots]),
+                        (route_out, &[vc.total_route_words]),
+                    ],
+                    &[vp.h_shift | (vp.d_lat << 16), vp.n_slots, vc.pack_wc(vp.w_exp)],
+                    space_1d(1)?,
+                )?
+            } else {
+                self.launcher.launch(
+                    K::V2RoutePlan,
+                    &[
+                        (ids, &[kr, rows]),
+                        (rw_in, &[kr, rows]),
+                        (self.v2.exp_meta, &[4, e]),
+                        (self.bind(sc.row_map)?, &[vp.m_total()]),
+                        (self.bind(sc.slot_map)?, &[4, kr, rows]),
+                        (rw_sorted, &[kr, rows]),
+                        (self.bind(sc.slot_meta)?, &[4, vp.n_slots]),
+                    ],
+                    &[vp.h_shift | (vp.d_lat << 16), vp.n_slots],
+                    space_1d(1)?,
+                )?
+            };
             return Ok(SlotPlan::Placed(push(nodes, l, vec![routed])));
         }
         let g = WIDE_GROUP_CORES.min(rows);
@@ -240,19 +278,38 @@ impl<'a> V2Steps<'a> {
         let (cfg, vp, sc) = (self.cfg, &self.vp, &self.sc);
         let (rows, e, kr) = (vp.rows, cfg.num_experts, cfg.top_k);
         let g = WIDE_GROUP_CORES.min(rows);
-        let l = self.launcher.launch(
-            K::V2PlanPlace,
-            &[
-                (self.bind(sc.ids)?, &[kr, rows]),
-                (self.v2.exp_meta, &[4, e]),
-                (self.group_sums()?.1, &[e, g + 1]),
-                (self.bind(sc.row_map)?, &[vp.m_total()]),
-                (self.bind(sc.slot_map)?, &[4, kr, rows]),
-                (self.bind(sc.slot_meta)?, &[4, vp.n_slots]),
-            ],
-            &[vp.h_shift | (vp.d_lat << 16), vp.n_slots, rows.div_ceil(g) | (vp.n_slots.div_ceil(g) << 16)],
-            space_1d(g)?,
-        )?;
+        let pack_hd = vp.h_shift | (vp.d_lat << 16);
+        let pack_ts = rows.div_ceil(g) | (vp.n_slots.div_ceil(g) << 16);
+        let l = if let Some((vc, route_out)) = self.route_plan_output() {
+            self.launcher.launch(
+                K::V2PlanPlaceR,
+                &[
+                    (self.bind(sc.ids)?, &[kr, rows]),
+                    (self.v2.exp_meta, &[4, e]),
+                    (self.group_sums()?.1, &[e, g + 1]),
+                    (self.bind(sc.row_map)?, &[vp.m_total()]),
+                    (self.bind(sc.slot_map)?, &[4, kr, rows]),
+                    (self.bind(sc.slot_meta)?, &[4, vp.n_slots]),
+                    (route_out, &[vc.total_route_words]),
+                ],
+                &[pack_hd, vp.n_slots, pack_ts, vc.pack_wc(vp.w_exp)],
+                space_1d(g)?,
+            )?
+        } else {
+            self.launcher.launch(
+                K::V2PlanPlace,
+                &[
+                    (self.bind(sc.ids)?, &[kr, rows]),
+                    (self.v2.exp_meta, &[4, e]),
+                    (self.group_sums()?.1, &[e, g + 1]),
+                    (self.bind(sc.row_map)?, &[vp.m_total()]),
+                    (self.bind(sc.slot_map)?, &[4, kr, rows]),
+                    (self.bind(sc.slot_meta)?, &[4, vp.n_slots]),
+                ],
+                &[pack_hd, vp.n_slots, pack_ts],
+                space_1d(g)?,
+            )?
+        };
         Ok(push(nodes, l, vec![summed]))
     }
 
@@ -332,7 +389,58 @@ impl<'a> V2Steps<'a> {
         after_product.extend(split);
         let input = self.first_split()?;
         let output = part(hidden, u64::from(place * vp.w_exp) * self.hidden_slot(), u64::from(vp.w_exp) * self.hidden_slot())?;
-        let products = self.products(first, [d_lat, d_el], [input, bank, output], &after_product, nodes)?;
+        let products = self.products(first, [d_lat, d_el], [input, bank, output], None, &after_product, nodes)?;
+        banks.readers[at].clone_from(&products);
+        Ok(products)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn w1_wave_routed(
+        &self,
+        [w0, dw, w_cnt]: [u32; 3],
+        hidden: Span,
+        banks: &mut BankTurns<'_>,
+        split: Option<usize>,
+        prev_compact_mme: &mut Option<usize>,
+        nodes: &mut Vec<Node>,
+    ) -> Result<Vec<usize>, String> {
+        let wave = w0 + dw;
+        let (vp, v2) = (&self.vp, &self.v2);
+        let (d_lat, d_el, first) = (vp.d_lat, vp.d_exp_live, wave * vp.w_exp);
+        let (nblk1, tiles) = (d_lat / 32, d_el / 256);
+        let (at, bank, after) = banks.next();
+        let bank_lines = (bank.bytes() / 256) as u32;
+        let slot_meta = self.bind(self.sc.slot_meta)?;
+        let l = match v2.matrices {
+            V2Matrices::Packed { w1_codes_lo, w1_codes_hi, w1_dshifts, .. } => self.launcher.launch(
+                K::V2DeqFp8W1,
+                &[
+                    (w1_codes_lo, &[256, d_lat / 2, v2.w1_tiles_lo]),
+                    (w1_codes_hi, &[256, d_lat / 2, v2.w1_tiles_hi]),
+                    (w1_dshifts, &[256, nblk1, v2.w1_total_tiles]),
+                    (slot_meta, &[4, vp.n_slots]),
+                    (bank, &[256, bank_lines]),
+                ],
+                &[first, tiles],
+                space_3d_balanced(tiles, vp.w_exp, nblk1)?,
+            )?,
+            V2Matrices::Expanded { w1, .. } => self.launcher.launch(
+                K::V2CopyFp8W1,
+                &[
+                    (w1, &[64, d_lat.checked_mul(v2.w1_total_tiles).ok_or("V2 matrix lines")?]),
+                    (slot_meta, &[4, vp.n_slots]),
+                    (bank, &[256, bank_lines]),
+                ],
+                &[first, tiles | (d_lat << 16), v2.w1_total_tiles],
+                space_3d_balanced(nblk1, vp.w_exp, 1)?,
+            )?,
+        };
+        let mut after_product = vec![push(nodes, l, after)];
+        after_product.extend(split);
+        let input = self.first_split()?;
+        let output = part(hidden, u64::from(dw * vp.w_exp) * self.hidden_slot(), u64::from(vp.w_exp) * self.hidden_slot())?;
+        let route_info = self.wave_route_slice([w0, dw, w_cnt], false)?.map(|s| (s, prev_compact_mme));
+        let products = self.products(first, [d_lat, d_el], [input, bank, output], route_info, &after_product, nodes)?;
         banks.readers[at].clone_from(&products);
         Ok(products)
     }
@@ -381,9 +489,91 @@ impl<'a> V2Steps<'a> {
         let after_product = [push(nodes, l, after), activated];
         let out_slot = u64::from(2 * vp.slot_rows) * u64::from(d_lat) * 4;
         let output = part(self.bind(self.sc.s_y)?, u64::from(first) * out_slot, u64::from(vp.w_exp) * out_slot)?;
-        let products = self.products(first, [d_el, d_lat], [self.second_split()?, bank, output], &after_product, nodes)?;
+        let products = self.products(first, [d_el, d_lat], [self.second_split()?, bank, output], None, &after_product, nodes)?;
         banks.readers[at].clone_from(&products);
         Ok(products)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn w2_wave_routed(
+        &self,
+        [w0, dw, w_cnt]: [u32; 3],
+        banks: &mut BankTurns<'_>,
+        activated: usize,
+        prev_compact_mme: &mut Option<usize>,
+        nodes: &mut Vec<Node>,
+    ) -> Result<Vec<usize>, String> {
+        let wave = w0 + dw;
+        let (cfg, vp, v2) = (self.cfg, &self.vp, &self.v2);
+        let (d_lat, d_el, first) = (vp.d_lat, vp.d_exp_live, wave * vp.w_exp);
+        let (nblk2, tiles, tiles2) = (cfg.expert_hidden_dim / 32, d_el / 256, d_lat / 256);
+        let ch_shift = v2_w2_chunks_shift(cfg.expert_hidden_dim);
+        let n_chunks = 1u32 << ch_shift;
+        let (at, bank, after) = banks.next();
+        let bank_lines = (bank.bytes() / 256) as u32;
+        let slot_meta = self.bind(self.sc.slot_meta)?;
+        let l = match v2.matrices {
+            V2Matrices::Packed { w2_codes_lo, w2_codes_hi, w2_dshifts, w2_blk_meta, .. } => self.launcher.launch(
+                K::V2DeqFp8W2,
+                &[
+                    (w2_codes_lo, &[256, v2.w2_pairs_lo, tiles2]),
+                    (w2_codes_hi, &[256, v2.w2_pairs_hi, tiles2]),
+                    (w2_dshifts, &[256, nblk2, tiles2, cfg.num_experts]),
+                    (w2_blk_meta, &[nblk2 / 4 + n_chunks, cfg.num_experts]),
+                    (slot_meta, &[4, vp.n_slots]),
+                    (bank, &[256, bank_lines]),
+                ],
+                &[first, d_el | (ch_shift << 16)],
+                space_3d_balanced(tiles2, vp.w_exp, n_chunks)?,
+            )?,
+            V2Matrices::Expanded { w2, .. } => self.launcher.launch(
+                K::V2CopyFp8W2,
+                &[
+                    (w2, &[64, d_lat.checked_mul(v2.w1_total_tiles).ok_or("V2 matrix lines")?]),
+                    (slot_meta, &[4, vp.n_slots]),
+                    (bank, &[256, bank_lines]),
+                ],
+                &[first, tiles2 | (tiles << 16), v2.w1_total_tiles],
+                space_3d_balanced(tiles, vp.w_exp, 8)?,
+            )?,
+        };
+        let after_product = [push(nodes, l, after), activated];
+        let out_slot = u64::from(2 * vp.slot_rows) * u64::from(d_lat) * 4;
+        let output = part(self.bind(self.sc.s_y)?, u64::from(first) * out_slot, u64::from(vp.w_exp) * out_slot)?;
+        let route_info = self.wave_route_slice([w0, dw, w_cnt], true)?.map(|s| (s, prev_compact_mme));
+        let products = self.products(first, [d_el, d_lat], [self.second_split()?, bank, output], route_info, &after_product, nodes)?;
+        banks.readers[at].clone_from(&products);
+        Ok(products)
+    }
+
+    fn wave_route_slice(&self, [w0, dw, w_cnt]: [u32; 3], is_w2: bool) -> Result<Option<Span>, String> {
+        let Some((vc, routed_span)) = self.v2_compact else {
+            return Ok(None);
+        };
+        let chunk_word_base = if vc.staged_routes.is_some() {
+            0
+        } else {
+            crate::decisions::v2_moe_chunk_route_words(
+                w0,
+                self.vp.w_exp,
+                vc.w1_cols,
+                vc.w2_cols,
+            )
+            .ok_or("V2 chunk route base overflow")?
+        };
+        let wave_word_off = crate::decisions::v2_moe_wave_route_off(
+            chunk_word_base,
+            dw,
+            w_cnt,
+            self.vp.w_exp,
+            vc.w1_cols,
+            vc.w2_cols,
+            is_w2,
+        )
+        .ok_or("V2 wave route offset overflow")?;
+        let cols = if is_w2 { vc.w2_cols } else { vc.w1_cols };
+        let words = self.vp.w_exp * cols;
+        Ok(Some(part(routed_span, 4 * u64::from(wave_word_off), 4 * u64::from(words))?))
     }
 
     /// Every product of `s_cnt` slots from `s0` in `w_cnt` waves from `w0`: the first matrices, the
@@ -395,33 +585,78 @@ impl<'a> V2Steps<'a> {
         split: Option<usize>,
         nodes: &mut Vec<Node>,
     ) -> Result<Vec<usize>, String> {
+        self.waves_with_prev([s0, s_cnt, w0, w_cnt], banks, split, &mut None, nodes)
+    }
+
+    pub(super) fn waves_with_prev(
+        &self,
+        [s0, s_cnt, w0, w_cnt]: [u32; 4],
+        banks: &mut BankTurns<'_>,
+        split: Option<usize>,
+        prev_compact_mme: &mut Option<usize>,
+        nodes: &mut Vec<Node>,
+    ) -> Result<Vec<usize>, String> {
         let hidden = self.hidden(0, s_cnt)?;
         // The products of the last two waves wait for all before them, one on each bank.
         let mut tail = [Vec::new(), Vec::new()];
         for dw in 0..w_cnt {
-            tail[(dw & 1) as usize] = self.w1_wave(w0 + dw, hidden, dw, banks, split, nodes)?;
+            tail[(dw & 1) as usize] =
+                self.w1_wave_routed([w0, dw, w_cnt], hidden, banks, split, prev_compact_mme, nodes)?;
         }
         let activated = self.activate(hidden, s0, s_cnt, tail.concat(), nodes)?;
         let mut tail = [Vec::new(), Vec::new()];
         for dw in 0..w_cnt {
-            tail[(dw & 1) as usize] = self.w2_wave(w0 + dw, banks, activated, nodes)?;
+            tail[(dw & 1) as usize] =
+                self.w2_wave_routed([w0, dw, w_cnt], banks, activated, prev_compact_mme, nodes)?;
         }
         Ok(tail.concat())
     }
 
     /// One `k` by `n` product for each slot of a wave: slots `first ..` of `input`, matrix `i` of
-    /// `bank`, place `i` of `output`.
+    /// `bank`, place `i` of `output`. Uses `CompactTrain::fp32_with_layout` when `route_info` is `Some`.
     fn products(
         &self,
         first: u32,
         [k, n]: [u32; 2],
         [input, bank, output]: [Span; 3],
+        route_info: Option<(Span, &mut Option<usize>)>,
         after: &[usize],
         nodes: &mut Vec<Node>,
     ) -> Result<Vec<usize>, String> {
         let vp = &self.vp;
         let m = 2 * vp.slot_rows;
         let (a_bytes, c_bytes) = (u64::from(m) * u64::from(k), u64::from(m) * u64::from(n) * 4);
+        if let Some((route_slice, prev_compact_mme)) = route_info {
+            let a_wave = part(input, u64::from(first) * a_bytes, u64::from(vp.w_exp) * a_bytes)?;
+            let stride_bytes = u32::try_from(vp.slot_bank_bytes)
+                .map_err(|_| "V2 slot_bank_bytes exceeds u32".to_string())?;
+            let train = CompactTrain::fp32_with_layout(
+                k,
+                n,
+                m,
+                vp.w_exp,
+                Input::Fp8_143 { bias_a: 7, bias_b: 7 },
+                a_wave,
+                bank,
+                vp.w_exp,
+                stride_bytes,
+                output,
+                route_slice,
+                BLayout::Kn,
+                [k, n, n],
+            )
+            .map_err(|e| format!("v2 CompactTrain::fp32_with_layout({m},{k},{n}): {e:?}"))?;
+            let mut mme_after = after.to_vec();
+            if let Some(prev) = *prev_compact_mme {
+                if !mme_after.contains(&prev) {
+                    mme_after.push(prev);
+                }
+            }
+            nodes.push(Node { op: Operation::CompactMme(train), after: mme_after });
+            let idx = nodes.len() - 1;
+            *prev_compact_mme = Some(idx);
+            return Ok(vec![idx]);
+        }
         let from = nodes.len();
         for i in 0..vp.w_exp {
             let a = part(input, u64::from(first + i) * a_bytes, a_bytes)?;
@@ -437,6 +672,7 @@ impl<'a> V2Steps<'a> {
                 Fp32Matrix::new(c.address(), c.bytes(), n),
             )
             .map_err(|e| format!("v2 Fp32Gemm({m},{k},{n}): {e:?}"))?;
+            let g = crate::engine::direct_dense::preserve_qualified_short_rows(g);
             nodes.push(Node { op: Operation::Fp32(g), after: after.to_vec() });
         }
         Ok((from..nodes.len()).collect())

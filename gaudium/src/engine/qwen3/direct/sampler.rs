@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     engine::direct_row_list,
-    graph::{DataType as SynDataType, GraphBuilder},
+    graph::{DataType, GraphBuilder},
 };
 use g2cf_exec::tpc::{
     Element::*,
@@ -16,8 +16,8 @@ use g2cf_exec::tpc::{
 pub(super) fn graph(rows: u32, vocab: u64) -> GraphBuilder {
     use crate::engine::sampler::{append_sampler, SamplerAt, SAMP_POS0};
     let mut g = GraphBuilder::new(&format!("g_direct_sample_T{rows}"));
-    let logits = g.add_persistent_tensor("logits", SynDataType::Bf16, &[vocab, rows as u64]);
-    let base = g.add_persistent_tensor(SAMP_POS0, SynDataType::Int32, &[1]);
+    let logits = g.add_persistent_tensor("logits", DataType::Bf16, &[vocab, rows as u64]);
+    let base = g.add_persistent_tensor(SAMP_POS0, DataType::Int32, &[1]);
     append_sampler(
         &mut g,
         logits,
@@ -35,9 +35,9 @@ pub(super) fn graph(rows: u32, vocab: u64) -> GraphBuilder {
 /// The lists of the best scores of `rows` rows ([`direct_row_list`]), for a request whose tokens the parent picks.
 pub(super) fn lists(rows: u32, vocab: u64) -> GraphBuilder {
     let mut g = GraphBuilder::new(&format!("g_direct_row_lists_T{rows}"));
-    let logits = g.add_persistent_tensor("logits", SynDataType::Bf16, &[vocab, rows as u64]);
+    let logits = g.add_persistent_tensor("logits", DataType::Bf16, &[vocab, rows as u64]);
     let plane = direct_row_list::LANES as u64;
-    let lists = g.add_persistent_tensor(LISTS, SynDataType::Bf16, &[plane, direct_row_list::LIST_BYTES / (2 * plane), rows as u64]);
+    let lists = g.add_persistent_tensor(LISTS, DataType::Bf16, &[plane, direct_row_list::LIST_BYTES / (2 * plane), rows as u64]);
     g.add_node(ROW_LIST, "row_lists", &[logits], &[lists], &[]);
     g
 }
@@ -140,7 +140,7 @@ static READOUTS: &[&[Entry]] = &[
 ];
 /// The contract of a sampler node over another vocabulary: the listed one's text, operands and
 /// scalars, with one step per 1,024 tokens (and row).
-// TODO(rusty-bends-overhaul): the blocks of a contract made here cover the whole vocabulary, the
+// TODO(proof #1217): the blocks of a contract made here cover the whole vocabulary, the
 // last one stopping at its end.
 pub(super) fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<super::catalog::made::Shape> {
     if guid == ROW_LIST {

@@ -1,3 +1,5 @@
+//! Tests of the point operations of one row.
+
 use super::{contract, SLICE};
 use crate::{
     engine::qwen4::{
@@ -5,7 +7,7 @@ use crate::{
         graphs,
         tests::spec_35b,
     },
-    graph::{ops::u32_params, DataType as SynDataType, TensorId},
+    graph::{ops::u32_params, DataType, TensorId},
 };
 use g2cf_exec::{
     arena::Arena,
@@ -67,9 +69,9 @@ fn cases() -> BTreeMap<String, (Program, Vec<Tensor>)> {
                 continue;
             }
             let element = match graph.tensor_dtype(TensorId(t.id)) {
-                SynDataType::Bf16 => Bf16,
-                SynDataType::Float => F32,
-                SynDataType::Int32 => I32,
+                DataType::Bf16 => Bf16,
+                DataType::Float => F32,
+                DataType::Int32 => I32,
                 _ => panic!("unexpected type for {}", t.name),
             };
             ops.push(if index < inputs.len() {

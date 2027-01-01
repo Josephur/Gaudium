@@ -2,16 +2,16 @@
 //! reaches (computed once, cached up to a byte cap), and the commit of each emitted token.
 //!
 //! What a request can make the host spend is bounded: the cache holds at most
-//! [`MASK_CACHE_BYTES`] (verified `gram_cache_act` / `gram_cache_held`), one mask or one commit
+//! [`MASK_CACHE_BYTES`] (`gram_cache_act` / `gram_cache_held`), one mask or one commit
 //! does at most [`MAX_WORK`] frame operations and the whole request at most
-//! [`MAX_REQUEST_WORK`] (verified `gram_budget_ok`); past either the request ends with an error.
+//! [`MAX_REQUEST_WORK`] (`gram_budget_ok`); past either the request ends with an error.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::vocab::{Kind, TokenTable, Trie};
 use super::{Cursor, Grammar, Pat, Work, MAX_REQUEST_WORK, MAX_WORK};
-use crate::verified::{self, GramCacheAct, GramPhase};
+use crate::decisions::{self, GramCacheAct, GramPhase};
 
 /// Bytes the masks one request keeps (and their keys) may hold.
 pub const MASK_CACHE_BYTES: u64 = 64 << 20;
@@ -95,7 +95,7 @@ impl Mask {
         self.count
     }
 
-    // TODO(rusty-bends-overhaul): afterwards an entry holds `with` when its id is not admitted,
+    // TODO(proof #1217): afterwards an entry holds `with` when its id is not admitted,
     // past the mask's last id too, and its own value otherwise.
     /// Writes `with` to every entry of `row`, one per token id, whose id is not admitted.
     pub fn refuse(&self, row: &mut [u16], with: u16) {
@@ -113,7 +113,7 @@ impl Mask {
     }
 
     /// The lanes (id modulo 128, lane 0 the lowest bit) in which an id is admitted that is none of `listed`.
-    // TODO(rusty-bends-overhaul): a lane's bit is clear only if every admitted id of the lane is listed.
+    // TODO(proof #1217): a lane's bit is clear only if every admitted id of the lane is listed.
     pub fn lanes_without(&self, listed: impl Iterator<Item = u32>) -> u128 {
         let mut bits = self.bits.clone();
         for id in listed {
@@ -212,8 +212,8 @@ impl Constraint {
     /// Charges a call's work to the request; `Err` once the request's cap is passed.
     fn charge(&mut self, w: &Work) -> Result<(), String> {
         let cap = self.plan.request_work_cap.min(u64::MAX - 1);
-        let ok = verified::gram_budget_ok(self.spent, w.used(), cap);
-        self.spent = verified::gram_budget_charge(self.spent, w.used(), cap);
+        let ok = decisions::gram_budget_ok(self.spent, w.used(), cap);
+        self.spent = decisions::gram_budget_charge(self.spent, w.used(), cap);
         if ok {
             return Ok(());
         }
@@ -248,7 +248,7 @@ impl Constraint {
         if w.exhausted() {
             return Err(self.out_of_work());
         }
-        Ok(verified::gram_accepting(self.phase, complete))
+        Ok(decisions::gram_accepting(self.phase, complete))
     }
 
     fn key(&self) -> Key {
@@ -282,7 +282,7 @@ impl Constraint {
         self.stats.mask_ms += t0.elapsed().as_secs_f64() * 1e3;
         self.stats.mask_work_max = self.stats.mask_work_max.max(w.used());
         let add = key.entry_bytes(m.bits.len());
-        let act = verified::gram_cache_act(self.cache_bytes, add, self.plan.cache_cap);
+        let act = decisions::gram_cache_act(self.cache_bytes, add, self.plan.cache_cap);
         match act {
             GramCacheAct::GcKeep => {
                 self.cache.insert(key, Arc::clone(&m));
@@ -292,7 +292,7 @@ impl Constraint {
                 self.stats.cache_clears += 1;
             }
         }
-        self.cache_bytes = verified::gram_cache_held(act, self.cache_bytes, add);
+        self.cache_bytes = decisions::gram_cache_held(act, self.cache_bytes, add);
         Ok(m)
     }
 
@@ -317,7 +317,7 @@ impl Constraint {
 
     /// Whether the mask of the next position holds `id`, without the mask; None where only the mask can tell.
     /// All questions of a position have the work of one token together.
-    // TODO(rusty-bends-overhaul): an answer is the mask's own for every id of the vocabulary.
+    // TODO(proof #1217): an answer is the mask's own for every id of the vocabulary.
     pub fn admits(&self, probe: &mut Probe, id: u32) -> Option<bool> {
         let v = &*self.plan.vocab;
         if id as usize >= v.len() {
@@ -326,17 +326,17 @@ impl Constraint {
         let Probe { accepting, work: w } = probe;
         let accepting = *accepting;
         let ok = match (v.kind(id), self.phase) {
-            (Kind::End, _) => verified::gram_admit(true, accepting, false),
-            (Kind::Control, _) => verified::gram_admit(false, accepting, verified::gram_control_free(self.phase)),
+            (Kind::End, _) => decisions::gram_admit(true, accepting, false),
+            (Kind::Control, _) => decisions::gram_admit(false, accepting, decisions::gram_control_free(self.phase)),
             // (a token without bytes stands in no branch of the vocabulary's tree)
             (Kind::Text, _) if v.bytes(id).is_empty() => return None,
             (Kind::Text, GramPhase::GpThink) => {
                 let close = self.plan.think_close.as_ref()?;
-                verified::gram_admit(false, accepting, self.think_steps(close, id, w))
+                decisions::gram_admit(false, accepting, self.think_steps(close, id, w))
             }
             (Kind::Text, GramPhase::GpAnswer) => {
                 let next = self.plan.grammar.step_bytes_in(&self.cursor, v.bytes(id), w);
-                verified::gram_admit(false, accepting, next.is_some())
+                decisions::gram_admit(false, accepting, next.is_some())
             }
         };
         (!w.exhausted()).then_some(ok)
@@ -348,13 +348,13 @@ impl Constraint {
         let v = &*self.plan.vocab;
         let close = self.plan.think_close.as_ref().expect("a reasoning phase");
         let accepting = self.accepting(w)?;
-        let control = verified::gram_control_free(self.phase);
+        let control = decisions::gram_control_free(self.phase);
         let mut m = Mask::new(v.len());
         for id in 0..v.len() as u32 {
             let ok = match v.kind(id) {
-                Kind::End => verified::gram_admit(true, accepting, false),
-                Kind::Control => verified::gram_admit(false, accepting, control),
-                Kind::Text => verified::gram_admit(false, accepting, self.think_steps(close, id, w)),
+                Kind::End => decisions::gram_admit(true, accepting, false),
+                Kind::Control => decisions::gram_admit(false, accepting, control),
+                Kind::Text => decisions::gram_admit(false, accepting, self.think_steps(close, id, w)),
             };
             if ok {
                 m.set(id);
@@ -389,14 +389,14 @@ impl Constraint {
         let accepting = self.accepting(w)?;
         let mut m = Mask::new(v.len());
         for id in v.ids_of(Kind::End) {
-            if verified::gram_admit(true, accepting, false) {
+            if decisions::gram_admit(true, accepting, false) {
                 m.set(id);
             }
         }
         // a control token adds no text: free only where `gram_control_free` says so
-        let control = verified::gram_control_free(self.phase);
+        let control = decisions::gram_control_free(self.phase);
         for id in v.ids_of(Kind::Control) {
-            if verified::gram_admit(false, accepting, control) {
+            if decisions::gram_admit(false, accepting, control) {
                 m.set(id);
             }
         }
@@ -413,7 +413,7 @@ impl Constraint {
                 // every token without a byte of the set leaves the cursor as it is
                 let split = v.split(set);
                 for &id in &split.plain {
-                    if verified::gram_admit(false, accepting, true) {
+                    if decisions::gram_admit(false, accepting, true) {
                         m.set(id);
                     }
                 }
@@ -433,7 +433,7 @@ impl Constraint {
                 continue;
             };
             for &id in t.tokens(child) {
-                if verified::gram_admit(false, accepting, true) {
+                if decisions::gram_admit(false, accepting, true) {
                     m.set(id);
                 }
             }
@@ -458,12 +458,12 @@ impl Constraint {
         };
         match v.kind(id) {
             Kind::End => {
-                if !verified::gram_admit(true, accepting, false) {
+                if !decisions::gram_admit(true, accepting, false) {
                     return Err(refused());
                 }
             }
             Kind::Control => {
-                if !verified::gram_admit(false, accepting, verified::gram_control_free(self.phase)) {
+                if !decisions::gram_admit(false, accepting, decisions::gram_control_free(self.phase)) {
                     return Err(refused());
                 }
             }
@@ -479,14 +479,14 @@ impl Constraint {
                             break;
                         }
                     }
-                    self.phase = verified::gram_phase_step(self.phase, closed_at.is_some());
+                    self.phase = decisions::gram_phase_step(self.phase, closed_at.is_some());
                     if let Some(i) = closed_at {
                         self.kmp = 0;
                         let next = self.plan.grammar.step_bytes_in(&self.cursor, &bytes[i..], &mut w);
                         if w.exhausted() {
                             return Err(self.out_of_work());
                         }
-                        if !verified::gram_admit(false, accepting, next.is_some()) {
+                        if !decisions::gram_admit(false, accepting, next.is_some()) {
                             return Err(refused());
                         }
                         self.cursor = next.expect("admitted");
@@ -497,7 +497,7 @@ impl Constraint {
                     if w.exhausted() {
                         return Err(self.out_of_work());
                     }
-                    if !verified::gram_admit(false, accepting, next.is_some()) {
+                    if !decisions::gram_admit(false, accepting, next.is_some()) {
                         return Err(refused());
                     }
                     self.cursor = next.expect("admitted");

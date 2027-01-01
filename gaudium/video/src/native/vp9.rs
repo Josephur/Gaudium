@@ -77,7 +77,7 @@ fn colour(f: Format) -> Colour {
 
 /// Writes the probabilities where the core reads them. Of nine probabilities the last one stands
 /// apart, and rows of three fill four bytes.
-// TODO(rusty-bends-overhaul): the parts do not overlap and end below PROB_BYTES.
+// TODO(proof #1217): the parts do not overlap and end below PROB_BYTES.
 fn write_probs(p: &Probs, seg: &Segmentation, to: &mut [u8]) {
     let mut put = |at: usize, v: &[u8]| to[at..at + v.len()].copy_from_slice(v);
     let nine = |put: &mut dyn FnMut(usize, &[u8]), at: usize, ninth: usize, i: usize, v: &[u8; 9]| {
@@ -161,7 +161,7 @@ fn read_counts(from: &[u8]) -> Counts {
 }
 
 /// The data of the tiles without those that hold no block: the core is given the others only.
-// TODO(rusty-bends-overhaul): every tile that is kept lies inside `data`.
+// TODO(proof #1217): every tile that is kept lies inside `data`.
 fn tiles(h: &Header, data: &[u8]) -> Result<(Vec<u8>, Vec<u32>, Vec<u32>), String> {
     let (cols, rows) = h.tile_sizes();
     let count = cols.len() * rows.len();
@@ -333,7 +333,7 @@ impl Stream {
     }
 
     /// The three references of an inter frame, checked against what the core can scale.
-    // TODO(rusty-bends-overhaul): every reference has the frame's depth and at most twice its size, so
+    // TODO(proof #1217): every reference has the frame's depth and at most twice its size, so
     // that the scale fits its register.
     fn references(&self, h: &Header) -> Result<Vec<Ref>, String> {
         let FrameKind::Inter(refs) = &h.kind else { return Ok(Vec::new()) };
@@ -486,7 +486,7 @@ impl Stream {
 
 /// The frame as it is seen, without the samples that fill up its last blocks. The limit of the core
 /// goes by this size, so frames of one coded size can lie on both sides of it.
-// TODO(rusty-bends-overhaul): no frame with a side of `SMALL` pixels or less reaches the core.
+// TODO(proof #1217): no frame with a side of `SMALL` pixels or less reaches the core.
 fn seen(h: &Header, coded: &Shape) -> Shape {
     Shape { width: h.width, height: h.height, ..*coded }
 }

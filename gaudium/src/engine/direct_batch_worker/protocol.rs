@@ -90,7 +90,7 @@ pub(super) struct Readouts {
 }
 
 impl Readouts {
-    // TODO(rusty-bends-overhaul): a readout covers reply tokens the parent has, and each step has at
+    // TODO(proof #1217): a readout covers reply tokens the parent has, and each step has at
     // most one of each kind, in order, behind the tokens of the one before.
     pub(super) fn read(&mut self, link: &mut Link, base: u64, generated: usize) -> io::Result<Item> {
         let (step, offset, rows) = (link.recv_u64()?, link.recv_u64()?, link.recv_u64()?);
@@ -110,7 +110,7 @@ impl Readouts {
 }
 
 /// The readouts of a lane step ([`send_lanes`]), each for the request in its lane.
-// TODO(rusty-bends-overhaul): a readout reaches the request whose reply it covers, never the one
+// TODO(proof #1217): a readout reaches the request whose reply it covers, never the one
 // that was in its lane before or comes after.
 pub(super) fn read_lanes(link: &mut Link, active: &[Option<LaneJob>], generated: &[u64], readouts: &mut [Readouts]) -> io::Result<()> {
     let tap_of = |lane: usize| {
@@ -195,6 +195,7 @@ pub(super) fn send_request(link: &mut Link, prompt: &[i32], p: &GenParams, image
     link.tag(u8::from(p.non_speculative))?;
     link.send_width(p.spec_k)?;
     link.send_width(p.force_draft_k)?;
+    link.send_draft_tokens(p)?;
     link.tag(p.reuse().word())?;
     link.tag(u8::from(p.insight.is_some()))?;
     link.send_u64(p.insight.as_ref().map_or(0, InsightTap::base))?;
@@ -215,6 +216,7 @@ pub(super) fn recv_request(link: &mut Link, lane: usize, srv: &mut dyn LaneServe
     params.non_speculative = flag(link)?;
     params.spec_k = link.recv_width()?;
     params.force_draft_k = link.recv_width()?;
+    params.draft_tokens = link.recv_draft_tokens()?;
     params.set_reuse(link.code()?)?;
     let wants = flag(link)?;
     let base = link.recv_u64()?;

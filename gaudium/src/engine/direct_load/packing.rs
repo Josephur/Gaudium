@@ -14,7 +14,7 @@ use crate::engine::fp8_onescale::Codes;
 use crate::engine::shared::lease::Lease;
 use crate::live_report::{LiveReporter, WeightUpload};
 use crate::safetensors::{advise_dontneed, advise_sequential};
-use crate::synapse::upload::{cold_mapping, read_file_parallel};
+use crate::upload::{cold_mapping, read_file_parallel};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     runtime::dag::{DagSession, ResidentBuffer, UploadBuffer},
@@ -35,16 +35,17 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// A buffer whose first bytes are a piece, or why it could not be made.
 type Filled = std::result::Result<WorkBuf, String>;
 
-#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 type WorkBuf = Buffer;
 
-/// Native OpenRattle packing handle: keeps `Buffer` (including `Buffer::Pinned(UploadBuffer)`)
-/// on the card-owner thread so a parked packing worker never strands a pinned upload buffer and
-/// blocks `DagSession::drop()` from freeing DMA mappings and closing the card.
-// TODO(rusty-bends-overhaul): each `idx` is held exclusively by at most one thread at a time,
+/// Packing handle shared by plain Cargo and native OpenRattle builds on Linux x86-64: keeps
+/// `Buffer` (including `Buffer::Pinned(UploadBuffer)`) on the card-owner thread so a parked
+/// packing worker never strands a pinned upload buffer and blocks `DagSession::drop()` from
+/// freeing DMA mappings and closing the card.
+// TODO(proof #1217): each `idx` is held exclusively by at most one thread at a time,
 // and its backing `Buffer` lives in `run_with`'s `slots` until every spawned thread has exited
 // or is confirmed permanently parked (`panic_guard::is_parked`).
-#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct WorkBuf {
     idx: usize,
     ptr: *mut u8,
@@ -53,10 +54,10 @@ struct WorkBuf {
 }
 
 // SAFETY: see `WorkBuf` invariant above; each `idx` has a single exclusive holder at any instant.
-#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 unsafe impl Send for WorkBuf {}
 
-#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl WorkBuf {
     fn bytes_len(&self) -> usize {
         self.long.as_ref().map_or(self.len, Vec::len)
@@ -72,13 +73,13 @@ impl WorkBuf {
     }
 }
 
-#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 enum RecvStop {
     Disconnected,
     Stopped(String),
 }
 
-#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn recv_or_stop<T>(rx: &Receiver<T>) -> std::result::Result<T, RecvStop> {
     use std::sync::mpsc::RecvTimeoutError;
     match rx.try_recv() {
@@ -168,7 +169,7 @@ pub fn take_flag(args: &mut Vec<String>) -> std::result::Result<Option<usize>, S
 ///
 /// Never mutates the process environment; child processes inherit [`ENV`] explicitly through
 /// [`child_env`] and [`inherited_env`].
-// TODO(rusty-bends-overhaul): a stored Direct load thread override is always within 1..=256
+// TODO(proof #1217): a stored Direct load thread override is always within 1..=256
 // and never mutates the process environment after startup.
 pub fn configure(threads: usize) -> std::result::Result<(), String> {
     if !(MIN_CONFIGURED..=MAX_CONFIGURED).contains(&threads) {
@@ -245,7 +246,7 @@ fn under_way(threads: usize) -> u64 {
 /// The most host memory a load takes to send weights, however few they are and whatever they are made
 /// from: its ordinary buffers ([`heap`]; the pinned ones it has instead where it can are fewer bytes),
 /// and in each thread, the producer's included, the blocks of a file that is not in memory ([`read`]).
-// TODO(rusty-bends-overhaul): never below the buffers and blocks that are alive at one moment.
+// TODO(proof #1217): never below the buffers and blocks that are alive at one moment.
 pub(crate) fn sending(threads: usize) -> u64 {
     under_way(threads) + ((threads + 1) * (UPLOAD_CHUNK + BLOCK)) as u64
 }
@@ -253,7 +254,7 @@ pub(crate) fn sending(threads: usize) -> u64 {
 /// The host memory of a load that makes the weights `all` one behind the other and hands them to a
 /// [`Pool`] of `threads` threads, each as `[bytes it has until its last piece is on the card, bytes it
 /// takes beside them while it is made]`; with the memory it sends them through ([`sending`]).
-// TODO(rusty-bends-overhaul): never below the bytes of the weights that are alive at one moment.
+// TODO(proof #1217): never below the bytes of the weights that are alive at one moment.
 pub(crate) fn in_memory(all: impl IntoIterator<Item = [u64; 2]>, threads: usize) -> u64 {
     let [mut total, mut largest, mut second, mut making] = [0u64; 4];
     for [bytes, beside] in all {
@@ -317,7 +318,7 @@ unsafe extern "C" {
 }
 
 /// Pure thread budget helper for [`fair_threads_for_stages`] when all stages share `avail_cpus`.
-// TODO(rusty-bends-overhaul): `1 <= fair_thread_budget(avail, stages) <= 12` and
+// TODO(proof #1217): `1 <= fair_thread_budget(avail, stages) <= 12` and
 // `stages * fair_thread_budget(avail, stages) <= max(avail, stages)`.
 #[cfg(test)]
 pub(crate) fn fair_thread_budget(avail_cpus: usize, world_size: usize) -> usize {
@@ -434,7 +435,7 @@ pub(crate) fn read(src: &[u8], out: &mut [u8]) {
         read_file_parallel(&file, at + lead, blocks.get_mut(start..start + len)?, 1).ok()?.then_some((lead as usize, start, len, blocks))
     });
     match cold {
-        // TODO(rusty-bends-overhaul): lead, whole blocks and tail cover `src` once.
+        // TODO(proof #1217): lead, whole blocks and tail cover `src` once.
         Some((lead, start, len, blocks)) => {
             out[..lead].copy_from_slice(&src[..lead]);
             out[lead..lead + len].copy_from_slice(&blocks[start..start + len]);
@@ -528,23 +529,46 @@ impl<'env> SharedQueue<'env> {
     }
 }
 
-/// RAII unwind-safe shutdown guard installed inside [`thread::scope`] BEFORE the first worker
-/// thread is spawned. Guarantees parked workers are always woken and queued closures dropped
-/// even if a subsequent worker spawn fails or the producer panics inside `f(&pool)`.
-#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+/// RAII unwind-safe shutdown guard installed BEFORE the first worker thread is spawned.
+/// Guarantees parked workers are always woken, queued closures dropped, and (on Linux x86-64)
+/// every tracked worker exited or confirmed permanently parked before `queue` leaves scope.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 struct PoolCloseGuard<'a, 'env> {
     queue: &'a SharedQueue<'env>,
     /// `Some(drop_queued_tasks)` on normal return of `f(&pool)`; `None` on unwind or spawn error.
     normal_drop_tasks: Option<bool>,
 }
 
-#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 impl Drop for PoolCloseGuard<'_, '_> {
     fn drop(&mut self) {
         match self.normal_drop_tasks {
             Some(drop_tasks) => self.queue.close(drop_tasks, false),
             None => self.queue.close(true, true),
         }
+    }
+}
+
+// TODO(proof #1217): `PoolTrackerGuard` closes `queue` and waits for every started worker
+// slot to finish or park before `queue` leaves scope, on both normal return and unwind.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct PoolTrackerGuard<'a, 'env> {
+    queue: &'a SharedQueue<'env>,
+    tracker: &'a crate::panic_guard::ParkTracker,
+    spawned: Vec<usize>,
+    /// `Some(drop_queued_tasks)` on normal return of `f(&pool)`; `None` on unwind or spawn error.
+    normal_drop_tasks: Option<bool>,
+    any_parked: &'a mut bool,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Drop for PoolTrackerGuard<'_, '_> {
+    fn drop(&mut self) {
+        match self.normal_drop_tasks {
+            Some(drop_tasks) => self.queue.close(drop_tasks, false),
+            None => self.queue.close(true, true),
+        }
+        *self.any_parked = self.tracker.wait_slots(&self.spawned);
     }
 }
 
@@ -560,9 +584,9 @@ impl<T> TaskGroup<T> {
     pub(crate) fn join(mut self) -> std::result::Result<Vec<T>, String> {
         let mut out = Vec::with_capacity(self.receivers.len());
         for rx in &self.receivers {
-            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
             let got = rx.recv().map_err(|_| "a worker task ended before returning its result".to_string());
-            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             let got = match recv_or_stop(rx) {
                 Ok(v) => Ok(v),
                 Err(RecvStop::Stopped(e)) => Err(e),
@@ -604,7 +628,7 @@ pub(crate) struct Link {
     /// Bytes of a buffer.
     chunk: usize,
     threads: usize,
-    #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     tracker: Arc<crate::panic_guard::ParkTracker>,
 }
 
@@ -613,11 +637,11 @@ const GONE: &str = "the weight upload ended early";
 impl Link {
     /// Runs `f` with the threads that make the weights it names. What the weights are made from
     /// has to outlive the call.
-    // TODO(rusty-bends-overhaul): at most `self.threads` worker threads execute fill and compute
+    // TODO(proof #1217): at most `self.threads` worker threads execute fill and compute
     // tasks simultaneously, every queued job/task closure drops before `pool` returns, and an
-    // unwind or partial worker spawn failure always closes the queue before `thread::scope` joins.
+    // unwind or partial worker spawn failure always closes the queue before waiting for workers.
     pub(crate) fn pool<'env, R>(&self, f: impl FnOnce(&Pool<'_, 'env>) -> Result<R>) -> Result<R> {
-        #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
             self.pool_with_spawner(
                 |_idx, scope, task| {
@@ -629,48 +653,72 @@ impl Link {
                 f,
             )
         }
-        #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            let queue = SharedQueue::<'env>::new();
-            let mut spawned = Vec::with_capacity(self.threads);
+            self.pool_with_spawner(
+                |_idx, tracker, task| {
+                    // SAFETY: `PoolTrackerGuard::drop` waits on `tracker.wait_slots` before
+                    // `queue` leaves scope; if the producer itself parks, `run_with`'s `wait_all`
+                    // waits on the same `ParkTracker` before releasing `'env`.
+                    unsafe { tracker.spawn(task) }
+                        .map_err(|e| format!("failed to start weight packing worker: {e}").into())
+                },
+                f,
+            )
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn pool_with_spawner<'env, R>(
+        &self,
+        mut spawn_worker: impl for<'q> FnMut(
+            usize,
+            &Arc<crate::panic_guard::ParkTracker>,
+            Box<dyn FnOnce() + Send + 'q>,
+        ) -> Result<usize>,
+        f: impl FnOnce(&Pool<'_, 'env>) -> Result<R>,
+    ) -> Result<R> {
+        let queue = SharedQueue::<'env>::new();
+        let mut any_parked = false;
+        let res = {
+            let mut guard = PoolTrackerGuard {
+                queue: &queue,
+                tracker: &self.tracker,
+                spawned: Vec::with_capacity(self.threads),
+                normal_drop_tasks: None,
+                any_parked: &mut any_parked,
+            };
             let mut spawn_err: Option<Box<dyn std::error::Error>> = None;
-            for _ in 0..self.threads {
+            for idx in 0..self.threads {
                 let q = &queue;
-                // SAFETY: `self.tracker.wait_slots(&spawned)` below waits for every spawned worker
-                // to exit or confirm `is_parked`; if this producer thread itself panics and parks,
-                // `run_with` calls `wait_all()` on the same `ParkTracker` before releasing `'env`.
-                match unsafe { self.tracker.spawn(move || work(q)) } {
-                    Ok(slot) => spawned.push(slot),
+                match spawn_worker(idx, &self.tracker, Box::new(move || work(q))) {
+                    Ok(slot) => guard.spawned.push(slot),
                     Err(e) => {
-                        spawn_err = Some(format!("failed to start weight packing worker: {e}").into());
+                        spawn_err = Some(e);
                         break;
                     }
                 }
             }
-            let res = match spawn_err {
-                Some(e) => {
-                    queue.close(true, true);
-                    Err(e)
-                }
+            match spawn_err {
+                Some(e) => Err(e),
                 None => {
                     let pool = Pool { link: self, queue: &queue };
                     let res = f(&pool);
-                    queue.close(res.is_err(), false);
+                    guard.normal_drop_tasks = Some(res.is_err());
                     res
                 }
-            };
-            let any_parked = self.tracker.wait_slots(&spawned);
-            if any_parked && res.is_ok() {
-                return Err(check_stop()
-                    .err()
-                    .unwrap_or_else(|| "a thread that makes weights panicked".into())
-                    .into());
             }
-            res
+        };
+        if any_parked && res.is_ok() {
+            return Err(check_stop()
+                .err()
+                .unwrap_or_else(|| "a thread that makes weights panicked".into())
+                .into());
         }
+        res
     }
 
-    #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     fn pool_with_spawner<'env, R>(
         &self,
         mut spawn_worker: impl for<'scope, 'q> FnMut(
@@ -709,7 +757,7 @@ fn work(shared: &SharedQueue<'_>) {
                 Err(_) => return,
             };
             loop {
-                #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 if crate::signals::term_requested() || crate::panic_guard::hit().is_some() {
                     return;
                 }
@@ -724,14 +772,14 @@ fn work(shared: &SharedQueue<'_>) {
                 if q.closed {
                     return;
                 }
-                #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 {
                     q = match shared.cv.wait(q) {
                         Ok(g) => g,
                         Err(_) => return,
                     };
                 }
-                #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     q = match shared.cv.wait_timeout(q, Duration::from_millis(20)) {
                         Ok((g, _)) => g,
@@ -870,7 +918,7 @@ impl<'env> Pool<'_, 'env> {
 
     fn piece(&self, name: &Arc<str>, whole: Span, at: u64, bytes: usize) -> Result<(WorkBuf, Sender<Filled>)> {
         self.check_alive()?;
-        #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let buffer = {
             let mut buffer = self.link.free.recv().map_err(|_| GONE)?;
             if bytes > buffer.bytes().len() {
@@ -878,7 +926,7 @@ impl<'env> Pool<'_, 'env> {
             }
             buffer
         };
-        #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let buffer = {
             let mut buffer = match recv_or_stop(&self.link.free) {
                 Ok(b) => b,
@@ -898,7 +946,7 @@ impl<'env> Pool<'_, 'env> {
 
     /// The weight at `dst`, made by `fill(at, out)` in pieces `out` that start at byte `at` of it.
     /// Every piece but the last is a whole number of `step` bytes.
-    // TODO(rusty-bends-overhaul): the pieces cover `dst` once, in order, each at a multiple of
+    // TODO(proof #1217): the pieces cover `dst` once, in order, each at a multiple of
     // `step`, and none is longer than a buffer or, where a step is, than one step.
     pub(crate) fn pack(
         &self,
@@ -1025,10 +1073,10 @@ fn heap(threads: usize) -> Vec<Buffer> {
 
 /// Runs `produce` on its own thread and sends every piece it names to `sink`, on this one. The
 /// pieces are made in `buffers`, all of one length.
-// TODO(rusty-bends-overhaul): every buffer is free, held by one named piece or under way, and this
+// TODO(proof #1217): every buffer is free, held by one named piece or under way, and this
 // thread waits for a name only while none is under way, so it and the producer never wait for each
 // other.
-#[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn run_with<R: Send>(
     threads: usize,
     buffers: Vec<Buffer>,
@@ -1085,7 +1133,7 @@ fn run_with<R: Send>(
     })
 }
 
-#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run_with<R: Send>(
     threads: usize,
     buffers: Vec<Buffer>,
@@ -1108,17 +1156,42 @@ fn run_with<R: Send>(
     let tracker = crate::panic_guard::ParkTracker::new();
     let link = Link { pieces, free, chunk, threads, tracker: Arc::clone(&tracker) };
     let (res_tx, res_rx) = channel::<std::result::Result<R, String>>();
-    // SAFETY: `tracker.wait_all()` below waits until the producer and every pool worker have
-    // either exited or confirmed `panic_guard::is_parked` before `slots` or borrowed state drop.
+    // Declared AFTER `slots` so on normal return OR unwind in `sink`, `channels` drop FIRST
+    // (waking any blocked producer/workers), then `tracker.wait_all()` confirms every thread has
+    // exited or parked BEFORE `slots` drops.
+    // TODO(proof #1217): no `WorkBuf` pointer outlives `slots`, including on `sink` unwind.
+    struct RunGuard {
+        channels: Option<(Receiver<Piece>, Sender<WorkBuf>)>,
+        tracker: Arc<crate::panic_guard::ParkTracker>,
+        any_parked: bool,
+    }
+    impl Drop for RunGuard {
+        fn drop(&mut self) {
+            drop(self.channels.take());
+            self.any_parked = self.tracker.wait_all();
+        }
+    }
+    let mut run_guard = RunGuard {
+        channels: Some((named, back)),
+        tracker: Arc::clone(&tracker),
+        any_parked: false,
+    };
+    // SAFETY: `run_guard` calls `tracker.wait_all()` before `slots` or borrowed state drop.
     let spawn_res = unsafe {
         tracker.spawn(move || {
-            let _ = res_tx.send(produce(&link).map_err(|e| e.to_string()));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                produce(&link).map_err(|e| e.to_string())
+            }));
+            if let Ok(res) = outcome {
+                let _ = res_tx.send(res);
+            }
         })
     };
     if let Err(e) = spawn_res {
         return Err(format!("failed to start weight packing producer: {e}").into());
     }
     let sent = (|| -> Result<()> {
+        let (named, back) = run_guard.channels.as_ref().expect("channels live");
         loop {
             let piece = match named.try_recv() {
                 Ok(piece) => piece,
@@ -1135,7 +1208,7 @@ fn run_with<R: Send>(
                     None if e == TryRecvError::Disconnected => return Ok(()),
                     None => {
                         let t = Instant::now();
-                        let piece = match recv_or_stop(&named) {
+                        let piece = match recv_or_stop(named) {
                             Ok(piece) => piece,
                             Err(RecvStop::Disconnected) => return Ok(()),
                             Err(RecvStop::Stopped(e)) => return Err(e.into()),
@@ -1172,11 +1245,11 @@ fn run_with<R: Send>(
     })();
     // Stop waiting for buffers/pieces, then wait until every spawned thread has exited or parked
     // before dropping `slots` (reclaiming all non-in-flight `UploadBuffer`s for `DagSession`).
-    drop((named, back));
+    drop(run_guard.channels.take());
     let any_parked = tracker.wait_all();
+    drop(run_guard);
     drop(slots);
     times.all = start.elapsed();
-    sent?;
     if any_parked {
         return Err(check_stop()
             .err()
@@ -1186,6 +1259,7 @@ fn run_with<R: Send>(
     let made = res_rx
         .try_recv()
         .map_err(|_| "the thread that reads the weights panicked")?;
+    sent?;
     Ok((made?, times))
 }
 
@@ -1208,7 +1282,7 @@ fn pinned(threads: usize, free: u64) -> usize {
 
 /// The buffers of a load and how many of them are pinned: as many as [`pinned`] says, made by
 /// `pin`, or ordinary ones where there are none to be had. They only cost the load some speed.
-// TODO(rusty-bends-overhaul): a load always has buffers, all of one kind and one length.
+// TODO(proof #1217): a load always has buffers, all of one kind and one length.
 fn buffers(threads: usize, free: u64, pin: impl FnOnce(usize) -> Result<Vec<Buffer>>) -> (Vec<Buffer>, usize) {
     match pinned(threads, free) {
         0 => (heap(threads), 0),
@@ -1223,7 +1297,7 @@ fn buffers(threads: usize, free: u64, pin: impl FnOnce(usize) -> Result<Vec<Buff
 /// goes on to close it. A drain that fails is written behind the first reason, which then no longer
 /// ends the text, so a stop with a failed drain is not taken for a clean one
 /// (`direct_owner::end_of_failed_load`).
-// TODO(rusty-bends-overhaul): the error of a failed load ends with its own reason iff its uploads
+// TODO(proof #1217): the error of a failed load ends with its own reason iff its uploads
 // drained without a complaint.
 fn drained<R>(done: Result<R>, drain: impl FnOnce() -> Result<()>) -> Result<R> {
     done.map_err(|first| match drain() {
@@ -1266,7 +1340,7 @@ impl Sink for Transfers<'_> {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a buffer is given back after its transfer, and with the piece it
+    // TODO(proof #1217): a buffer is given back after its transfer, and with the piece it
     // was sent for: both queues are in the order of the uploads.
     fn back(&mut self, wait: bool) -> Result<Option<Buffer>> {
         let session = &mut *self.card.session;
@@ -1614,7 +1688,7 @@ mod tests {
     fn configured_threads_reach_workers_and_children_without_mutating_env() {
         use std::ffi::{OsStr, OsString};
         use std::path::{Path, PathBuf};
-        use std::process::Command;
+        use gaudium_base::process::Command;
         const CASE_VAR: &str = "PACKING_LOAD_THREADS_ISOLATED_CASE";
         const TEST_NAME: &str = "engine::direct_load::packing::tests::configured_threads_reach_workers_and_children_without_mutating_env";
 
@@ -2120,20 +2194,30 @@ mod tests {
                         move |link| {
                             let (ready_tx, ready_rx) = channel::<()>();
                             link.pool_with_spawner(
-                                |idx, scope, task| {
+                                |idx, spawner, task| {
                                     if idx == 0 {
                                         let sf = Arc::clone(&s_flag);
                                         let ef = Arc::clone(&e_flag);
                                         let tx = ready_tx.clone();
-                                        thread::Builder::new()
-                                            .spawn_scoped(scope, move || {
-                                                sf.store(true, Ordering::Release);
-                                                let _ = tx.send(());
-                                                task();
-                                                ef.store(true, Ordering::Release);
-                                            })
-                                            .map(|_| ())
-                                            .map_err(|e| e.into())
+                                        let run = move || {
+                                            sf.store(true, Ordering::Release);
+                                            let _ = tx.send(());
+                                            task();
+                                            ef.store(true, Ordering::Release);
+                                        };
+                                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                                        {
+                                            // SAFETY: `pool_with_spawner` waits on the tracker before
+                                            // returning or unwinding.
+                                            unsafe { spawner.spawn(run) }.map_err(|e| e.into())
+                                        }
+                                        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                                        {
+                                            thread::Builder::new()
+                                                .spawn_scoped(spawner, run)
+                                                .map(|_| ())
+                                                .map_err(|e| e.into())
+                                        }
                                     } else {
                                         // Ensure worker 0 is already running and parked on Condvar.
                                         ready_rx
@@ -2172,5 +2256,67 @@ mod tests {
                 assert_eq!(err_msg, "EAGAIN spawning worker 1");
             }
         }
+    }
+
+    /// `#1131` Part 1: in the plain Cargo build, a fault signal parking a packing worker thread
+    /// ends `packing::run` promptly so the card owner drains and closes its mock card cleanly.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn parked_packing_worker_lets_owner_drain_mock_card_in_plain_cargo() {
+        const CHILD: &str = "PACKING_PARK_CHILD";
+        const DIR: &str = "PACKING_PARK_DIR";
+        if let Ok(dir) = std::env::var(DIR) {
+            if std::env::var_os(CHILD).is_some() {
+                let dir = std::path::PathBuf::from(dir);
+                crate::signals::install();
+                crate::panic_guard::install().unwrap();
+                crate::panic_guard::set_limit(Duration::from_secs(10));
+                crate::panic_guard::only_the_guard_may_stop();
+                let opened = crate::panic_guard::opening().unwrap();
+                let card = std::fs::File::open(dir.join("accel/accel0")).unwrap();
+                let span = place(64);
+                let res = run(
+                    2,
+                    move |link| {
+                        link.pool(|pool| {
+                            pool.pack("w", span, 64, |_, _| {
+                                gaudium_base::trial_panic(0);
+                                Ok(())
+                            })
+                        })
+                    },
+                    |_, _| Ok(()),
+                );
+                assert!(res.is_err(), "packing::run must fail when a worker parks: {res:?}");
+                drop(card);
+                opened.closed(true);
+                std::fs::write(dir.join("drained"), "ok").unwrap();
+                std::process::exit(0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("gaudium-pack-park-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("accel")).unwrap();
+        std::fs::write(dir.join("accel/accel0"), "").unwrap();
+        let name = concat!(module_path!(), "::parked_packing_worker_lets_owner_drain_mock_card_in_plain_cargo")
+            .strip_prefix("gaudium::")
+            .unwrap();
+        let start = Instant::now();
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .env(DIR, &dir)
+            .output()
+            .unwrap();
+        let drained = dir.join("drained").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            out.status.code(),
+            Some(crate::panic_guard::EXIT_CODE),
+            "drained={drained} took={:?}\nstderr={}",
+            start.elapsed(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(drained && start.elapsed() < Duration::from_secs(10));
     }
 }

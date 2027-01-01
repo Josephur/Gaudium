@@ -1,14 +1,15 @@
+//! The card session of the replay tools for captured experts.
+//!
 //! Sole stock-SCAL owner for the Qwen4 expert replay. No general
 //! command upload or foreign device address is accepted. Tier B ABI source
 //! HCL 11f9114 dependencies/scal/scal.h. Stream geometry and ordering follow
 //! the Tier A Direct SCAL results in G2CFirm 47989d3.
 
 pub(super) mod chain;
-pub(super) mod hot;
 use super::{Memory, BANK_BYTES, EXPERTS, PAGE, PROGRAMS};
 use crate::engine::shared::lease::{error, Exclusive, Lease, STOPPED_BEFORE_OPEN};
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
-use g2cf_exec::packets::{Ccb, Completion, Direction, Job, Transfer};
+use g2cf_exec::packets::{Ccb, Completion, Direction, Transfer};
 use g2cf_exec::scal::{
     self, Api, BufferInfo, ClusterInfo, CompletionGroupInfoV3, Handle, PoolInfo, StreamInfo,
 };
@@ -45,7 +46,7 @@ enum Pool {
     Weights,
 }
 
-// TODO(rusty-bends-overhaul): An allocation fits its pool at the same offset in both address spaces.
+// TODO(proof #1217): An allocation fits its pool at the same offset in both address spaces.
 fn validate_buffer(pool: PoolInfo, b: Buffer, align: u64, kind: Pool) -> Result<()> {
     let va = b.info.device_address;
     let off = va
@@ -117,7 +118,7 @@ fn open_result(open: impl FnOnce() -> i32) -> (i32, i32) {
     (fd, code)
 }
 
-// TODO(rusty-bends-overhaul): each attempt requires a live grant, and only -1 with fresh ENOMEM allows another.
+// TODO(proof #1217): each attempt requires a live grant, and only -1 with fresh ENOMEM allows another.
 fn open_with_retry(
     mut verify: impl FnMut() -> Result<()>,
     mut open: impl FnMut() -> (i32, i32),
@@ -284,7 +285,7 @@ impl Context {
         Ok(b)
     }
 
-    // TODO(rusty-bends-overhaul): Never reuse or release a mapping while its completion is pending.
+    // TODO(proof #1217): Never reuse or release a mapping while its completion is pending.
     fn drain(&mut self) -> Result<()> {
         let Some((cg, target)) = self.pending else {
             return Ok(());
@@ -356,7 +357,7 @@ struct Queue {
     counter: u64,
 }
 
-// TODO(rusty-bends-overhaul): One padded CCB leaves a fetch of headroom even across wrap.
+// TODO(proof #1217): One padded CCB leaves a fetch of headroom even across wrap.
 fn ring_write(pi: u32, bytes: usize, alignment: u32) -> Result<(usize, usize, u32)> {
     if !alignment.is_power_of_two()
         || alignment > 256
@@ -375,7 +376,7 @@ fn ring_write(pi: u32, bytes: usize, alignment: u32) -> Result<(usize, usize, u3
     ))
 }
 
-// TODO(rusty-bends-overhaul): Each channel's signal advances only its own V3 group by one.
+// TODO(proof #1217): Each channel's signal advances only its own V3 group by one.
 fn binding(
     stream: StreamInfo,
     cg: CompletionGroupInfoV3,
@@ -414,10 +415,10 @@ fn binding(
     })
 }
 
-// TODO(rusty-bends-overhaul): Every enclosed outer barrier adds one CG increment within the 128-credit window.
+// TODO(proof #1217): Every enclosed outer barrier adds one CG increment within the 128-credit window.
 fn completion_target(current: u64, increments: usize) -> Result<u64> {
     if !matches!(increments, 1 | EXPERTS) {
-        return Err("unsupported W12 batch size".into());
+        return Err("unsupported expert batch size".into());
     }
     current
         .checked_add(increments as u64)
@@ -513,57 +514,12 @@ impl Queue {
     }
 }
 
-// TODO(rusty-bends-overhaul): A page is executable only after exact upload and independent D2H verification.
-#[derive(Clone, Copy)]
-enum PageState {
-    Empty,
-    Written,
-    Verified(Job),
-}
-
-fn page_index(pages: Span, span: Span) -> Result<usize> {
-    if !pages.contains(span) || span.bytes() != PAGE || span.address() % PAGE != 0 {
-        return Err("expected one owned, aligned EW12 command page".into());
-    }
-    let index = ((span.address() - pages.address()) / PAGE) as usize;
-    if index >= PROGRAMS {
-        return Err("EW12 command index out of range".into());
-    }
-    Ok(index)
-}
-
-fn matches_job(state: PageState, j: Job) -> bool {
-    let PageState::Verified(want) = state else {
-        return false;
-    };
-    j.program == want.program
-        && j.program_bytes == want.program_bytes
-        && j.group == want.group
-        && j.completions == want.completions
-        && j.context == want.context
-        && j.ecb == want.ecb
-        && j.per_engine == want.per_engine
-}
-
-// TODO(rusty-bends-overhaul): One publication targets either a single known job
-// or a full ordered bank. Mixing placements could overwrite an earlier output.
-fn verified_batch(state: &[PageState; PROGRAMS], jobs: &[Job]) -> bool {
-    match jobs {
-        [job] => state.iter().any(|&s| matches_job(s, *job)),
-        group if group.len() == EXPERTS => state
-            .chunks_exact(EXPERTS)
-            .any(|bank| bank.iter().zip(group).all(|(&s, &j)| matches_job(s, j))),
-        _ => false,
-    }
-}
-
 pub(super) struct Device {
     ctx: Context,
     queues: [Queue; 3],
     staging: Buffer,
     memory: Memory,
     signals: u32,
-    state: [PageState; PROGRAMS],
 }
 
 impl Device {
@@ -608,7 +564,6 @@ impl Device {
             staging,
             memory: Memory::new(sram, pages, weights)?,
             signals: cluster.num_completions,
-            state: [PageState::Empty; PROGRAMS],
         })
     }
 
@@ -619,26 +574,18 @@ impl Device {
         self.signals
     }
 
-    pub(super) fn upload(&mut self, dst: Span, data: &[u8]) -> Result<()> {
-        if dst.bytes() != data.len() as u64 {
-            return Err("EW12 upload length mismatch".into());
-        }
-        let page = if self.memory.sram.contains(dst) || self.memory.weights.contains(dst) {
-            None
+    // TODO(proof #1217): Data goes only to the SRAM or the weight bank of this session, never to a command page.
+    fn data(&self, span: Span) -> Result<()> {
+        if self.memory.sram.contains(span) || self.memory.weights.contains(span) {
+            Ok(())
         } else {
-            let i = page_index(self.memory.pages, dst)?;
-            self.state[i] = PageState::Empty;
-            let (_, expected) = super::command(self.memory, i, self.signals)?;
-            if expected != data {
-                return Err("refusing unrecognized EW12 command bytes".into());
-            }
-            Some(i)
-        };
-        self.transfer_to(dst, data)?;
-        if let Some(i) = page {
-            self.state[i] = PageState::Written;
+            Err("expert data outside the SRAM and weight bank".into())
         }
-        Ok(())
+    }
+
+    pub(super) fn upload(&mut self, dst: Span, data: &[u8]) -> Result<()> {
+        self.data(dst)?;
+        self.transfer_to(dst, data)
     }
 
     // Private transport. Callers must first bind the destination to a checked allocation.
@@ -668,26 +615,8 @@ impl Device {
     }
 
     pub(super) fn download(&mut self, src: Span) -> Result<Vec<u8>> {
-        let page = if self.memory.sram.contains(src) || self.memory.weights.contains(src) {
-            None
-        } else {
-            let i = page_index(self.memory.pages, src)?;
-            if matches!(self.state[i], PageState::Empty) {
-                return Err("EW12 command page has not been written".into());
-            }
-            self.state[i] = PageState::Written;
-            Some(i)
-        };
-        let out = self.transfer_from(src)?;
-        if let Some(i) = page {
-            let (job, expected) = super::command(self.memory, i, self.signals)?;
-            if out != expected {
-                self.state[i] = PageState::Empty;
-                return Err(format!("EW12 command page {i} failed readback"));
-            }
-            self.state[i] = PageState::Verified(job);
-        }
-        Ok(out)
+        self.data(src)?;
+        self.transfer_from(src)
     }
 
     fn transfer_from(&mut self, src: Span) -> Result<Vec<u8>> {
@@ -709,20 +638,6 @@ impl Device {
             unsafe { ptr::copy_nonoverlapping(stage, chunk.as_mut_ptr(), chunk.len()) };
         }
         Ok(out)
-    }
-
-    /// Each expert has its own destination, program page and outer barrier.
-    /// The eight-barrier form publishes once and waits for the final ordered credit.
-    pub(super) fn compute(&mut self, jobs: &[Job]) -> Result<Duration> {
-        if !verified_batch(&self.state, jobs) {
-            return Err("EW12 batch requires a verified command page per expert".into());
-        }
-        self.queues[0].run(&mut self.ctx, jobs.len(), |ccb, cg| {
-            for job in jobs {
-                ccb.compute(cg.index, cg, std::slice::from_ref(job))?;
-            }
-            Ok(())
-        })
     }
 
     pub(super) fn close(mut self) -> Result<()> {
@@ -915,70 +830,6 @@ mod tests {
             },
         ] {
             assert!(binding(stream, bad, ring, 1).is_err());
-        }
-    }
-
-    #[test]
-    fn batch_requires_one_complete_verified_bank() {
-        let memory = super::super::test_memory();
-        let jobs: [Job; PROGRAMS] =
-            std::array::from_fn(|i| super::super::command(memory, i, 4).unwrap().0);
-        let mut state = jobs.map(PageState::Verified);
-        assert!(verified_batch(&state, &jobs[..EXPERTS]));
-        assert!(verified_batch(&state, &jobs[EXPERTS..]));
-        assert!(verified_batch(&state, &jobs[PROGRAMS - 1..]));
-        assert!(!verified_batch(&state, &[]));
-        assert!(!verified_batch(&state, &jobs[..2]));
-        assert!(!verified_batch(&state, &jobs[1..=EXPERTS]));
-        assert!(!verified_batch(&state, &jobs));
-        state[EXPERTS] = PageState::Written;
-        assert!(!verified_batch(&state, &jobs[EXPERTS..]));
-    }
-
-    #[test]
-    fn job_requires_matching_verified_page_and_all_fields() {
-        let memory = super::super::test_memory();
-        let Memory { pages, sram, .. } = memory;
-        assert_eq!(
-            page_index(pages, pages.subspan(7 * PAGE, PAGE).unwrap()).unwrap(),
-            7
-        );
-        assert!(page_index(pages, pages.subspan(1, PAGE).unwrap()).is_err());
-        assert!(page_index(pages, pages).is_err());
-        assert!(page_index(pages, sram.subspan(0, PAGE).unwrap()).is_err());
-        let (j, _) = super::super::command(memory, 0, 4).unwrap();
-        let valid = PageState::Verified(j);
-        assert!(!matches_job(PageState::Empty, j));
-        assert!(!matches_job(PageState::Written, j));
-        assert!(matches_job(valid, j));
-        for bad in [
-            Job {
-                program: j.program + PAGE,
-                ..j
-            },
-            Job {
-                program_bytes: 0,
-                ..j
-            },
-            Job { context: None, ..j },
-            Job {
-                completions: 2,
-                ..j
-            },
-            Job {
-                ecb: j.ecb + 256,
-                ..j
-            },
-            Job {
-                per_engine: false,
-                ..j
-            },
-            Job {
-                group: g2cf_exec::packets::Group::Tpc,
-                ..j
-            },
-        ] {
-            assert!(!matches_job(valid, bad));
         }
     }
 }

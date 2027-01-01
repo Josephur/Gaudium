@@ -46,7 +46,7 @@ pub(super) struct Blocks {
 }
 
 impl Capture {
-    // TODO(rusty-bends-overhaul): exactly two admitted windows circulate between the scheduler and writer, independent of image length.
+    // TODO(proof #1217): exactly two admitted windows circulate between the scheduler and writer, independent of image length.
     pub(super) fn new(
         layout: Layout,
         pos: usize,
@@ -107,7 +107,7 @@ impl Capture {
         }
     }
 
-    // TODO(rusty-bends-overhaul): read one complete frame in rank order, never wait for a file or read a reused lane.
+    // TODO(proof #1217): read one complete frame in rank order, never wait for a file or read a reused lane.
     pub(in super::super) fn advance(
         slot: &mut VecDeque<Self>,
         link: &mut Link<'_>,
@@ -185,7 +185,7 @@ impl Capture {
 }
 
 impl Blocks {
-    // TODO(rusty-bends-overhaul): the rank directory and all subsequent reads share a single forward-only verified reader.
+    // TODO(proof #1217): the rank directory and all subsequent reads share a single forward-only verified reader.
     pub(super) fn prepare(&mut self, disk: &Store, ids: &[i32], cancel: &AtomicBool) {
         use std::io::Read;
         let Some((plan, reply)) = self.proposal.take() else {
@@ -220,7 +220,7 @@ impl Blocks {
         }
     }
 
-    // TODO(rusty-bends-overhaul): never mix frames from a failed splice with the replacement full image.
+    // TODO(proof #1217): never mix frames from a failed splice with the replacement full image.
     pub(super) fn retry_full(&mut self) -> bool {
         let Some(parent) = self.parent.take().filter(|p| p.reader.failed()) else {
             return false;
@@ -232,7 +232,7 @@ impl Blocks {
         parent.reply.send(Decision::Full(Some(read))).is_ok()
     }
 
-    // TODO(rusty-bends-overhaul): file blocks concatenate exact stage bytes, excluding window padding even at rank boundaries.
+    // TODO(proof #1217): file blocks concatenate exact stage bytes, excluding window padding even at rank boundaries.
     pub(super) fn append(
         &mut self,
         block: &mut Vec<u8>,
@@ -317,11 +317,7 @@ mod tests {
         }
         let mut slot = VecDeque::from([capture]);
         let mut next = 0;
-        let mut link = Link {
-            stages: &[],
-            lane: 0,
-            next: &mut next,
-        };
+        let mut link = Link::new(&[], &mut next, 0);
         assert!(!Capture::advance(&mut slot, &mut link).unwrap());
         let mut block = Vec::new();
         blocks.append(&mut block, 4, false).unwrap();

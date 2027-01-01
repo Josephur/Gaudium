@@ -1,3 +1,5 @@
+//! DFusion beside a served model: learning, evaluation and checkpoints.
+//!
 //! The device stays with Gaudium's normal owner. A bounded CPU worker
 //! consumes verified examples and checkpoints snapshots off the decode path.
 //! Background target calls are short, cancellable jobs on that same owner.
@@ -522,7 +524,7 @@ impl Runtime {
             keys: crate::engine::load_formats::Cache::of(cfg.kv_dtype, false).keys().into(),
             drafter: draft.and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         };
-        // TODO(rusty-bends-overhaul): two formats share a name here only when they compute the same bits.
+        // TODO(proof #1217): two formats share a name here only when they compute the same bits.
         let resolved = match resolved {
             // (the name that seeds of all-weights FP8 have carried from the start)
             WeightPrecision::Fp8All => WeightPrecision::Fp8,
@@ -688,7 +690,7 @@ impl Runtime {
         let start = Instant::now();
         // Enter train even when the queue looks empty. The worker could
         // have popped the final batch and still hold the progress lock.
-        // TODO(rusty-bends-overhaul): consume only permitted examples from
+        // TODO(proof #1217): consume only permitted examples from
         // the current epoch, stopping at the next validation boundary.
         while sh.foreground.load(Ordering::Acquire) == 0
             && sh.ring.enabled.load(Ordering::Acquire)
@@ -927,7 +929,7 @@ impl Runtime {
     }
 }
 
-// TODO(rusty-bends-overhaul): one guard per queued or running request,
+// TODO(proof #1217): one guard per queued or running request,
 // including bypass and other models. Only the final drop can resume idle
 // learning. Nested generation also uses a guard for standalone CLI calls.
 pub(crate) struct Foreground<'a>(&'a Runtime);
@@ -989,8 +991,9 @@ impl Runtime {
     }
 
     /// Used to label a request before it reaches the queue. A cold seed
-    /// and a category routed to the target both run at K=0.
-    pub(crate) fn uses_drafter(&self, ids: &[i32], request: Request<'_>) -> bool {
+    /// and a category routed to the target both run at K=0. A request that `named` its number of drafts
+    /// is not routed.
+    pub(crate) fn uses_drafter(&self, ids: &[i32], request: Request<'_>, named: bool) -> bool {
         let sh = &self.shared;
         let modes = sh.modes();
         if sh.teacher_only {
@@ -1007,7 +1010,7 @@ impl Runtime {
                 && request.current(self.admission_version()),
         );
         let p = sh.progress.lock().unwrap();
-        (sh.backend != Backend::Seed || p.state.active.is_some()) && !self.bypass(&p.state, task)
+        (sh.backend != Backend::Seed || p.state.active.is_some()) && (named || !self.bypass(&p.state, task))
     }
     fn task(&self, ids: &[i32]) -> (u8, u32) {
         let s = &self.shared;
@@ -1094,7 +1097,7 @@ impl Runtime {
         }
         let live = (modes.passive || modes.idle) && request.current(version);
         let explicit = label.map(|v| sh.course.group(v));
-        // TODO(rusty-bends-overhaul): no media sentinel or image prompt ID
+        // TODO(proof #1217): no media sentinel or image prompt ID
         // can enter a prompt label, classifier, discovery pass or replay.
         let prompts = !media && o.source.prompts();
         let (task, tasks) = self.request_group(ids, explicit, live && !media);
@@ -1112,7 +1115,8 @@ impl Runtime {
             let collect = listen && progress.learning();
             let capture = listen && o.source.responses();
             let skip =
-                self.bypass(s, task) && params.spec_k.is_none() && params.force_draft_k.is_none();
+                self.bypass(s, task) && params.spec_k.is_none() && params.force_draft_k.is_none()
+                    && !matches!(params.draft_tokens, crate::engine::shared::spec::DraftTokens::Fixed(_));
             let stride = if capture && collect && !seed {
                 sh.stride.load(Ordering::Acquire)
             } else {
@@ -1894,7 +1898,7 @@ mod tests {
             .unwrap()
             .finish(&[-1; 3], &reports);
         assert_eq!(rt.shared.ring.len(), 14);
-        assert!(!rt.uses_drafter(&ids, Request::text(None)));
+        assert!(!rt.uses_drafter(&ids, Request::text(None), false));
         let mut eng = Teacher::default();
         rt.finish_cli(&mut eng).unwrap();
         assert_eq!(eng.counter, 0);
@@ -2588,7 +2592,7 @@ mod tests {
         let mut eng = Teacher::default();
         let o = lab.options("idle");
         let rt = lab.runtime(o.clone());
-        assert!(!rt.uses_drafter(&[], Request::text(None)));
+        assert!(!rt.uses_drafter(&[], Request::text(None), false));
         let before = run(&rt, &mut eng);
         rt.finish_cli(&mut eng).unwrap();
         {
@@ -2597,7 +2601,7 @@ mod tests {
         }
         rt.control("promote", None).unwrap();
         rt.control("modes", Some("paused")).unwrap();
-        assert!(rt.uses_drafter(&[], Request::text(None)));
+        assert!(rt.uses_drafter(&[], Request::text(None), false));
         let after = run(&rt, &mut eng);
         assert_eq!(after.generated_tokens, before.generated_tokens);
         assert!(after.draft_accepted > 0 && before.drafted == 0);

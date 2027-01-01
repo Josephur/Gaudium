@@ -117,7 +117,7 @@ impl Drawn<'_> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a sample is only compared with samples inside the picture.
+    // TODO(proof #1217): a sample is only compared with samples inside the picture.
     fn offset_block<S: Sample>(&self, from: &[S], to: &mut [S], plane: usize, b: usize, o: &Offsets) {
         let half = usize::from(plane > 0);
         let depth = self.depth[half];

@@ -14,7 +14,7 @@ pub(crate) const ENV: &str = "GAUDIUM_Q4_DIRECT_PROMPT_BLOCK";
 /// Finish a complete block with one row of the final layer, or retain narrow final tiles.
 pub(super) const READOUT: &str = "GAUDIUM_Q4_DIRECT_BLOCK_READOUT";
 
-// TODO(rusty-bends-overhaul): only the measured converted FP8-all load with BF16 KV
+// TODO(proof #1217): only the measured converted FP8-all load with BF16 KV
 // can change the final tile and its scratch lifetimes.
 pub(super) fn readout_enabled(spec: &ModelSpec, flag: std::result::Result<String, std::env::VarError>) -> Result<bool> {
     let enabled = match flag {
@@ -26,9 +26,9 @@ pub(super) fn readout_enabled(spec: &ModelSpec, flag: std::result::Result<String
     Ok(enabled && spec.fp8_weights && spec.fp8_moe_experts && spec.bf16_sites.is_empty() && !spec.fp8_values && !spec.fp8_quantized)
 }
 
-// TODO(rusty-bends-overhaul): only a route arena capacity error permits narrow tiles.
+// TODO(proof #1217): only a route arena capacity error permits narrow tiles.
 // Session health and private reservation checks must still fail the load.
-fn optional_routes<T>(allocation: Result<T>) -> Result<Option<T>> {
+pub(super) fn optional_routes<T>(allocation: Result<T>) -> Result<Option<T>> {
     match allocation {
         Ok(words) => Ok(Some(words)),
         Err(e) if e.downcast_ref() == Some(&g2cf_exec::arena::Error::Capacity) => Ok(None),
@@ -117,7 +117,7 @@ impl Objects {
 
     /// The tile it is made of, if that one is among the `loaded` widths: over another one it would have
     /// other rows, in a workspace planned for these.
-    // TODO(rusty-bends-overhaul): a block is prepared only over the tile it was planned for.
+    // TODO(proof #1217): a block is prepared only over the tile it was planned for.
     pub(super) fn tile<'p>(&self, plans: &'p [RowsPlan], loaded: &[u64]) -> Option<&'p RowsPlan> {
         plans.iter().find(|p| p.prompt_only && p.rows == self.tile && loaded.contains(&p.rows))
     }
@@ -149,9 +149,10 @@ impl Block {
     }
 
     /// Prepares the block of the tile `plan` on the session's buffers. `drafted`: a drafter on the
-    /// card reads the prompts too.
-    // TODO(rusty-bends-overhaul): a block is loaded whole or leaves no program behind.
-    pub(super) fn prepare(s: &mut Session<'_, '_>, plan: &RowsPlan, own: &Objects, drafted: bool) -> Result<Self> {
+    /// card reads the prompts too. `None`: no room for its route words, and nothing was made. An error behind
+    /// them has released every program. The words and the windows of the kernels staged so far stay the session's.
+    // TODO(proof #1217): a block is loaded whole or leaves no program behind.
+    pub(super) fn prepare(s: &mut Session<'_, '_>, plan: &RowsPlan, own: &Objects, drafted: bool) -> Result<Option<Self>> {
         let block = Plan::with_readout(plan, own.parts, own.readout)?;
         let scratch = s.buf.scratch.span();
         if block.bytes > scratch.bytes() || s.settle.is_none() {
@@ -159,8 +160,8 @@ impl Block {
         }
         let model = s.buf.model.span();
         let words = s.pairs.iter().find(|p| p.plan.rows == plan.rows).ok_or("a prompt block without its tile")?.storage.span();
-        let routes = s.s.alloc_compact_routes(own.routes)?;
-        // TODO(rusty-bends-overhaul): the words of the other descriptors are zero before any
+        let Some(routes) = optional_routes(s.s.alloc_compact_routes(own.routes))? else { return Ok(None) };
+        // TODO(proof #1217): the words of the other descriptors are zero before any
         // program reads them, and no publisher writes one.
         let clear = vec![0; usize::try_from(routes.bytes())?];
         s.s.upload(routes, &clear)?;
@@ -225,8 +226,10 @@ impl Block {
         match (uses, inputs) {
             (Ok(uses), Ok(inputs)) => {
                 let this = this(inputs, uses);
-                this.verify(s.s)?;
-                Ok(this)
+                match this.verify(s.s) {
+                    Ok(()) => Ok(Some(this)),
+                    Err(e) => super::super::cleanup::finish(Err(e), "release a prompt block", this.release(s.s)),
+                }
             }
             (Err(e), _) | (_, Err(e)) => {
                 super::super::cleanup::finish(Err(e), "release a prompt block", this(vec![], vec![]).release(s.s))
@@ -266,7 +269,7 @@ impl Session<'_, '_> {
     /// programs. Then, and when a program fails, the lane still stands in front of the block: a
     /// block writes side 1 of the state pairs, which only [`settle::Settle::tile`] makes the lane's,
     /// its own workspace, and rows of the caches behind the lane's cursor.
-    // TODO(rusty-bends-overhaul): the lane is settled, every row of the block is a prompt row,
+    // TODO(proof #1217): the lane is settled, every row of the block is a prompt row,
     // a final block has a separate readout, and nothing the lane reads changes before the block is done.
     pub(super) fn read_block(&mut self, l: &Lane, input: &[i32], next: Option<Vec<i32>>, cancelled: &impl Fn() -> bool) -> Result<Option<Reply>> {
         self.read_block_in(l, input, next.map(|tokens| (&[][..], tokens)), cancelled, None)
@@ -366,7 +369,7 @@ struct Readout {
     inputs: [(Span, Span); 2],
 }
 
-// TODO(rusty-bends-overhaul): the suffix contains exactly the final layer and readout, one
+// TODO(proof #1217): the suffix contains exactly the final layer and readout, one
 // complete routed pass and no acceptance, recurrent or earlier-layer work.
 fn last_layer(seq: &Sequence) -> Result<Section<'_>> {
     let last = |label: &String| split_layer(label).is_some_and(|(l, _)| l == LAYERS - 1);
@@ -387,7 +390,7 @@ fn last_layer(seq: &Sequence) -> Result<Section<'_>> {
     })
 }
 
-// TODO(rusty-bends-overhaul): gather both final rows before writing either into shared scratch.
+// TODO(proof #1217): gather both final rows before writing either into shared scratch.
 fn last_inputs(block: &Plan<'_>, scratch: Span, one: &RowsBindings<'_>) -> Result<[(Span, Span); 2]> {
     let row = |name: &str| -> Result<_> {
         let from = block.tensor(scratch, block.shape.parts - 1, name)?;
@@ -440,11 +443,7 @@ impl Session<'_, '_> {
             self.lease.before_program()?;
             prepare(self.s, &set, &section)
         };
-        let program = match make() {
-            Ok(program) => program,
-            Err(e) if short_of_pages(&e.to_string()) => return Ok(()),
-            Err(e) => return Err(e),
-        };
+        let Some(program) = if_room(make())? else { return Ok(()) };
         if let Err(e) = check_plan(&program, true).and_then(|_| Ok(self.s.verify_program(&program)?)) {
             return super::super::cleanup::finish(Err(e), "release block readout", self.s.release(program).map_err(Into::into));
         }
@@ -456,7 +455,7 @@ impl Session<'_, '_> {
     }
 
     /// Called before the block's scratch is released or the lane advanced.
-    // TODO(rusty-bends-overhaul): only the last prompt row of a full committed text block
+    // TODO(proof #1217): only the last prompt row of a full committed text block
     // supplies the cursor and residuals, and only its own finite logits can supply a token.
     pub(super) fn finish_block(&mut self, lane: &Lane, reply: &mut Reply) -> Result<()> {
         let block = self.block.as_ref().filter(|b| b.rows == reply.tokens.len()).ok_or("bad final block")?;

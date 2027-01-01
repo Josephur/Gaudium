@@ -1,3 +1,5 @@
+//! The image command: one prompt from the command line to a PNG file.
+
 use super::*;
 
 struct Command {
@@ -30,9 +32,7 @@ impl Command {
                 return Err(format!("duplicate {flag}"));
             }
         }
-        let precision =
-            WeightPrecision::parse(values.get("--precision").copied().unwrap_or("auto"))
-                .ok_or("invalid image precision")?;
+        let precision = values.get("--precision").map_or(Ok(WeightPrecision::Auto), |word| WeightPrecision::named(word))?;
         let request = Request::new(
             values
                 .get("--prompt")

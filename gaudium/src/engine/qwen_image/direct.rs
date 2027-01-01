@@ -1,3 +1,5 @@
+//! The card session of an image load, and its matrix products.
+//!
 //! One stock Direct-SCAL owner per load. Projection and flow panels, KV
 //! banks and the optional reference tower are all charged before open.
 use super::super::{
@@ -16,7 +18,7 @@ use super::super::{
 use super::*;
 use crate::{
     fp8::{bf16_to_f32, f32_to_bf16_rne, quantize_rows_bf16},
-    verified::HbmCat,
+    decisions::HbmCat,
 };
 use g2cf_exec::{
     arena::Span,
@@ -60,7 +62,7 @@ pub(super) struct Device<'a> {
     pub flow: Option<&'a direct_flow::Flow<'a>>,
 }
 
-// TODO(rusty-bends-overhaul): each upload initializes one complete padded tile and exactly the scales read by its product.
+// TODO(proof #1217): each upload initializes one complete padded tile and exactly the scales read by its product.
 fn check_tile(m: Matrix, rows: usize, bytes: usize, scales: usize) -> Result<()> {
     if !(1..=TILE).contains(&rows)
         || bytes != rows * m.pitch() * if m.fp8 { 1 } else { 2 }
@@ -72,7 +74,7 @@ fn check_tile(m: Matrix, rows: usize, bytes: usize, scales: usize) -> Result<()>
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): every product fits both scratch panels and uses exactly its admitted weight span.
+// TODO(proof #1217): every product fits both scratch panels and uses exactly its admitted weight span.
 pub(super) fn product(m: Matrix, rows: usize, spans: [Span; 3]) -> Result<Node> {
     if rows == 0
         || rows > TILE
@@ -101,7 +103,7 @@ pub(super) fn product(m: Matrix, rows: usize, spans: [Span; 3]) -> Result<Node> 
 // The binder must know the signalling mode before it stages a TPC pack.
 // All image products use dense HBM operands. Only whole panels can exceed
 // the ordinary walk's column limit. Compare against the SDK in the bind test.
-// TODO(rusty-bends-overhaul): every wide panel, including a paired flow projection, gets stock tiled signalling.
+// TODO(proof #1217): every wide panel, including a paired flow projection, gets stock tiled signalling.
 fn tiled(rows: usize, m: Matrix) -> bool {
     rows.is_multiple_of(256) && m.columns() > direct_dense::ROUTED_COLUMNS as usize
 }
@@ -134,24 +136,74 @@ pub(super) fn prepare_projection(
     .map_err(err)
 }
 
+/// How one prepared program runs and is released, and what its caller learns. `Device` does it on
+/// the card. The host tests have a device without one, so that they take the same way.
+trait Dispatch {
+    type Program;
+    /// The last look before the program starts: not cancelled, and the card is still ours.
+    fn ready(&self) -> Result<()>;
+    fn execute(&mut self, kind: &str, program: &Self::Program) -> Result<()>;
+    fn release(&mut self, program: Self::Program) -> Result<()>;
+
+    // TODO(proof #1217): a program is released exactly once, whether it ran or not.
+    fn run_released(&mut self, kind: &str, program: Self::Program) -> Result<()> {
+        let run = self.ready().and_then(|()| self.execute(kind, &program));
+        // A failed release must end the whole session even when a client
+        // cancelled between preparation and dispatch.
+        self.release(program).and(run)
+    }
+
+    fn run_projection(&mut self, place: &Tile, program: Self::Program) -> Result<()> {
+        self.run_released("host projection", program)
+            .map_err(|e| place.failed(e))
+    }
+}
+
+/// The rows of one host projection, to name in an error.
+struct Tile<'a> {
+    key: &'a str,
+    first: u32,
+    count: usize,
+}
+
+impl Tile<'_> {
+    // TODO(proof #1217): a cancellation leaves every context unchanged, so its callers still know it.
+    fn failed(&self, e: String) -> String {
+        if e == CANCELLED {
+            return e;
+        }
+        let Self { key, first, count } = self;
+        format!("image projection {key} at {first}+{count}: {e}")
+    }
+}
+
+impl Dispatch for Device<'_> {
+    type Program = g2cf_exec::runtime::dag::PreparedDag;
+    fn ready(&self) -> Result<()> {
+        self.check()
+    }
+    fn execute(&mut self, kind: &str, program: &Self::Program) -> Result<()> {
+        match &mut self.marked {
+            Some(marked) => marked
+                .run_checked(self.session, kind, program)
+                .map_err(err),
+            None => direct_trace::run_drained(self.session, &[program]).map_err(err),
+        }
+    }
+    fn release(&mut self, program: Self::Program) -> Result<()> {
+        self.session.release(program).map_err(err)
+    }
+}
+
 impl Device<'_> {
     pub fn check(&self) -> Result<()> {
         if (self.cancelled)() {
-            return Err("image request cancelled".into());
+            return Err(CANCELLED.into());
         }
         self.owner.lease.before_program()
     }
     pub fn run(&mut self, kind: &str, program: g2cf_exec::runtime::dag::PreparedDag) -> Result<()> {
-        let run = self.check().and_then(|()| match &mut self.marked {
-            Some(marked) => marked
-                .run_checked(self.session, kind, &program)
-                .map_err(err),
-            None => direct_trace::run_drained(self.session, &[&program]).map_err(err),
-        });
-        let release = self.session.release(program).map_err(err);
-        // A failed release must end the whole session even when a client
-        // cancelled between preparation and dispatch.
-        release.and(run)
+        self.run_released(kind, program)
     }
     pub fn linear(&mut self, key: &str, x: &[f32]) -> Result<Vec<f32>> {
         let key = format!("{key}.weight");
@@ -220,27 +272,37 @@ impl Device<'_> {
         for (first, count) in direct_dense::row_blocks(rows.try_into().map_err(err)?) {
             self.check()?;
             let count = count as usize;
+            let t = std::time::Instant::now();
             let (bytes, scales) = pack(first as usize, count)?;
+            self.counts.vae_pack_us += t.elapsed().as_micros();
             check_tile(m, count, bytes.len(), scales.len())?;
+            let t = std::time::Instant::now();
             self.session
                 .upload_range(self.input, 0, &bytes)
                 .map_err(err)?;
+            self.counts.vae_upload_us += t.elapsed().as_micros();
             drop(bytes);
             let node = product(
                 m,
                 count,
                 [self.input.span(), w.buf.span(), self.output.span()],
             )?;
-            let context = |e: String| format!("image projection {key} at {first}+{count}: {e}");
+            let place = Tile { key, first, count };
+            let t = std::time::Instant::now();
             let program = prepare_projection(self.session, count, std::iter::once(m), None, |_| {
                 Ok(vec![node])
             })
-            .map_err(context)?;
-            self.run("host projection", program).map_err(context)?;
+            .map_err(|e| place.failed(e))?;
+            self.counts.vae_prepare_us += t.elapsed().as_micros();
+            let t = std::time::Instant::now();
+            self.run_projection(&place, program)?;
+            self.counts.vae_run_us += t.elapsed().as_micros();
+            let t = std::time::Instant::now();
             let raw = self
                 .session
                 .download_range(self.output, 0, (count * m.columns() * 2) as u64)
                 .map_err(err)?;
+            self.counts.vae_download_us += t.elapsed().as_micros();
             for (i, row) in raw.chunks_exact(2 * m.columns()).enumerate() {
                 for (j, b) in weights::bf16(row).take(m.n).enumerate() {
                     let value = bf16_to_f32(b) * if m.fp8 { w.scale[j] * scales[i] } else { 1. };
@@ -255,7 +317,7 @@ impl Device<'_> {
     }
 }
 
-// TODO(rusty-bends-overhaul): the DiT channel vectors fill one buffer exactly, with every start aligned for both upload and tensor use.
+// TODO(proof #1217): the DiT channel vectors fill one buffer exactly, with every start aligned for both upload and tensor use.
 fn channel_total(matrices: &BTreeMap<String, Matrix>) -> Result<u64> {
     matrices.iter().try_fold(0u64, |total, (key, &m)| {
         let bytes = direct_flow::channel_bytes(key, m)?;
@@ -300,7 +362,7 @@ fn channel_vectors_partition_one_buffer() {
     }
 }
 
-// TODO(rusty-bends-overhaul): upload and inference use exactly the matrices, panels and optional tower charged here.
+// TODO(proof #1217): upload and inference use exactly the matrices, panels and optional tower charged here.
 fn plan(
     matrices: &BTreeMap<String, Matrix>,
     tower: Option<&Tower>,
@@ -501,7 +563,7 @@ impl Model {
         let owner = Owner::with_lease(&self.root, 1, &report, lease)?;
         let config = direct_owner::stock_config(arena)?;
         owner.lease.before_program()?;
-        // TODO(rusty-bends-overhaul): a failed open or unconfirmed drain forbids a second open on any alias.
+        // TODO(proof #1217): a failed open or unconfirmed drain forbids a second open on any alias.
         let poison = |_: &String| failed.store(true, Ordering::Release);
         let opened = DagSession::open_stock_sram(config)
             .map_err(err)
@@ -657,7 +719,7 @@ impl Prepared {
 struct Key {
     ids: Vec<i32>,
     rgba: bool,
-    // TODO(rusty-bends-overhaul): prefix reuse requires identical ordered input bytes and resized grids.
+    // TODO(proof #1217): prefix reuse requires identical ordered input bytes and resized grids.
     references: Vec<([u8; 48], usize, usize)>,
 }
 impl Key {
@@ -771,9 +833,7 @@ impl ResidentSession<'_> {
                 let observation = dev.observation(sample);
                 progress(step + 1, sigmas.len() - 1, observation)?;
             }
-            if screen.is_some() {
-                dev.programs.report();
-            }
+            dev.programs.report();
             dev.release_programs()?;
             live.set_phase("decode", "decoding RGBA");
             dev.check()?;
@@ -790,17 +850,22 @@ impl ResidentSession<'_> {
             dev.check()?;
             Ok(png)
         })();
-        let result = dev.release_programs().and(result);
-        live.end_request_with(if result.is_ok() {
-            "complete"
-        } else if cancel() {
-            "cancelled"
-        } else {
-            "error"
-        });
-        live.set_phase("idle", "image weights resident");
-        result
+        dev.programs.report_unfinished();
+        let released = dev.release_programs();
+        end_render(live, released, result)
     }
+}
+
+/// Reports how a render ended. It has no way to ask whether its request was stopped since.
+fn end_render<T>(
+    live: &crate::live_report::LiveReporter,
+    released: Result<()>,
+    result: Result<T>,
+) -> Result<T> {
+    let result = released.and(result);
+    live.end_request_with(outcome(&result));
+    live.set_phase("idle", "image weights resident");
+    result
 }
 
 type Sample = (std::time::Instant, Vec<u8>);
@@ -814,7 +879,7 @@ impl Device<'_> {
     ) -> Result<&'a dit::Prefix> {
         let key = Key::new(&prompt.ids, r);
         let live = &self.owner.live;
-        // TODO(rusty-bends-overhaul): invalidate before any bank write and publish only a complete prefix of this exact key.
+        // TODO(proof #1217): invalidate before any bank write and publish only a complete prefix of this exact key.
         if cached.as_ref().is_some_and(|(old, _)| old == &key) {
             live.set_cached(prompt.ids.len() as u64);
         } else {
@@ -827,7 +892,7 @@ impl Device<'_> {
                     .ok_or("reference encoder not loaded")?
                     .encode(self.session, None, &refs, self.cancelled)
                     .map_err(|e| format!("reference encoder: {e}"))?
-                    .ok_or("cancelled during reference encoding")?
+                    .ok_or(CANCELLED)?
             };
             let prefix = prompt.encode(self, r, &visual)?;
             self.check()?;

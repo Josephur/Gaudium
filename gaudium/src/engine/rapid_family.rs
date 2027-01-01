@@ -2,6 +2,8 @@
 #[allow(dead_code)]
 #[path = "rapid/group.rs"]
 mod group;
+#[path = "rapid/live_wire.rs"]
+mod live_wire;
 #[path = "rapid/overlay.rs"]
 mod overlay;
 // (the runner that `tools/rapid` adds to a build of NemoChonk uses the rest)
@@ -26,6 +28,8 @@ pub(crate) struct Config {
     pub usable: u64,
     pub tokens: Vec<i32>,
     pub budget: Budget,
+    pub live_sock: Option<PathBuf>,
+    pub live_ledger: Option<PathBuf>,
 }
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Budget {
@@ -55,10 +59,16 @@ pub(crate) trait Resident {
     }
     // Reset request to position zero and rebuild prefix on every repetition.
     fn reset(&mut self, prefix: &[i32]) -> Result<(), String>;
+    // Optional pre-timing hook before a decode step (used when live mode overrides the prompt).
+    fn stage_decode_token(&mut self, _id: i32) -> Result<(), String> {
+        Ok(())
+    }
     // The greedy serving step includes its own prediction. Only Rapid reads the extra score row.
     fn forward(&mut self, ids: &[i32], pos: usize, decode: bool) -> Result<(), String>;
     fn scores(&mut self) -> Result<Vec<f32>, String>;
     fn end_sample(&self, _status: &str) {}
+    /// Refresh an adapter-owned live dashboard reporter while idle between live commands.
+    fn heartbeat(&self, _detail: &str) {}
 
     // Token replay: the context is filled in blocks of 4,096 positions from position zero. Most
     // of a block is read with one `extend`, always from a multiple of 4,096. The decode step
@@ -70,7 +80,7 @@ pub(crate) trait Resident {
     // them: whole tiles first, the readout behind the last row. `pos` is the position of the
     // first of them. The state of the request is kept, so the next call continues at
     // `pos + ids.len()`.
-    // TODO(rusty-bends-overhaul): a replay never reads a row at or past the context of the load.
+    // TODO(proof #1217): a replay never reads a row at or past the context of the load.
     fn extend(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
         if pos == 0 && ids.len() <= plan::MAX_ROWS {
             self.forward(ids, 0, false)
@@ -122,7 +132,7 @@ impl std::fmt::Display for RebindError {
 impl std::error::Error for RebindError {}
 
 /// The greedy token of one row of scores: the first position of the largest score.
-// TODO(rusty-bends-overhaul): the result indexes the row, or is -1 for a row without a comparable score.
+// TODO(proof #1217): the result indexes the row, or is -1 for a row without a comparable score.
 pub(crate) fn greedy(scores: &[f32]) -> i32 {
     let mut best = (-1i32, f32::NEG_INFINITY);
     for (i, &v) in scores.iter().enumerate() {
@@ -291,7 +301,7 @@ pub(crate) fn replaying() -> bool {
 // Whether a call runs the programs the bound candidates change. A timed round runs one kind. In a
 // token replay one request reads its rows wide and makes reply steps, and the binding names the
 // kind the candidates change: prompt programs for more than one row, the step for one.
-// TODO(rusty-bends-overhaul): in a replay a candidate's order reaches the programs of one kind only.
+// TODO(proof #1217): in a replay a candidate's order reaches the programs of one kind only.
 pub(crate) fn measures(replaying: bool, rows: usize, decode: bool) -> bool {
     !replaying || (rows == 1) == decode
 }
@@ -304,7 +314,7 @@ pub(crate) fn bound<T>(candidate: bool, f: impl FnOnce() -> T) -> T {
     }
 }
 // The slot of a mark, where it is one a replay has.
-// TODO(rusty-bends-overhaul): no mark is kept or looked for outside the slots of a replay.
+// TODO(proof #1217): no mark is kept or looked for outside the slots of a replay.
 pub(crate) fn mark_slot(slot: usize) -> Result<usize, String> {
     if slot < plan::MAX_MARKS {
         Ok(slot)
@@ -315,7 +325,7 @@ pub(crate) fn mark_slot(slot: usize) -> Result<usize, String> {
         ))
     }
 }
-// TODO(rusty-bends-overhaul): unsubmitted shapes contribute no matches, moves or signature bytes.
+// TODO(proof #1217): unsubmitted shapes contribute no matches, moves or signature bytes.
 pub(crate) fn issue_if(
     nodes: Vec<Node>,
     visible: impl FnOnce(usize, usize) -> bool,
@@ -334,7 +344,7 @@ pub(crate) fn trace_edges(nodes: Vec<Node>, what: &str) -> Result<Vec<Node>, Str
     })
 }
 
-// TODO(rusty-bends-overhaul): an unsuccessful prepare attempt cannot change order coverage or signature.
+// TODO(proof #1217): an unsuccessful prepare attempt cannot change order coverage or signature.
 pub(crate) fn checkpoint() -> usize {
     ACTIVE.with_borrow(|a| a.as_ref().map_or(0, |b| b.issued.len()))
 }
@@ -382,7 +392,7 @@ pub(crate) fn emitted() -> usize {
 }
 // A program the control's build emitted and found no room for keeps its number in a build that
 // follows it and does not emit it.
-// TODO(rusty-bends-overhaul): a build that follows the control's numbers each program as the control's did.
+// TODO(proof #1217): a build that follows the control's numbers each program as the control's did.
 pub(crate) fn pass() {
     ACTIVE.with_borrow_mut(|a| {
         if let Some(b) = a {
@@ -413,7 +423,7 @@ pub(crate) fn native<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-// TODO(rusty-bends-overhaul): every issued operation keeps its original predecessors and occurs exactly once.
+// TODO(proof #1217): every issued operation keeps its original predecessors and occurs exactly once.
 pub(crate) fn issue(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
     issue_with_fixed(nodes, &BTreeSet::new()).map_err(|e| e.cause().to_string())
 }
@@ -447,7 +457,7 @@ fn issue_with_fixed(
                 RebindError::Fatal(e.into())
             }
         })?;
-        // TODO(rusty-bends-overhaul): an identity schedule preserves the serving builder's exact nodes, edges and layout.
+        // TODO(proof #1217): an identity schedule preserves the serving builder's exact nodes, edges and layout.
         if order.len() == nodes.len() && order.iter().copied().eq(0..nodes.len()) {
             b.issued.push(Graph { key, shape, order });
             return Ok(nodes);
@@ -507,7 +517,7 @@ pub(crate) fn record(nodes: Vec<Node>, mode: impl FnOnce() -> Mode) -> Vec<Node>
     nodes
 }
 impl Programs {
-    // TODO(rusty-bends-overhaul): a newly prepared program owns its span even when an earlier attempt released it.
+    // TODO(proof #1217): a newly prepared program owns its span even when an earlier attempt released it.
     fn replace(&mut self, key: u64, tracked: bool) {
         self.recipes.remove(&key);
         if let Some(recipe) = self.next.take().filter(|_| tracked) {
@@ -530,7 +540,7 @@ pub(crate) fn remember(dag: &PreparedDag) {
     });
 }
 
-// TODO(rusty-bends-overhaul): never move a companion away from its primary or change any routed descriptor slot.
+// TODO(proof #1217): never move a companion away from its primary or change any routed descriptor slot.
 fn ordered(recipe: &Recipe) -> Result<Vec<Node>, RebindError> {
     let mut fixed = BTreeSet::new();
     if let Mode::Parallel(pairs) = &recipe.mode {
@@ -545,7 +555,7 @@ fn ordered(recipe: &Recipe) -> Result<Vec<Node>, RebindError> {
     issue_with_fixed(recipe.nodes.clone(), &fixed)
 }
 
-// TODO(rusty-bends-overhaul): replacements keep the native route kind and every completion window fits the counter.
+// TODO(proof #1217): replacements keep the native route kind and every completion window fits the counter.
 fn valid_completion(windows: &[u32], increments: u32, routed: bool, expected: bool) -> bool {
     routed == expected
         && !windows.is_empty()
@@ -556,7 +566,7 @@ fn valid_completion(windows: &[u32], increments: u32, routed: bool, expected: bo
 // A candidate's program on the card beside the load's own: prepared from the candidate's order, its
 // image read back and its completion windows checked. With `paging`, programs of the candidate that
 // were used longest ago leave the card while this one finds no room ([`overlay::Overlay`]).
-// TODO(rusty-bends-overhaul): no candidate's program runs before its image and its windows were checked.
+// TODO(proof #1217): no candidate's program runs before its image and its windows were checked.
 fn place(
     s: &mut DagSession,
     held: &mut overlay::Overlay<PreparedDag>,
@@ -609,7 +619,7 @@ fn place(
     }
     Ok(())
 }
-// TODO(rusty-bends-overhaul): only SDK planning errors that leave pages and device images untouched permit a capacity refusal.
+// TODO(proof #1217): only SDK planning errors that leave pages and device images untouched permit a capacity refusal.
 pub(super) fn prepare_error(e: Box<dyn std::error::Error>) -> RebindError {
     let e = match e.downcast::<RebindError>() {
         Ok(e) => return *e,
@@ -637,7 +647,7 @@ fn leave(s: &mut DagSession, dag: PreparedDag) -> CardResult<()> {
 // a candidate that does not fit beside the load. A token replay is not timed and meets the
 // programs of every tile width: there each is prepared and checked once here, and those that do
 // not fit together take turns on the card ([`submit`]).
-// TODO(rusty-bends-overhaul): cover only native submissions, preserve the owner's native programs, and account for every replacement on error.
+// TODO(proof #1217): cover only native submissions, preserve the owner's native programs, and account for every replacement on error.
 pub(crate) fn bind_selected(
     s: &mut DagSession,
     before: impl Fn() -> CardResult<()>,
@@ -759,13 +769,15 @@ impl Session {
         }
         Ok(())
     }
-    fn gate(&self, op: &str) -> Result<(), String> {
-        if !gaudium_base::process::Command::new(&self.queue)
+    fn gate_code(&self, op: &str) -> Result<i32, String> {
+        let status = gaudium_base::process::Command::new(&self.queue)
             .arg(op)
             .status()
-            .map_err(|e| e.to_string())?
-            .success()
-        {
+            .map_err(|e| e.to_string())?;
+        Ok(status.code().unwrap_or(-1))
+    }
+    fn gate(&self, op: &str) -> Result<(), String> {
+        if self.gate_code(op)? != 0 {
             return Err(format!("queue refused {op}, draining"));
         }
         Ok(())
@@ -775,7 +787,7 @@ impl Session {
         self.gate("begin")?;
         combine(f(), self.gate("end"))
     }
-    // TODO(rusty-bends-overhaul): a directory that wins the slot is run unless a stop or queue error intervenes.
+    // TODO(proof #1217): a directory that wins the slot is run unless a stop or queue error intervenes.
     fn wait_for(&self, n: usize) -> Result<Option<&'static str>, String> {
         if self.wait == 0 {
             return Ok(group::retire(&self.dir(n))?.then_some("done"));
@@ -804,7 +816,7 @@ impl Session {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     }
-    // TODO(rusty-bends-overhaul): a round inherits the session count or supplies exactly one bounded count.
+    // TODO(proof #1217): a round inherits the session count or supplies exactly one bounded count.
     fn samples_for(&self, n: usize) -> Result<usize, String> {
         let path = self.dir(n).join("samples");
         match path.symlink_metadata() {
@@ -869,7 +881,7 @@ pub(crate) fn combine<T>(
     }
 }
 
-// TODO(rusty-bends-overhaul): drained requires successful teardown, even after a failed replay.
+// TODO(proof #1217): drained requires successful teardown, even after a failed replay.
 pub(crate) fn drained(failed: bool, closed: bool) {
     if failed && closed {
         event("drained");
@@ -881,7 +893,7 @@ pub(crate) fn finish(work: Result<(), String>, close: Result<(), String>) -> Res
     combine(work, close)
 }
 
-// TODO(rusty-bends-overhaul): every prompt token must index an embedding before acquiring the card.
+// TODO(proof #1217): every prompt token must index an embedding before acquiring the card.
 pub(crate) fn check_tokens(ids: &[i32], vocab: u64) -> Result<(), String> {
     if ids.iter().any(|&id| id < 0 || id as u64 >= vocab) {
         return Err("Rapid prompt token outside the vocabulary".into());
@@ -892,7 +904,7 @@ pub(crate) fn check_tokens(ids: &[i32], vocab: u64) -> Result<(), String> {
 const MAX_ROUNDS: usize = group::MAX_REFERENCES;
 use group::References;
 
-// TODO(rusty-bends-overhaul): the session anchor must be finite and have at least two different scores.
+// TODO(proof #1217): the session anchor must be finite and have at least two different scores.
 fn reference(refs: &mut References, n: usize, t: &Trial, bits: &[u32]) -> Result<(), String> {
     if !bits.iter().all(|&v| f32::from_bits(v).is_finite())
         || !bits
@@ -912,10 +924,11 @@ struct Round<'a> {
     reference: Option<Vec<u32>>,
     control: Option<String>,
     graphs: Catalog,
-    // The control's free command pages, by what it ran: [0] a timed round or the whole fill of a
-    // replay, [1] its short walks (the windows or the first blocks). A load that makes its
-    // programs as a request needs them holds more of them after the whole fill.
-    pages: [Option<usize>; 2],
+    // The control's free command pages, by the stretches it walked in order (empty in a timed
+    // round). A load that makes or drops programs as a request needs them depends on the
+    // stretches and their order; wherever two control walks cover the same stretches in the same
+    // order, their counts must agree.
+    pages: BTreeMap<Vec<(usize, usize)>, Option<usize>>,
     seen: BTreeMap<String, String>,
     selected: BTreeSet<usize>,
     // The control's replay of the whole stream, and the programs of its short repeats.
@@ -1123,8 +1136,8 @@ impl Round<'_> {
             .count();
         if control {
             if let Some(free) = a.control_pages() {
-                // TODO(rusty-bends-overhaul): the control's free pages are compared only between walks over the same stretches.
-                check_pages(&mut self.pages[usize::from(part != Part::Record)], free)?;
+                // TODO(proof #1217): the control's free pages are compared only between walks over the same stretches in the same order.
+                check_pages(self.pages.entry(spans).or_default(), free)?;
             }
             if part == Part::Twin {
                 if status != "ok" || self.twin.is_some() {
@@ -1203,10 +1216,10 @@ impl Round<'_> {
         Ok(found)
     }
 }
-// TODO(rusty-bends-overhaul): a candidate is compared only when it submitted the programs the control submitted.
+// TODO(proof #1217): a candidate is compared only when it submitted the programs the control submitted.
 const OTHER_PROGRAMS: &str = "with this candidate the load ran other programs than with the control, so nothing of it is compared";
 impl Round<'_> {
-    // TODO(rusty-bends-overhaul): a captured order that violates a control graph's dependencies is refused before any candidate work.
+    // TODO(proof #1217): a captured order that violates a control graph's dependencies is refused before any candidate work.
     fn check_orders(&self, orders: &plan::Orders) -> Result<(), RebindError> {
         let graphs = self.twin.as_ref().map_or(&self.graphs, |twin| &twin.graphs);
         for (key, order) in orders {
@@ -1219,7 +1232,7 @@ impl Round<'_> {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a failed rebind clears the active binding, and only a candidate refusal reaches another arm.
+    // TODO(proof #1217): a failed rebind clears the active binding, and only a candidate refusal reaches another arm.
     fn rebound(
         &mut self,
         id: &str,
@@ -1243,7 +1256,7 @@ impl Round<'_> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a refused arm advances sequence once and contributes no timings or bindings.
+    // TODO(proof #1217): a refused arm advances sequence once and contributes no timings or bindings.
     fn rejected(&mut self, id: &str, status: &str, why: &str) -> String {
         self.seq += 1;
         let n = self.n;
@@ -1307,7 +1320,7 @@ impl Round<'_> {
                 a.reset(&c.tokens[..t.prefix])?;
                 c.live.set_phase(phase, format!("Rapid {id}"));
                 let begin = Instant::now();
-                // TODO(rusty-bends-overhaul): every measured step has one untimed exactness read, even on a wrong result.
+                // TODO(proof #1217): every measured step has one untimed exactness read, even on a wrong result.
                 a.forward(&c.tokens[t.prefix..t.prefix + t.rows], t.prefix, decode)?;
                 let elapsed = begin.elapsed().as_nanos();
                 let begin = Instant::now();
@@ -1383,7 +1396,7 @@ impl Round<'_> {
         }
         if control {
             if let Some(free) = a.control_pages() {
-                check_pages(&mut self.pages[0], free)?;
+                check_pages(self.pages.entry(Vec::new()).or_default(), free)?;
             }
             if status != "ok" || self.control.as_ref().is_some_and(|old| *old != sig) {
                 return Err("control changed after replay".into());
@@ -1428,10 +1441,1206 @@ impl Round<'_> {
     }
 }
 pub(crate) fn screen(c: &Config, a: &mut impl Resident) -> Result<(), String> {
-    let result = rounds(c, a);
+    let result = if c.live_sock.is_some() {
+        live_screen(c, a)
+    } else {
+        rounds(c, a)
+    };
     ACTIVE.take();
     c.closing(result.as_ref().copied().unwrap_or("error"));
     result.map(drop)
+}
+
+struct FamilyWorkload {
+    phase: Phase,
+    prefix: usize,
+    rows: usize,
+    samples: usize,
+    control_every: usize,
+    prompt_label: String,
+    expected_bits: Vec<u32>,
+    control_sig: String,
+    control_med_ns: u128,
+    control_drift_pct: f64,
+    since_control: usize,
+    selected: BTreeSet<usize>,
+    graphs: Catalog,
+    control_pages: Option<usize>,
+    signatures: live_wire::Signatures,
+    graphs_tsv: PathBuf,
+}
+
+struct FamilyLiveState {
+    started: Instant,
+    load_us: u128,
+    seq: u64,
+    tries: u64,
+    exact_tries: u64,
+    controls: u64,
+    workload_index: usize,
+    workload: Option<FamilyWorkload>,
+    tokens: Vec<i32>,
+    ledger: PathBuf,
+    control_is: String,
+    free_pages: Option<usize>,
+}
+
+impl FamilyLiveState {
+    fn effective_tries_per_hour(&self) -> f64 {
+        let elapsed_s = self.started.elapsed().as_secs_f64() + (self.load_us as f64 / 1e6);
+        live_wire::effective_rate(self.tries, elapsed_s)
+    }
+
+    fn append_ledger(&self, entry: &crate::json::JsonValue) {
+        live_wire::append_ledger(&self.ledger, entry);
+    }
+
+    fn status_json(&self, c: &Config, state: &str) -> crate::json::JsonValue {
+        use crate::json::JsonValue;
+        let mut fields = vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            ("state".into(), JsonValue::Str(state.into())),
+            ("runner".into(), JsonValue::Str("rapid-family".into())),
+            ("family".into(), JsonValue::Str(c.family.clone())),
+            ("cards".into(), JsonValue::Int(1)),
+            ("load_s".into(), live_wire::round3(self.load_us as f64 / 1e6)),
+            ("prefix_fill_s".into(), live_wire::round3(0.0)),
+            ("total_prefix_fill_s".into(), live_wire::round3(0.0)),
+            (
+                "uptime_s".into(),
+                live_wire::round3(self.started.elapsed().as_secs_f64()),
+            ),
+            ("tries".into(), JsonValue::Int(self.tries as i64)),
+            ("exact_tries".into(), JsonValue::Int(self.exact_tries as i64)),
+            ("controls".into(), JsonValue::Int(self.controls as i64)),
+            (
+                "effective_tries_per_hour".into(),
+                live_wire::round2(self.effective_tries_per_hour()),
+            ),
+            ("context".into(), JsonValue::Int(i64::from(c.context))),
+            ("control_is".into(), JsonValue::Str(self.control_is.clone())),
+        ];
+        if let Some(free) = self.free_pages {
+            fields.push(("free_cmd_pages".into(), JsonValue::Int(free as i64)));
+        }
+        if let Some(w) = &self.workload {
+            fields.push((
+                "workload".into(),
+                JsonValue::Object(vec![
+                    (
+                        "phase".into(),
+                        JsonValue::Str(live_wire::phase_str(w.phase).into()),
+                    ),
+                    ("prefix".into(), JsonValue::Int(w.prefix as i64)),
+                    ("rows".into(), JsonValue::Int(w.rows as i64)),
+                    ("tile".into(), JsonValue::Int(w.rows.min(plan::MAX_ROWS) as i64)),
+                    ("samples".into(), JsonValue::Int(w.samples as i64)),
+                    (
+                        "control_every".into(),
+                        JsonValue::Int(w.control_every as i64),
+                    ),
+                    ("prompt".into(), JsonValue::Str(w.prompt_label.clone())),
+                    (
+                        "since_control".into(),
+                        JsonValue::Int(w.since_control as i64),
+                    ),
+                    (
+                        "control_ms".into(),
+                        live_wire::round3(w.control_med_ns as f64 / 1e6),
+                    ),
+                    (
+                        "control_drift_pct".into(),
+                        live_wire::round3(w.control_drift_pct),
+                    ),
+                    (
+                        "graphs_tsv".into(),
+                        JsonValue::Str(w.graphs_tsv.display().to_string()),
+                    ),
+                ]),
+            ));
+        }
+        JsonValue::Object(fields)
+    }
+}
+
+struct FamilyArmOutcome {
+    status: String,
+    exact: bool,
+    warm_us: u128,
+    med_ns: u128,
+    readout_ns: u128,
+    graphs: usize,
+    nodes: usize,
+    moved: usize,
+    signature: String,
+    bits: Vec<u32>,
+    used: BTreeSet<usize>,
+    catalog: Catalog,
+}
+
+enum FamilyArmRun {
+    Measured(FamilyArmOutcome),
+    Refused(String),
+}
+
+fn check_catalog_orders(orders: &plan::Orders, graphs: &Catalog) -> Result<(), String> {
+    for (key, order) in orders {
+        if let Some((_, shape)) = graphs.get(key) {
+            let work = read_shape(shape).map_err(|e| e.to_string())?;
+            plan::mapping(order, &work)
+                .map_err(|e| format!("captured order for {key}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_family_arm(
+    c: &Config,
+    a: &mut impl Resident,
+    tokens: &[i32],
+    phase: Phase,
+    prefix: usize,
+    rows: usize,
+    weights: plan::Weights,
+    orders: plan::Orders,
+    id: &str,
+    samples: usize,
+    control: bool,
+    expected_bits: Option<&[u32]>,
+    control_sig: Option<&str>,
+    known_sigs: Option<&live_wire::Signatures>,
+    selected: &BTreeSet<usize>,
+    graphs: &Catalog,
+    force: bool,
+) -> Result<FamilyArmRun, String> {
+    if let Err(reason) = check_catalog_orders(&orders, graphs) {
+        if control {
+            return Err(reason);
+        }
+        return Ok(FamilyArmRun::Refused(reason));
+    }
+    let decode = phase == Phase::Decode;
+    let phase_name = live_wire::phase_str(phase);
+    c.live.set_phase(phase_name, format!("Rapid live {id}"));
+    let setup = Instant::now();
+    a.retire()?;
+    ACTIVE.set(Some(Binding {
+        rows,
+        prefix,
+        muse: c.family == "muse",
+        selected: selected.clone(),
+        weights,
+        orders,
+        ..Default::default()
+    }));
+    if let Err(err) = a.rebind(prefix, rows) {
+        ACTIVE.take();
+        return match err {
+            RebindError::Refused(cause) => Ok(FamilyArmRun::Refused(cause.to_string())),
+            RebindError::Fatal(cause) => Err(format!("Rapid live {id} rebind: {cause}")),
+        };
+    }
+    let mut timings = Vec::new();
+    let mut readouts = Vec::new();
+    let mut status = String::from("ok");
+    let mut warm_us = 0u128;
+    let mut sig = String::new();
+    let mut evidence = Evidence::default();
+    let mut out_bits = Vec::new();
+    for i in 0..=samples {
+        if crate::signals::term_requested() || c.session.root.join("STOP").exists() {
+            ACTIVE.take();
+            return Err("stop requested during live try".into());
+        }
+        if setup.elapsed().as_secs() > live_wire::MAX_TRY_SECS {
+            ACTIVE.take();
+            return Err(format!(
+                "live try watchdog exceeded {} s",
+                live_wire::MAX_TRY_SECS
+            ));
+        }
+        c.live.begin_request((prefix + rows) as u64, "Rapid", id);
+        let sample = (|| -> Result<_, String> {
+            a.reset(&tokens[..prefix])?;
+            if decode {
+                a.stage_decode_token(tokens[prefix])?;
+            }
+            c.live.set_phase(phase_name, format!("Rapid live {id}"));
+            let begin = Instant::now();
+            a.forward(&tokens[prefix..prefix + rows], prefix, decode)?;
+            let elapsed = begin.elapsed().as_nanos();
+            let begin = Instant::now();
+            let logits = a.scores()?;
+            let readout = begin.elapsed().as_nanos();
+            a.check_sample()?;
+            Ok((logits, elapsed, readout))
+        })();
+        let outcome = if sample.is_ok() { "done" } else { "error" };
+        c.live.end_request_with(outcome);
+        a.end_sample(outcome);
+        let (logits, elapsed, readout) = match sample {
+            Ok(v) => v,
+            Err(e) => {
+                ACTIVE.take();
+                return Err(e);
+            }
+        };
+        if i == 0 {
+            warm_us = setup.elapsed().as_micros();
+        } else {
+            timings.push(elapsed);
+            readouts.push(readout);
+        }
+        if logits.is_empty() || !logits.iter().all(|x| x.is_finite()) {
+            if control {
+                ACTIVE.take();
+                return Err("missing or nonfinite control logits".into());
+            }
+            status = "nonfinite".into();
+            break;
+        }
+        let bits: Vec<u32> = logits.into_iter().map(f32::to_bits).collect();
+        if i == 0 && control && expected_bits.is_none() {
+            if !bits
+                .windows(2)
+                .any(|v| f32::from_bits(v[0]) != f32::from_bits(v[1]))
+            {
+                ACTIVE.take();
+                return Err("missing, nonfinite or constant control logits".into());
+            }
+        } else if let Some(exp) = expected_bits.or(if i > 0 { Some(&out_bits) } else { None }) {
+            if *exp != bits {
+                status = "wrong-logits".into();
+            }
+        }
+        if i == 0 {
+            out_bits = bits;
+            evidence = ACTIVE.with_borrow_mut(|x| x.as_mut().unwrap().evidence());
+            sig = hash(&evidence.encoded);
+            let matches =
+                ACTIVE.with_borrow(|x| x.as_ref().unwrap().orders.len() == evidence.hits.len());
+            if status == "ok" {
+                if !matches {
+                    status = "unused-graph".into();
+                } else if evidence.graphs == 0 {
+                    if control {
+                        ACTIVE.take();
+                        return Err("no reorderable program was bound".into());
+                    }
+                    status = "no-program".into();
+                } else if control {
+                    if let Some(csig) = control_sig {
+                        if csig != sig {
+                            ACTIVE.take();
+                            return Err("control program changed after candidate".into());
+                        }
+                    }
+                } else if !force {
+                    if let Some(old) = known_sigs.and_then(|k| k.get(&sig)) {
+                        status = format!("duplicate-{old}");
+                    }
+                }
+            }
+        } else if checkpoint() != 0 {
+            ACTIVE.take();
+            return Err("unexpected program rebuild during timed replay".into());
+        }
+        if status != "ok" {
+            break;
+        }
+    }
+    let binding = ACTIVE.take().unwrap();
+    if !selected.is_empty() && *selected != binding.used {
+        if control {
+            return Err("submitted Rapid programs changed since the first control".into());
+        }
+        return Ok(FamilyArmRun::Refused(OTHER_PROGRAMS.into()));
+    }
+    let exact = status == "ok" || status.starts_with("duplicate-");
+    Ok(FamilyArmRun::Measured(FamilyArmOutcome {
+        status,
+        exact,
+        warm_us,
+        med_ns: plan::median_ns(&timings),
+        readout_ns: plan::median_ns(&readouts),
+        graphs: evidence.graphs,
+        nodes: evidence.nodes,
+        moved: evidence.moved,
+        signature: sig,
+        bits: out_bits,
+        used: binding.used,
+        catalog: evidence.catalog,
+    }))
+}
+
+fn family_gate(c: &Config, op: &str) -> Result<live_wire::Gate, String> {
+    live_wire::gate_from_code(op, c.session.gate_code(op)?)
+}
+
+fn parse_family_workload(
+    req: &crate::json::JsonValue,
+    family: &str,
+    context: u32,
+) -> Result<(Phase, usize, usize, usize, usize, Option<String>), String> {
+    use crate::json::JsonValue;
+    let phase_s = req
+        .get("phase")
+        .and_then(JsonValue::as_str)
+        .ok_or("workload requires phase: prefill or decode")?;
+    let phase = match phase_s {
+        "prefill" => Phase::Prefill,
+        "decode" => Phase::Decode,
+        other => return Err(format!("invalid phase {other:?}")),
+    };
+    let default_len = if family == "qwen4" { 32 } else { plan::MAX_ROWS };
+    let prefix = req
+        .get("prefix")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(if phase == Phase::Decode {
+            default_len as u64
+        } else {
+            0
+        }) as usize;
+    let rows = req
+        .get("rows")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(if phase == Phase::Decode {
+            1
+        } else {
+            default_len as u64
+        }) as usize;
+    if req.get("chain").is_some() || req.get("time").is_some() {
+        return Err(format!(
+            "{family} takes its control from the engine and accepts no chain or time switches"
+        ));
+    }
+    if let Some(p) = req.get("pipeline").and_then(JsonValue::as_u64) {
+        if p != 1 {
+            return Err(format!("{family} runs on one card (pipeline must be omitted or 1)"));
+        }
+    }
+    if let Some(t) = req.get("tile").and_then(JsonValue::as_u64) {
+        if t as usize != rows.min(plan::MAX_ROWS) {
+            return Err(format!("{family} takes no custom tile width"));
+        }
+    }
+    if phase == Phase::Prefill {
+        if prefix != 0
+            || !(32..=plan::MAX_PREFILL).contains(&rows)
+            || !rows.is_multiple_of(32)
+            || (rows > plan::MAX_ROWS && !rows.is_multiple_of(plan::MAX_ROWS))
+        {
+            return Err(
+                "rapid-family prefill requires prefix=0 and rows in 32..=1024 (step 32) or 2048..=8192 (step 1024)"
+                    .into(),
+            );
+        }
+    } else if rows != 1 || prefix == 0 || !prefix.is_multiple_of(32) {
+        return Err(
+            "rapid-family decode requires rows=1 and a positive prefix in multiples of 32".into(),
+        );
+    }
+    let end = prefix.checked_add(rows).ok_or("token interval overflow")?;
+    if end as u64 > u64::from(context) {
+        return Err(format!(
+            "need {end} positions, context is {context}. Increase --context or reduce --prefix or --rows"
+        ));
+    }
+    let samples = req
+        .get("samples")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(if phase == Phase::Decode { 5 } else { 3 }) as usize;
+    if !(2..=20).contains(&samples) {
+        return Err("samples must be in 2..=20".into());
+    }
+    let control_every = req
+        .get("control_every")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(5) as usize;
+    if !(1..=20).contains(&control_every) {
+        return Err("control_every must be in 1..=20".into());
+    }
+    let prompt_path = req
+        .get("prompt_path")
+        .and_then(JsonValue::as_str)
+        .map(str::to_owned);
+    Ok((phase, prefix, rows, samples, control_every, prompt_path))
+}
+
+fn handle_family_workload(
+    c: &Config,
+    a: &mut impl Resident,
+    st: &mut FamilyLiveState,
+    req: &crate::json::JsonValue,
+) -> Result<(crate::json::JsonValue, bool), String> {
+    use crate::json::JsonValue;
+    let (phase, prefix, rows, samples, control_every, prompt_path) =
+        match parse_family_workload(req, &c.family, c.context) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok((
+                    live_wire::refused_json("workload", "workload", "refused", &e, None),
+                    false,
+                ))
+            }
+        };
+    let (pending_tokens, prompt_label) = if let Some(path_str) = prompt_path {
+        let p = Path::new(&path_str);
+        let raw = match read(p, 16 << 20) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok((
+                    live_wire::refused_json("workload", "workload", "refused", &e, None),
+                    false,
+                ))
+            }
+        };
+        let tok = match crate::tokenizer::Tokenizer::from_model_dir(&c.model) {
+            Ok(t) => t,
+            Err(e) => {
+                return Ok((
+                    live_wire::refused_json(
+                        "workload",
+                        "workload",
+                        "refused",
+                        &e.to_string(),
+                        None,
+                    ),
+                    false,
+                ))
+            }
+        };
+        let encoded = tok.encode(&raw, false);
+        if encoded.is_empty() || encoded.iter().any(|&i| i < 0) {
+            return Ok((
+                live_wire::refused_json(
+                    "workload",
+                    "workload",
+                    "refused",
+                    "empty prompt or invalid token id",
+                    None,
+                ),
+                false,
+            ));
+        }
+        if let Ok(spec) = crate::engine::model_spec(&c.model) {
+            if let Err(e) = check_tokens(&encoded, spec.vocab) {
+                return Ok((
+                    live_wire::refused_json("workload", "workload", "refused", &e, None),
+                    false,
+                ));
+            }
+        }
+        let label = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("custom")
+            .to_owned();
+        (Some(encoded), label)
+    } else {
+        (None, "session".to_owned())
+    };
+    let candidate_tokens: &[i32] = pending_tokens.as_deref().unwrap_or(&st.tokens);
+    if prefix + rows > candidate_tokens.len() {
+        let reason = format!(
+            "need {} tokens, prompt has {}. Reduce --prefix or --rows, or pass --prompt-path",
+            prefix + rows,
+            candidate_tokens.len()
+        );
+        return Ok((
+            live_wire::refused_json("workload", "workload", "refused", &reason, None),
+            false,
+        ));
+    }
+    if family_gate(c, "begin")? == live_wire::Gate::Yield {
+        return Ok((
+            live_wire::refused_json(
+                "workload",
+                "workload",
+                "yielding",
+                "queue requested card",
+                None,
+            ),
+            true,
+        ));
+    }
+    let empty_sel = BTreeSet::new();
+    let empty_cat = Catalog::new();
+    let baseline = match run_family_arm(
+        c,
+        a,
+        candidate_tokens,
+        phase,
+        prefix,
+        rows,
+        plan::Weights::default(),
+        plan::Orders::new(),
+        "control",
+        samples,
+        true,
+        None,
+        None,
+        None,
+        &empty_sel,
+        &empty_cat,
+        true,
+    )? {
+        FamilyArmRun::Measured(m) if m.exact => m,
+        FamilyArmRun::Measured(m) => {
+            let _ = c.session.gate_code("end");
+            return Err(format!("control baseline failed ({})", m.status));
+        }
+        FamilyArmRun::Refused(why) => {
+            let yield_after = family_gate(c, "end")? == live_wire::Gate::Yield;
+            let rep = live_wire::refused_json("workload", "workload", "refused", &why, None);
+            st.append_ledger(&rep);
+            return Ok((rep, yield_after));
+        }
+    };
+    let mut control_pages = None;
+    if let Some(free) = a.control_pages() {
+        check_pages(&mut control_pages, free)?;
+    }
+    st.free_pages = a.control_pages();
+    st.workload_index += 1;
+    let graphs_tsv = c
+        .session
+        .root
+        .join(format!("graphs-{:03}.tsv", st.workload_index));
+    let graph_data: String = baseline
+        .catalog
+        .iter()
+        .map(|(k, (count, shape))| format!("{k}\t{count}\t{shape}\n"))
+        .collect();
+    fs::write(&graphs_tsv, graph_data).map_err(|e| e.to_string())?;
+    let yield_after = family_gate(c, "end")? == live_wire::Gate::Yield;
+    st.controls += 1;
+    let mut signatures = live_wire::Signatures::default();
+    signatures.insert(baseline.signature.clone(), "control".into());
+    if let Some(tokens) = pending_tokens {
+        st.tokens = tokens;
+    }
+    st.workload = Some(FamilyWorkload {
+        phase,
+        prefix,
+        rows,
+        samples,
+        control_every,
+        prompt_label,
+        expected_bits: baseline.bits,
+        control_sig: baseline.signature,
+        control_med_ns: baseline.med_ns,
+        control_drift_pct: 0.0,
+        since_control: 0,
+        selected: baseline.used,
+        graphs: baseline.catalog,
+        control_pages,
+        signatures,
+        graphs_tsv,
+    });
+    let mut reply = st.status_json(c, "ready");
+    if let JsonValue::Object(ref mut map) = reply {
+        map.push(("cmd".into(), JsonValue::Str("workload".into())));
+        map.push(("yield_after".into(), JsonValue::Bool(yield_after)));
+    }
+    st.append_ledger(&reply);
+    event(&format!(
+        "live_workload\t{}\t{}\t{}\t{}\t{:.3}",
+        st.workload_index,
+        live_wire::phase_str(phase),
+        prefix,
+        rows,
+        baseline.med_ns as f64 / 1e6
+    ));
+    Ok((reply, yield_after))
+}
+
+fn handle_family_control(
+    req: &crate::json::JsonValue,
+    c: &Config,
+    a: &mut impl Resident,
+    st: &mut FamilyLiveState,
+) -> Result<(crate::json::JsonValue, bool), String> {
+    use crate::json::JsonValue;
+    let Some(w) = st.workload.as_mut() else {
+        return Ok((
+            live_wire::refused_json("control", "control", "refused", "set a workload first", None),
+            false,
+        ));
+    };
+    let samples = match live_wire::request_samples(req, w.samples) {
+        Ok(n) => n,
+        Err(e) => {
+            return Ok((
+                live_wire::refused_json("control", "control", "refused", &e, None),
+                false,
+            ));
+        }
+    };
+    if family_gate(c, "begin")? == live_wire::Gate::Yield {
+        return Ok((
+            live_wire::refused_json(
+                "control",
+                "control",
+                "yielding",
+                "queue requested card",
+                None,
+            ),
+            true,
+        ));
+    }
+    let arm = match run_family_arm(
+        c,
+        a,
+        &st.tokens,
+        w.phase,
+        w.prefix,
+        w.rows,
+        plan::Weights::default(),
+        plan::Orders::new(),
+        "control",
+        samples,
+        true,
+        Some(&w.expected_bits),
+        Some(&w.control_sig),
+        None,
+        &w.selected,
+        &w.graphs,
+        true,
+    )? {
+        FamilyArmRun::Measured(m) if m.exact => m,
+        FamilyArmRun::Measured(m) => {
+            let _ = c.session.gate_code("end");
+            return Err(format!(
+                "control check failed ({}): resident state may be corrupted",
+                m.status
+            ));
+        }
+        FamilyArmRun::Refused(why) => {
+            let _ = c.session.gate_code("end");
+            return Err(format!("control check refused: {why}"));
+        }
+    };
+    if let Some(free) = a.control_pages() {
+        check_pages(&mut w.control_pages, free)?;
+    }
+    st.free_pages = a.control_pages();
+    let drift = plan::drift_pct(w.control_med_ns, arm.med_ns);
+    w.control_med_ns = arm.med_ns;
+    w.control_drift_pct = drift;
+    w.since_control = 0;
+    st.controls += 1;
+    let yield_after = family_gate(c, "end")? == live_wire::Gate::Yield;
+    let reply = JsonValue::Object(vec![
+        ("ok".into(), JsonValue::Bool(true)),
+        ("cmd".into(), JsonValue::Str("control".into())),
+        ("exact".into(), JsonValue::Bool(true)),
+        ("status".into(), JsonValue::Str("ok".into())),
+        ("samples".into(), JsonValue::Int(samples as i64)),
+        ("control_ms".into(), live_wire::round3(arm.med_ns as f64 / 1e6)),
+        ("drift_pct".into(), live_wire::round3(drift)),
+        (
+            "unstable".into(),
+            JsonValue::Bool(drift > live_wire::DRIFT_LIMIT_PCT),
+        ),
+        ("session_alive".into(), JsonValue::Bool(true)),
+        ("yield_after".into(), JsonValue::Bool(yield_after)),
+    ]);
+    st.append_ledger(&reply);
+    Ok((reply, yield_after))
+}
+
+struct ParsedFamilyTry {
+    id: String,
+    change: String,
+    weights: plan::Weights,
+    orders: plan::Orders,
+    samples: usize,
+    force: bool,
+    force_control: bool,
+}
+
+fn parse_family_try(
+    req: &crate::json::JsonValue,
+    w: &FamilyWorkload,
+    family: &str,
+) -> Result<ParsedFamilyTry, String> {
+    use crate::json::JsonValue;
+    let id = req
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .ok_or("try requires a short string id")?
+        .to_owned();
+    if id.is_empty()
+        || id.len() > 80
+        || id == "control"
+        || !id.as_bytes()[0].is_ascii_alphanumeric()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err("each try needs a short id matching [a-zA-Z0-9][a-zA-Z0-9._-]{0,79}; 'control' is reserved".into());
+    }
+    if req.get("tile").is_some()
+        || req.get("chain").is_some()
+        || req.get("time").is_some()
+        || req.get("pipeline").is_some()
+    {
+        return Err(format!(
+            "{family} live mode supports priority weights and captured orders only (no tile/chain/time/pipeline switches)"
+        ));
+    }
+    if req.get("kernels").is_some() {
+        return Err(format!(
+            "{family} live mode does not support TPC kernel replacement yet (see #1316); use priority weights or --order"
+        ));
+    }
+    let weights_arr = live_wire::parse_priority(req.get("priority"))?;
+    let order_hash = match req.get("order_sha384") {
+        Some(v) => Some(v.as_str().ok_or("order_sha384 must be a string")?.to_owned()),
+        None => None,
+    };
+    let order_path = match req.get("order_path") {
+        Some(v) => Some(v.as_str().ok_or("order_path must be a string")?.to_owned()),
+        None => None,
+    };
+    if order_hash.is_some() != order_path.is_some() {
+        return Err("provide both order_path and order_sha384".into());
+    }
+    if order_hash.is_some() && weights_arr.iter().any(|&v| v != 0) {
+        return Err("choose either priority weights or an explicit order file, not both".into());
+    }
+    let orders = if let (Some(h), Some(p)) = (&order_hash, &order_path) {
+        let data = read(Path::new(p), 4 << 20)?;
+        if hash(data.as_bytes()) != *h {
+            return Err("wrong order pin".into());
+        }
+        plan::orders(&data)?
+    } else {
+        plan::Orders::new()
+    };
+    let samples = live_wire::request_samples(req, w.samples)?;
+    let force = req.get("force").and_then(JsonValue::as_bool).unwrap_or(false);
+    let force_control = req
+        .get("force_control")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let mut changes = Vec::new();
+    if let Some(pri) = live_wire::format_priority_change(weights_arr) {
+        changes.push(pri);
+    }
+    if let Some(h) = &order_hash {
+        changes.push(format!("order={}", &h[..h.len().min(12)]));
+    }
+    let change = if changes.is_empty() {
+        "control-default".to_owned()
+    } else {
+        changes.join(" ")
+    };
+    Ok(ParsedFamilyTry {
+        id,
+        change,
+        weights: plan::Weights(weights_arr),
+        orders,
+        samples,
+        force,
+        force_control,
+    })
+}
+
+fn handle_family_try(
+    c: &Config,
+    a: &mut impl Resident,
+    st: &mut FamilyLiveState,
+    req: &crate::json::JsonValue,
+) -> Result<(crate::json::JsonValue, bool), String> {
+    use crate::json::JsonValue;
+    let Some(w) = st.workload.as_mut() else {
+        let reply = live_wire::refused_json("try", "try", "refused", "set a workload first", None);
+        st.append_ledger(&reply);
+        return Ok((reply, false));
+    };
+    let parsed = match parse_family_try(req, w, &c.family) {
+        Ok(p) => p,
+        Err(e) => {
+            let id = req.get("id").and_then(JsonValue::as_str).unwrap_or("try");
+            let reply = live_wire::refused_json("try", id, "refused", &e, None);
+            st.append_ledger(&reply);
+            return Ok((reply, false));
+        }
+    };
+    if let Err(reason) = check_catalog_orders(&parsed.orders, &w.graphs) {
+        let reply = live_wire::refused_json("try", &parsed.id, "refused", &reason, None);
+        st.append_ledger(&reply);
+        return Ok((reply, false));
+    }
+    if family_gate(c, "begin")? == live_wire::Gate::Yield {
+        return Ok((
+            live_wire::refused_json("try", &parsed.id, "yielding", "queue requested card", None),
+            true,
+        ));
+    }
+    let wall_start = Instant::now();
+    let arm = match run_family_arm(
+        c,
+        a,
+        &st.tokens,
+        w.phase,
+        w.prefix,
+        w.rows,
+        parsed.weights,
+        parsed.orders,
+        &parsed.id,
+        parsed.samples,
+        false,
+        Some(&w.expected_bits),
+        None,
+        Some(&w.signatures),
+        &w.selected,
+        &w.graphs,
+        parsed.force,
+    )? {
+        FamilyArmRun::Measured(m) => m,
+        FamilyArmRun::Refused(why) => {
+            let yield_after = family_gate(c, "end")? == live_wire::Gate::Yield;
+            let mut reply = live_wire::refused_json("try", &parsed.id, "refused", &why, None);
+            if let JsonValue::Object(ref mut map) = reply {
+                map.push(("yield_after".into(), JsonValue::Bool(yield_after)));
+            }
+            st.append_ledger(&reply);
+            return Ok((reply, yield_after));
+        }
+    };
+    st.seq += 1;
+    st.tries += 1;
+    let mut delta = 0.0;
+    let mut control_verified_after_wrong = false;
+    let mut ran_control = false;
+    let mut drift = w.control_drift_pct;
+    let mut unstable = false;
+    if arm.status == "ok" {
+        st.exact_tries += 1;
+        w.signatures.insert(arm.signature.clone(), parsed.id.clone());
+        delta = plan::delta_pct(w.control_med_ns, arm.med_ns);
+        w.since_control += 1;
+    }
+    let need_control = parsed.force_control
+        || w.since_control >= w.control_every
+        || (arm.status == "ok" && delta > live_wire::LEADER_CHECK_PCT);
+    let wrong_output = !arm.exact && !matches!(arm.status.as_str(), "unused-graph" | "no-program");
+    if wrong_output && !need_control {
+        match run_family_arm(
+            c,
+            a,
+            &st.tokens,
+            w.phase,
+            w.prefix,
+            w.rows,
+            plan::Weights::default(),
+            plan::Orders::new(),
+            "control",
+            1,
+            true,
+            Some(&w.expected_bits),
+            Some(&w.control_sig),
+            None,
+            &w.selected,
+            &w.graphs,
+            true,
+        )? {
+            FamilyArmRun::Measured(m) if m.exact => {
+                if let Some(free) = a.control_pages() {
+                    check_pages(&mut w.control_pages, free)?;
+                }
+                control_verified_after_wrong = true;
+            }
+            FamilyArmRun::Measured(m) => {
+                let _ = c.session.gate_code("end");
+                return Err(format!(
+                    "control check after wrong candidate '{}' failed ({}): resident state corrupted",
+                    parsed.id, m.status
+                ));
+            }
+            FamilyArmRun::Refused(why) => {
+                let _ = c.session.gate_code("end");
+                return Err(format!("control check after wrong candidate refused: {why}"));
+            }
+        }
+    }
+    let mut paired_control_ns = w.control_med_ns;
+    if need_control {
+        let ctrl = match run_family_arm(
+            c,
+            a,
+            &st.tokens,
+            w.phase,
+            w.prefix,
+            w.rows,
+            plan::Weights::default(),
+            plan::Orders::new(),
+            "control",
+            w.samples,
+            true,
+            Some(&w.expected_bits),
+            Some(&w.control_sig),
+            None,
+            &w.selected,
+            &w.graphs,
+            true,
+        )? {
+            FamilyArmRun::Measured(m) if m.exact => m,
+            FamilyArmRun::Measured(m) => {
+                let _ = c.session.gate_code("end");
+                return Err(format!(
+                    "periodic control check failed ({}): resident state corrupted",
+                    m.status
+                ));
+            }
+            FamilyArmRun::Refused(why) => {
+                let _ = c.session.gate_code("end");
+                return Err(format!("periodic control check refused: {why}"));
+            }
+        };
+        if let Some(free) = a.control_pages() {
+            check_pages(&mut w.control_pages, free)?;
+        }
+        if wrong_output {
+            control_verified_after_wrong = true;
+        }
+        drift = plan::drift_pct(w.control_med_ns, ctrl.med_ns);
+        unstable = drift > live_wire::DRIFT_LIMIT_PCT;
+        paired_control_ns = (w.control_med_ns + ctrl.med_ns) / 2;
+        if arm.status == "ok" {
+            delta = plan::delta_pct(paired_control_ns, arm.med_ns);
+        }
+        w.control_med_ns = ctrl.med_ns;
+        w.control_drift_pct = drift;
+        w.since_control = 0;
+        st.controls += 1;
+        ran_control = true;
+    }
+    st.free_pages = a.control_pages();
+    let w_phase = live_wire::phase_str(w.phase);
+    let w_prefix = w.prefix;
+    let w_rows = w.rows;
+    let yield_after = family_gate(c, "end")? == live_wire::Gate::Yield;
+    let wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
+    let reply = JsonValue::Object(vec![
+        ("ok".into(), JsonValue::Bool(true)),
+        ("cmd".into(), JsonValue::Str("try".into())),
+        ("seq".into(), JsonValue::Int(st.seq as i64)),
+        ("id".into(), JsonValue::Str(parsed.id.clone())),
+        ("change".into(), JsonValue::Str(parsed.change)),
+        ("phase".into(), JsonValue::Str(w_phase.into())),
+        ("prefix".into(), JsonValue::Int(w_prefix as i64)),
+        ("rows".into(), JsonValue::Int(w_rows as i64)),
+        ("status".into(), JsonValue::Str(arm.status.clone())),
+        ("exact".into(), JsonValue::Bool(arm.exact)),
+        ("med_ms".into(), live_wire::round3(arm.med_ns as f64 / 1e6)),
+        ("compute_ms".into(), live_wire::round3(0.0)),
+        ("warm_ms".into(), live_wire::round3(arm.warm_us as f64 / 1e3)),
+        (
+            "readout_ms".into(),
+            live_wire::round3(arm.readout_ns as f64 / 1e6),
+        ),
+        ("wall_ms".into(), live_wire::round3(wall_ms)),
+        (
+            "control_ms".into(),
+            live_wire::round3(paired_control_ns as f64 / 1e6),
+        ),
+        ("control_compute_ms".into(), live_wire::round3(0.0)),
+        ("delta_pct".into(), live_wire::round3(delta)),
+        ("compute_delta_pct".into(), live_wire::round3(0.0)),
+        ("control_checked".into(), JsonValue::Bool(ran_control)),
+        (
+            "control_verified_after_wrong".into(),
+            JsonValue::Bool(control_verified_after_wrong),
+        ),
+        ("drift_pct".into(), live_wire::round3(drift)),
+        ("unstable".into(), JsonValue::Bool(unstable)),
+        ("graphs".into(), JsonValue::Int(arm.graphs as i64)),
+        ("nodes".into(), JsonValue::Int(arm.nodes as i64)),
+        ("moved".into(), JsonValue::Int(arm.moved as i64)),
+        ("binds".into(), JsonValue::Int(0)),
+        ("signature".into(), JsonValue::Str(arm.signature)),
+        ("session_alive".into(), JsonValue::Bool(true)),
+        ("yield_after".into(), JsonValue::Bool(yield_after)),
+        (
+            "effective_tries_per_hour".into(),
+            live_wire::round2(st.effective_tries_per_hour()),
+        ),
+    ]);
+    st.append_ledger(&reply);
+    event(&format!(
+        "live_try\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.2}",
+        st.seq,
+        parsed.id,
+        arm.status,
+        arm.med_ns as f64 / 1e6,
+        paired_control_ns as f64 / 1e6,
+        delta
+    ));
+    Ok((reply, yield_after))
+}
+
+fn live_screen(c: &Config, a: &mut impl Resident) -> Result<&'static str, String> {
+    use crate::json::JsonValue;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    let sock_path = c.live_sock.as_ref().ok_or("missing live socket path")?;
+    let ledger_path = c.live_ledger.as_ref().ok_or("missing live ledger path")?;
+    let b = c.budget;
+    println!(
+        "RAPID\tstage\t0\t{}\t{}\t0\t{}\t{}\t{}",
+        std::process::id(),
+        c.pci,
+        b.blocks,
+        b.weights,
+        b.arena
+    );
+    let load_us = c.start.elapsed().as_micros();
+    println!("RAPID\tloaded\t{}\t{}\t{load_us}", c.parent, b.weights);
+    a.ready(c)?;
+    let control_is = a.control_is();
+    event(&format!("note\tcontrol\t{control_is}"));
+    event("note\ttimer\tserving-step");
+    if c.family == "qwen4" {
+        event("note\tqwen4-table\tram");
+    }
+    c.live.set_phase("ready", "weights resident");
+    a.heartbeat("weights resident");
+    let (listener, mut guard) = live_wire::SocketGuard::bind(sock_path)?;
+    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod {}: {e}", sock_path.display()))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("nonblocking {}: {e}", sock_path.display()))?;
+    let mut st = FamilyLiveState {
+        started: Instant::now(),
+        load_us,
+        seq: 0,
+        tries: 0,
+        exact_tries: 0,
+        controls: 0,
+        workload_index: 0,
+        workload: None,
+        tokens: c.tokens.clone(),
+        ledger: ledger_path.clone(),
+        control_is,
+        free_pages: a.control_pages(),
+    };
+    let ready_path = c.session.root.join("ready.json");
+    let ready = st.status_json(c, "ready");
+    live_wire::write_atomic(&ready_path, &format!("{}\n", ready.dump()))?;
+    guard.arm_ready(ready_path);
+    st.append_ledger(&ready);
+    event(&format!("live_ready\t{}", sock_path.display()));
+    let mut last_activity = Instant::now();
+    let mut last_check = Instant::now();
+    let mut last_telemetry = Instant::now();
+    loop {
+        if crate::signals::term_requested() || c.session.root.join("STOP").exists() {
+            return Ok("stop");
+        }
+        if c.session.root.join("DONE").exists() {
+            return Ok("finish");
+        }
+        if last_activity.elapsed().as_secs() >= c.session.wait {
+            return Ok("idle");
+        }
+        if last_check.elapsed() >= Duration::from_secs(1) {
+            last_check = Instant::now();
+            if family_gate(c, "check")? == live_wire::Gate::Yield {
+                return Ok("yield");
+            }
+        }
+        if last_telemetry.elapsed() >= Duration::from_secs(live_wire::IDLE_TELEMETRY_SECS) {
+            last_telemetry = Instant::now();
+            c.live.set_phase("ready", "Rapid live waiting");
+            a.heartbeat("Rapid live waiting");
+        }
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let req = match live_wire::read_line_json(&mut stream) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        live_wire::write_line_json(
+                            &mut stream,
+                            &live_wire::refused_json("request", "request", "refused", &e, None),
+                        );
+                        continue;
+                    }
+                };
+                let cmd = req.get("cmd").and_then(JsonValue::as_str).unwrap_or("");
+                match cmd {
+                    "status" => {
+                        st.free_pages = a.control_pages();
+                        let reply = st.status_json(c, "ready");
+                        live_wire::write_line_json(&mut stream, &reply);
+                    }
+                    "stop" => {
+                        let reply = JsonValue::Object(vec![
+                            ("ok".into(), JsonValue::Bool(true)),
+                            ("cmd".into(), JsonValue::Str("stop".into())),
+                            ("status".into(), JsonValue::Str("stopping".into())),
+                        ]);
+                        live_wire::write_line_json(&mut stream, &reply);
+                        return Ok("stop");
+                    }
+                    "workload" => {
+                        last_activity = Instant::now();
+                        let (reply, yield_after) = handle_family_workload(c, a, &mut st, &req)?;
+                        live_wire::write_line_json(&mut stream, &reply);
+                        c.live.set_phase("ready", "Rapid live waiting");
+                        a.heartbeat("Rapid live waiting");
+                        last_telemetry = Instant::now();
+                        if yield_after {
+                            return Ok("yield");
+                        }
+                    }
+                    "control" => {
+                        last_activity = Instant::now();
+                        let (reply, yield_after) = handle_family_control(&req, c, a, &mut st)?;
+                        live_wire::write_line_json(&mut stream, &reply);
+                        c.live.set_phase("ready", "Rapid live waiting");
+                        a.heartbeat("Rapid live waiting");
+                        last_telemetry = Instant::now();
+                        if yield_after {
+                            return Ok("yield");
+                        }
+                    }
+                    "try" => {
+                        last_activity = Instant::now();
+                        let (reply, yield_after) = handle_family_try(c, a, &mut st, &req)?;
+                        live_wire::write_line_json(&mut stream, &reply);
+                        c.live.set_phase("ready", "Rapid live waiting");
+                        a.heartbeat("Rapid live waiting");
+                        last_telemetry = Instant::now();
+                        if yield_after {
+                            return Ok("yield");
+                        }
+                    }
+                    other => {
+                        live_wire::write_line_json(
+                            &mut stream,
+                            &live_wire::refused_json(
+                                "request",
+                                "request",
+                                "refused",
+                                &format!("unknown live command {other:?}"),
+                                None,
+                            ),
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("accept {}: {e}", sock_path.display())),
+        }
+    }
 }
 
 impl Config {
@@ -1476,6 +2685,7 @@ fn rounds(c: &Config, a: &mut impl Resident) -> Result<&'static str, String> {
         event("note\tqwen4-table\tram");
     }
     c.live.set_phase("ready", "weights resident");
+    a.heartbeat("weights resident");
     let planned = (1..=c.session.rounds)
         .map(|n| c.batch(n))
         .collect::<Result<_, _>>()?;
@@ -1516,7 +2726,7 @@ impl<A: Resident> group::Rounds for Loaded<'_, A> {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             seen: BTreeMap::new(),
             selected: BTreeSet::new(),
             record: None,
@@ -1578,7 +2788,7 @@ impl<A: Resident> group::Rounds for Loaded<'_, A> {
         let arm = Instant::now();
         s.attempt(|| r.arm(c, a, &base, true))?;
         let arm_us = arm.elapsed().as_micros();
-        // TODO(rusty-bends-overhaul): admit a whole bracketed round before the queue's last attempt, or retire all free slots.
+        // TODO(proof #1217): admit a whole bracketed round before the queue's last attempt, or retire all free slots.
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
@@ -1613,7 +2823,7 @@ fn adapter(family: &str) -> Result<(Check, Run), String> {
         _ => Err("unsupported Direct family".into()),
     }
 }
-// TODO(rusty-bends-overhaul): one single-device plan must fit before any weight upload.
+// TODO(proof #1217): one single-device plan must fit before any weight upload.
 fn budget(b: Budget) -> Result<u64, String> {
     let total = b.arena.checked_add(b.overhead).ok_or("memory overflow")?;
     if b.blocks == 0 || b.weights == 0 || b.weights > b.arena || total > b.usable {
@@ -1621,29 +2831,83 @@ fn budget(b: Budget) -> Result<u64, String> {
     }
     Ok(total)
 }
+enum WorkerWait {
+    SkippedStop,
+    Exited(gaudium_base::process::ExitStatus),
+}
+
+/// Spawn the Direct worker child and supervise it so parent-only stop signals (SIGTERM/SIGINT)
+/// are forwarded via `bundle/STOP` + `stop_child` (waiting until the child catches SIGTERM so
+/// startup is never killed abruptly, retrying while live), and the child is always reaped before returning.
+// TODO(proof #1217): coordinator forwards stop via STOP + stop_child and reaps its worker before returning.
+fn run_coordinated_worker(
+    mut cmd: gaudium_base::process::Command,
+    stop_file: &Path,
+    stop_requested: impl Fn() -> bool,
+) -> Result<WorkerWait, String> {
+    if stop_requested() || stop_file.exists() {
+        let _ = fs::write(stop_file, b"");
+        return Ok(WorkerWait::SkippedStop);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut stop_written = false;
+    let mut signalled = false;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return Ok(WorkerWait::Exited(status));
+        }
+        if stop_requested() || stop_file.exists() {
+            if !stop_written {
+                let _ = fs::write(stop_file, b"");
+                stop_written = true;
+            }
+            if !signalled {
+                signalled = crate::signals::stop_child(&mut child);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 pub fn command() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [mode, dir, model, kernels, prompt, rest @ ..] = args.as_slice() else {
         return Err("use tools/rapid".into());
     };
-    if mode == "run" {
-        if rest.len() != 4 {
+    if mode == "run" || mode == "live" {
+        let want = if mode == "live" { 5 } else { 4 };
+        if rest.len() != want {
             return Err("missing grant".into());
         }
-        let status =
-            gaudium_base::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-                .arg("--rapid-direct-worker")
-                .args(&args[1..])
-                .arg(std::process::id().to_string())
-                .status()
-                .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("Direct worker exited {status}"));
+        let mut cmd = gaudium_base::process::Command::new(
+            std::env::current_exe().map_err(|e| e.to_string())?,
+        );
+        cmd.arg("--rapid-direct-worker")
+            .args(&args[1..])
+            .arg(std::process::id().to_string());
+        let stop_file = Path::new(dir).join("STOP");
+        match run_coordinated_worker(cmd, &stop_file, crate::signals::term_requested)? {
+            WorkerWait::SkippedStop => {
+                event("closing\tstop");
+                println!("RAPID\tclosed");
+                return Ok(());
+            }
+            WorkerWait::Exited(status) => {
+                if !status.success() {
+                    return Err(format!("Direct worker exited {status}"));
+                }
+                println!("RAPID\tclosed");
+                return Ok(());
+            }
         }
-        println!("RAPID\tclosed");
-        return Ok(());
     }
     let root = PathBuf::from(dir);
+    if mode == "--rapid-direct-worker"
+        && (crate::signals::term_requested() || root.join("STOP").exists())
+    {
+        event("closing\tstop");
+        return Ok(());
+    }
     let family = read(Path::new("files/family"), 64)?.trim().to_string();
     let (check, run) = adapter(&family)?;
     let settings = read(&root.join("session"), 256)?;
@@ -1660,9 +2924,12 @@ pub fn command() -> Result<(), String> {
         end: 0,
     };
     let context: u32 = ctx.parse().map_err(|_| "invalid context")?;
-    if !(1..=MAX_ROUNDS).contains(&s.rounds)
+    let live_mode = s.rounds == 0;
+    let wait_max = if live_mode { 900 } else { 120 };
+    if (!live_mode && !(1..=MAX_ROUNDS).contains(&s.rounds))
         || !(2..=20).contains(&s.samples)
-        || s.wait > 120
+        || (live_mode && s.wait == 0)
+        || s.wait > wait_max
         || !(1024..=plan::MAX_CONTEXT as u32).contains(&context)
         || context % 1024 != 0
     {
@@ -1688,9 +2955,14 @@ pub fn command() -> Result<(), String> {
     let mut parent = 0;
     let mut pci = String::new();
     let mut h6 = PathBuf::new();
+    let mut live_sock = None;
+    let mut live_ledger = None;
     match (mode.as_str(), rest) {
         ("check", []) => {}
         ("--rapid-direct-worker", [device, end, queue, coeff, pid]) => {
+            if live_mode {
+                return Err("live session passed to run. Use tools/rapid live start".into());
+            }
             if std::env::var("GAUDI_CARD_OWNER")
                 .unwrap_or_default()
                 .is_empty()
@@ -1705,6 +2977,38 @@ pub fn command() -> Result<(), String> {
             s.queue = queue.into();
             s.available()?;
             s.gate("check")?;
+            if crate::signals::term_requested() || s.root.join("STOP").exists() {
+                event("closing\tstop");
+                return Ok(());
+            }
+        }
+        ("--rapid-direct-worker", [device, sock, ledger, queue, coeff, pid]) => {
+            if !live_mode {
+                return Err("live mode requires rounds=0 in session file".into());
+            }
+            if std::env::var("GAUDI_CARD_OWNER")
+                .unwrap_or_default()
+                .is_empty()
+                || std::env::var("GAUDI_CARD_PCI").as_ref() != Ok(device)
+            {
+                return Err("missing or mismatched PCI grant".into());
+            }
+            pci = device.clone();
+            h6 = coeff.into();
+            parent = pid.parse().map_err(|_| "invalid parent")?;
+            s.end = u64::MAX;
+            s.queue = queue.into();
+            if live_wire::gate_from_code("check", s.gate_code("check")?)? == live_wire::Gate::Yield
+            {
+                event("closing\tyield");
+                return Ok(());
+            }
+            if crate::signals::term_requested() || s.root.join("STOP").exists() {
+                event("closing\tstop");
+                return Ok(());
+            }
+            live_sock = Some(PathBuf::from(sock));
+            live_ledger = Some(PathBuf::from(ledger));
         }
         _ => return Err("invalid command".into()),
     }
@@ -1723,10 +3027,12 @@ pub fn command() -> Result<(), String> {
         h6,
         parent,
         start: Instant::now(),
+        live_sock,
+        live_ledger,
     };
     let count =
         (1..=c.session.rounds).try_fold(0, |sum, i| c.batch(i).map(|(_, v, _)| sum + v.len()))?;
-    // TODO(rusty-bends-overhaul): only a host check may substitute the advertised capacity for the owner's actual card limit.
+    // TODO(proof #1217): only a host check may substitute the advertised capacity for the owner's actual card limit.
     if mode == "check" {
         super::direct_hbm::assume(c.usable + super::direct_hbm::SCAL_OVERHEAD);
     }
@@ -1748,6 +3054,10 @@ pub fn command() -> Result<(), String> {
         println!("RAPID\tchecked\t{count}");
         return Ok(());
     }
+    if crate::signals::term_requested() || c.session.root.join("STOP").exists() {
+        c.closing("stop");
+        return Ok(());
+    }
     if matches!(c.family.as_str(), "muse" | "qwen3" | "qwen4") {
         c.live = crate::live_report::LiveReporter::for_active_device(&c.model);
         c.live.set_phase("loading", "Rapid Direct");
@@ -1760,7 +3070,7 @@ pub fn command() -> Result<(), String> {
     result
 }
 
-// TODO(rusty-bends-overhaul): dropping a program returns all command pages before rebind.
+// TODO(proof #1217): dropping a program returns all command pages before rebind.
 pub(crate) fn check_pages(previous: &mut Option<usize>, free: usize) -> Result<(), String> {
     if *previous.get_or_insert(free) != free {
         return Err("command page count changed after program release".into());
@@ -1992,6 +3302,8 @@ mod tests {
             usable: 0,
             tokens: vec![1; 32],
             budget: Budget::default(),
+            live_sock: None,
+            live_ledger: None,
         };
         let mut replay = Replay {
             calls: vec![],
@@ -2037,8 +3349,10 @@ mod tests {
         walks: usize,
         kept: Vec<Option<(u64, usize)>>,
         // A load that makes one program per block as a request reaches it, and holds them until
-        // its programs are released. `lost` pages never come back.
+        // its programs are released (or, with `evict`, drops older programs as pages run short).
+        // `lost` pages never come back.
         lazy: bool,
+        evict: bool,
         made: usize,
         lost: usize,
     }
@@ -2056,6 +3370,7 @@ mod tests {
                 walks: 0,
                 kept: vec![],
                 lazy: false,
+                evict: false,
                 made: 0,
                 lost: 0,
             }
@@ -2110,7 +3425,8 @@ mod tests {
         fn extend(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
             // Every block starts on the grid and reads all rows that are not generated.
             assert!(pos == self.pos && pos % plan::BLOCK_ROWS == 0 && ids.len() == 4094);
-            self.made = self.made.max(pos / plan::BLOCK_ROWS + 1);
+            let need = pos / plan::BLOCK_ROWS + 1;
+            self.made = if self.evict { need } else { self.made.max(need) };
             self.last = ids.iter().map(|&id| self.eat(id)).collect();
             Ok(())
         }
@@ -2154,6 +3470,8 @@ mod tests {
             usable: 0,
             tokens: (0..12 * 4096).map(|i| i * 7 % 50).collect(),
             budget: Budget::default(),
+            live_sock: None,
+            live_ledger: None,
         }
     }
 
@@ -2409,7 +3727,7 @@ mod tests {
                 reference: None,
                 control: None,
                 graphs: Default::default(),
-                pages: [None; 2],
+                pages: BTreeMap::new(),
                 selected: Default::default(),
                 seen: Default::default(),
                 record: None,
@@ -2478,7 +3796,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -2497,8 +3815,92 @@ mod tests {
             assert_eq!(r.replay(&c, &mut toy, &base, Part::Anchor), ok(("ok", 0, None)));
             assert_eq!(toy.control_pages(), Some(998));
         }
-        assert_eq!(r.pages, [Some(997), Some(998)]);
+        assert_eq!(
+            r.pages,
+            BTreeMap::from([(vec![(0, 2)], Some(998)), (vec![(0, 3)], Some(997))])
+        );
         // A page that does not come back shows between two repeats of the same blocks.
+        toy.lost = 1;
+        let after = r.replay(&c, &mut toy, &base, Part::Anchor);
+        assert_eq!(after.unwrap_err(), "command page count changed after program release");
+        ACTIVE.take();
+        fs::remove_dir_all(c.session.root).unwrap();
+
+        // Where the whole fill and the repeat cover the same blocks, even one candidate's repeat
+        // compares directly against the fill.
+        let short = line.replace("\t12288\t", "\t8192\t");
+        let c = replay_config(&[&short]);
+        let (_, ts, _) = c.batch(1).unwrap();
+        let base = ts[0].control();
+        let mut references = References::default();
+        let mut r = Round {
+            references: &mut references,
+            samples: 1,
+            n: 1,
+            seq: 0,
+            reference: None,
+            control: None,
+            graphs: Default::default(),
+            pages: BTreeMap::new(),
+            selected: Default::default(),
+            seen: Default::default(),
+            record: None,
+            anchor: None,
+            twin: None,
+        };
+        let mut toy = Toy::new();
+        toy.lazy = true;
+        assert_eq!(r.replay(&c, &mut toy, &base, Part::Record), ok(("ok", 0, None)));
+        assert_eq!(r.replay(&c, &mut toy, &ts[0], Part::Candidate).unwrap().0, "ok");
+        toy.lost = 1;
+        let first_repeat = r.replay(&c, &mut toy, &base, Part::Anchor);
+        assert_eq!(first_repeat.unwrap_err(), "command page count changed after program release");
+        ACTIVE.take();
+        fs::remove_dir_all(c.session.root).unwrap();
+
+        // With windows, the control's deepest-first pass and its shallowest-first repeats keep
+        // separate counts so an order-dependent eviction load does not trip between them, while
+        // repeats in the same order still compare against one another.
+        let win = window_line("exact", 3);
+        let c = replay_config(&[&win]);
+        let (_, ts, _) = c.batch(1).unwrap();
+        let base = ts[0].control();
+        let mut references = References::default();
+        let mut r = Round {
+            references: &mut references,
+            samples: 1,
+            n: 1,
+            seq: 0,
+            reference: None,
+            control: None,
+            graphs: Default::default(),
+            pages: BTreeMap::new(),
+            selected: Default::default(),
+            seen: Default::default(),
+            record: None,
+            anchor: None,
+            twin: None,
+        };
+        let mut toy = Toy::new();
+        toy.lazy = true;
+        toy.evict = true;
+        assert_eq!(r.replay(&c, &mut toy, &base, Part::Record), ok(("ok", 0, None)));
+        assert_eq!(toy.control_pages(), Some(988));
+        assert_eq!(r.replay(&c, &mut toy, &base, Part::Twin), ok(("ok", 0, None)));
+        assert_eq!(toy.control_pages(), Some(997));
+        assert_eq!(r.replay(&c, &mut toy, &ts[0], Part::Candidate).unwrap().0, "ok");
+        for _ in 0..2 {
+            assert_eq!(r.replay(&c, &mut toy, &base, Part::Anchor), ok(("ok", 0, None)));
+            assert_eq!(toy.control_pages(), Some(988));
+        }
+        assert_eq!(
+            r.pages,
+            BTreeMap::from([
+                (vec![(0, 3), (7, 9), (10, 12)], Some(988)),
+                (vec![(0, 12)], Some(988)),
+                (vec![(10, 12), (7, 9), (0, 3)], Some(997)),
+            ])
+        );
         toy.lost = 1;
         let after = r.replay(&c, &mut toy, &base, Part::Anchor);
         assert_eq!(after.unwrap_err(), "command page count changed after program release");
@@ -2549,7 +3951,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -2609,7 +4011,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -2659,7 +4061,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -2845,6 +4247,8 @@ mod tests {
             usable: 95 << 30,
             tokens: Vec::new(),
             budget: Budget::default(),
+            live_sock: None,
+            live_ledger: None,
         };
         let cfg = c.engine_config().unwrap();
         assert_eq!(cfg.cards, None, "single-device Rapid config must drop inherited GAUDIUM_CARDS");
@@ -2868,5 +4272,623 @@ mod tests {
         with_test_probes(missing_inherited, || {
             assert_eq!(limit_for(&cfg), Ok(limit_of(48 * G)));
         });
+    }
+
+    #[test]
+    fn live_session_socket_protocol_and_fault_isolation() {
+        use crate::json::{parse_json, JsonValue};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        struct MockLive {
+            mode: i32,
+            staged: Option<i32>,
+            last_forward_tokens: Vec<i32>,
+        }
+        impl Resident for MockLive {
+            fn retire(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn control_pages(&self) -> Option<usize> {
+                Some(512)
+            }
+            fn rebind(&mut self, _: usize, rows: usize) -> Result<(), RebindError> {
+                if rows == 64 {
+                    return Err(RebindError::Refused("out of command pages".into()));
+                }
+                let w0 = ACTIVE.with_borrow(|a| a.as_ref().unwrap().weights.0[0]);
+                self.mode = w0;
+                if w0 == -77 {
+                    return Err(RebindError::Refused("out of command pages".into()));
+                }
+                let shape = "M128;V0,0";
+                let order = if w0 == 128 { vec![1, 0] } else { vec![0, 1] };
+                let key = if w0 == 0 {
+                    hash(shape.as_bytes())
+                } else {
+                    format!("k-{w0}")
+                };
+                ACTIVE.with_borrow_mut(|a| {
+                    a.as_mut().unwrap().issued.push(Graph {
+                        key,
+                        shape: shape.into(),
+                        order,
+                    });
+                });
+                Ok(())
+            }
+            fn reset(&mut self, _: &[i32]) -> Result<(), String> {
+                Ok(())
+            }
+            fn stage_decode_token(&mut self, id: i32) -> Result<(), String> {
+                self.staged = Some(id);
+                Ok(())
+            }
+            fn forward(&mut self, ids: &[i32], _: usize, _: bool) -> Result<(), String> {
+                self.last_forward_tokens = ids.to_vec();
+                Ok(())
+            }
+            fn scores(&mut self) -> Result<Vec<f32>, String> {
+                if self.mode == -55 {
+                    Ok(vec![9.0, -1.0])
+                } else {
+                    Ok(vec![1.0, 2.0])
+                }
+            }
+        }
+
+        let mut s = session();
+        s.rounds = 0;
+        s.wait = 60;
+        let root = s.root.clone();
+        let sock = root.join("live.sock");
+        let ledger = root.join("ledger.jsonl");
+        let model_dir = root.join("mock_model");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join("tokenizer.json"),
+            crate::tokenizer::test_tokenizer_json(&[]),
+        )
+        .unwrap();
+        let short_prompt = root.join("short.txt");
+        fs::write(&short_prompt, "ab").unwrap();
+        let empty_prompt = root.join("empty.txt");
+        fs::write(&empty_prompt, "").unwrap();
+        let long_prompt = root.join("long.txt");
+        fs::write(&long_prompt, "a".repeat(128)).unwrap();
+        let c = Config {
+            session: s,
+            closing: Default::default(),
+            start: Instant::now(),
+            parent: 1,
+            model: model_dir,
+            kernels: PathBuf::new(),
+            h6: PathBuf::new(),
+            context: 4096,
+            pci: "test-pci".into(),
+            family: "gemma4".into(),
+            live: crate::live_report::LiveReporter::disabled(),
+            usable: 95 << 30,
+            tokens: vec![7; 64],
+            budget: Budget {
+                blocks: 1,
+                usable: 95 << 30,
+                arena: 1024,
+                weights: 512,
+                overhead: 128,
+            },
+            live_sock: Some(sock.clone()),
+            live_ledger: Some(ledger.clone()),
+        };
+
+        let rpc = |sock: &Path, req: &str| -> JsonValue {
+            let mut stream = UnixStream::connect(sock).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.write_all(format!("{req}\n").as_bytes()).unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut raw = String::new();
+            std::io::Read::read_to_string(&mut stream, &mut raw).unwrap();
+            parse_json(raw.trim()).unwrap()
+        };
+
+        let sock_client = sock.clone();
+        let root_client = root.clone();
+        let handle = std::thread::spawn(move || {
+            let mut mock = MockLive {
+                mode: 0,
+                staged: None,
+                last_forward_tokens: Vec::new(),
+            };
+            let res = screen(&c, &mut mock);
+            (res, mock.staged, mock.last_forward_tokens)
+        });
+
+        let ready_path = root_client.join("ready.json");
+        for _ in 0..100 {
+            if ready_path.is_file() && sock_client.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready_path.is_file(), "ready.json not written");
+
+        let st = rpc(&sock_client, r#"{"cmd":"status"}"#);
+        assert_eq!(st.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(st.get("runner").and_then(JsonValue::as_str), Some("rapid-family"));
+        assert_eq!(st.get("family").and_then(JsonValue::as_str), Some("gemma4"));
+        assert_eq!(st.get("cards").and_then(JsonValue::as_i64), Some(1));
+
+        // Try before workload is cleanly refused.
+        let before = rpc(&sock_client, r#"{"cmd":"try","id":"early"}"#);
+        assert_eq!(before.get("ok").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(before.get("session_alive").and_then(JsonValue::as_bool), Some(true));
+
+        // Unsupported workload options (chain, pipeline=2, prefill prefix>0) are cleanly refused.
+        for bad in [
+            r#"{"cmd":"workload","phase":"prefill","rows":32,"chain":true}"#,
+            r#"{"cmd":"workload","phase":"prefill","rows":32,"pipeline":2}"#,
+            r#"{"cmd":"workload","phase":"prefill","prefix":32,"rows":32}"#,
+        ] {
+            let r = rpc(&sock_client, bad);
+            assert_eq!(r.get("ok").and_then(JsonValue::as_bool), Some(false), "{bad}");
+            assert_eq!(r.get("session_alive").and_then(JsonValue::as_bool), Some(true), "{bad}");
+        }
+
+        // Valid prefill workload sets baseline and writes graphs-001.tsv.
+        let wl = rpc(
+            &sock_client,
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":32,"samples":2,"control_every":3}"#,
+        );
+        assert_eq!(wl.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert!(root_client.join("graphs-001.tsv").is_file());
+
+        // Unsupported switches and kernel replacements are cleanly refused without hurting session.
+        for bad in [
+            r#"{"cmd":"try","id":"bad-chain","chain":true}"#,
+            r#"{"cmd":"try","id":"bad-pipe","pipeline":2}"#,
+            r#"{"cmd":"try","id":"bad-k","kernels":[{"target":"k.o","pin":"aa","path":"/tmp/k.o"}]}"#,
+        ] {
+            let r = rpc(&sock_client, bad);
+            assert_eq!(r.get("ok").and_then(JsonValue::as_bool), Some(false), "{bad}");
+            assert_eq!(r.get("status").and_then(JsonValue::as_str), Some("refused"), "{bad}");
+            assert_eq!(r.get("session_alive").and_then(JsonValue::as_bool), Some(true), "{bad}");
+        }
+
+        // Exact priority candidate succeeds, second identical candidate is deduplicated.
+        let ok_try = rpc(
+            &sock_client,
+            r#"{"cmd":"try","id":"pri-128","priority":{"matrix":128}}"#,
+        );
+        assert_eq!(ok_try.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(ok_try.get("exact").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(ok_try.get("status").and_then(JsonValue::as_str), Some("ok"));
+        assert_eq!(ok_try.get("moved").and_then(JsonValue::as_i64), Some(2));
+
+        let dup = rpc(
+            &sock_client,
+            r#"{"cmd":"try","id":"pri-128-dup","priority":{"matrix":128}}"#,
+        );
+        assert_eq!(dup.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(
+            dup.get("status").and_then(JsonValue::as_str),
+            Some("duplicate-pri-128")
+        );
+
+        // Rebind refusal isolates candidate and keeps session alive.
+        let ref_try = rpc(
+            &sock_client,
+            r#"{"cmd":"try","id":"oom-cand","priority":{"matrix":-77}}"#,
+        );
+        assert_eq!(ref_try.get("ok").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(ref_try.get("status").and_then(JsonValue::as_str), Some("refused"));
+        assert_eq!(ref_try.get("session_alive").and_then(JsonValue::as_bool), Some(true));
+
+        // Wrong logits immediately re-verifies control and keeps session alive.
+        let wrong = rpc(
+            &sock_client,
+            r#"{"cmd":"try","id":"wrong-cand","priority":{"matrix":-55}}"#,
+        );
+        assert_eq!(wrong.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(wrong.get("exact").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(wrong.get("status").and_then(JsonValue::as_str), Some("wrong-logits"));
+        assert_eq!(
+            wrong.get("control_verified_after_wrong").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // Refused workload changes (short prompt, empty prompt, missing file, rebind refusal)
+        // must be transactional: active tokens and workload remain intact for control/try.
+        for bad_wl in [
+            format!(
+                r#"{{"cmd":"workload","phase":"prefill","prefix":0,"rows":32,"prompt_path":"{}"}}"#,
+                short_prompt.display()
+            ),
+            format!(
+                r#"{{"cmd":"workload","phase":"prefill","prefix":0,"rows":32,"prompt_path":"{}"}}"#,
+                empty_prompt.display()
+            ),
+            format!(
+                r#"{{"cmd":"workload","phase":"prefill","prefix":0,"rows":32,"prompt_path":"{}"}}"#,
+                root_client.join("no-such-prompt.txt").display()
+            ),
+            format!(
+                r#"{{"cmd":"workload","phase":"prefill","prefix":0,"rows":64,"prompt_path":"{}"}}"#,
+                long_prompt.display()
+            ),
+        ] {
+            let r = rpc(&sock_client, &bad_wl);
+            assert_eq!(r.get("ok").and_then(JsonValue::as_bool), Some(false), "{bad_wl}");
+            assert_eq!(r.get("status").and_then(JsonValue::as_str), Some("refused"), "{bad_wl}");
+            assert_eq!(r.get("session_alive").and_then(JsonValue::as_bool), Some(true), "{bad_wl}");
+        }
+        // Subsequent control and try on the previous active prefill workload must succeed cleanly.
+        let ctrl_after_refusal = rpc(&sock_client, r#"{"cmd":"control"}"#);
+        assert_eq!(ctrl_after_refusal.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(ctrl_after_refusal.get("exact").and_then(JsonValue::as_bool), Some(true));
+        let try_after_refusal = rpc(
+            &sock_client,
+            r#"{"cmd":"try","id":"after-refused-wl","priority":{"depth":1}}"#,
+        );
+        assert_eq!(try_after_refusal.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(try_after_refusal.get("exact").and_then(JsonValue::as_bool), Some(true));
+
+        // Switch to decode workload and verify stage_decode_token runs with intact original tokens.
+        let dec_wl = rpc(
+            &sock_client,
+            r#"{"cmd":"workload","phase":"decode","prefix":32,"rows":1,"samples":2,"control_every":2}"#,
+        );
+        assert_eq!(dec_wl.get("ok").and_then(JsonValue::as_bool), Some(true));
+
+        let ctrl = rpc(&sock_client, r#"{"cmd":"control"}"#);
+        assert_eq!(ctrl.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(ctrl.get("exact").and_then(JsonValue::as_bool), Some(true));
+
+        let stop = rpc(&sock_client, r#"{"cmd":"stop"}"#);
+        assert_eq!(stop.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(stop.get("status").and_then(JsonValue::as_str), Some("stopping"));
+
+        let (res, staged, last_forward) = handle.join().unwrap();
+        assert_eq!(res, Ok(()));
+        assert_eq!(staged, Some(7));
+        assert_eq!(last_forward, vec![7]);
+        assert!(!sock.exists());
+        assert!(!ready_path.exists());
+        let ledger_lines = fs::read_to_string(&ledger).unwrap().lines().count();
+        assert!(ledger_lines >= 8, "expected ledger entries, got {ledger_lines}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn first_control_rejects_drift_between_warmup_and_timed_samples() {
+        struct FlakyControl {
+            calls: usize,
+        }
+        impl Resident for FlakyControl {
+            fn retire(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn control_pages(&self) -> Option<usize> {
+                Some(512)
+            }
+            fn rebind(&mut self, _: usize, _: usize) -> Result<(), RebindError> {
+                let shape = "M128;V0,0";
+                ACTIVE.with_borrow_mut(|a| {
+                    a.as_mut().unwrap().issued.push(Graph {
+                        key: hash(shape.as_bytes()),
+                        shape: shape.into(),
+                        order: vec![0, 1],
+                    });
+                });
+                Ok(())
+            }
+            fn reset(&mut self, _: &[i32]) -> Result<(), String> {
+                Ok(())
+            }
+            fn forward(&mut self, _: &[i32], _: usize, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn scores(&mut self) -> Result<Vec<f32>, String> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    Ok(vec![1.0, 2.0])
+                } else {
+                    Ok(vec![2.0, 1.0])
+                }
+            }
+        }
+
+        let mut s = session();
+        s.rounds = 0;
+        s.wait = 60;
+        let root = s.root.clone();
+        let c = Config {
+            session: s,
+            closing: Default::default(),
+            start: Instant::now(),
+            parent: 1,
+            model: PathBuf::new(),
+            kernels: PathBuf::new(),
+            h6: PathBuf::new(),
+            context: 4096,
+            pci: "test-pci".into(),
+            family: "gemma4".into(),
+            live: crate::live_report::LiveReporter::disabled(),
+            usable: 95 << 30,
+            tokens: vec![7; 64],
+            budget: Budget::default(),
+            live_sock: None,
+            live_ledger: None,
+        };
+        let mut flaky = FlakyControl { calls: 0 };
+        let empty_sel = BTreeSet::new();
+        let empty_cat = Catalog::new();
+        let run = run_family_arm(
+            &c,
+            &mut flaky,
+            &c.tokens,
+            Phase::Prefill,
+            0,
+            32,
+            plan::Weights::default(),
+            plan::Orders::new(),
+            "control",
+            2,
+            true,
+            None,
+            None,
+            None,
+            &empty_sel,
+            &empty_cat,
+            true,
+        )
+        .unwrap();
+        match run {
+            FamilyArmRun::Measured(m) => {
+                assert!(!m.exact);
+                assert_eq!(m.status, "wrong-logits");
+            }
+            FamilyArmRun::Refused(why) => panic!("unexpected refusal: {why}"),
+        }
+        assert!(ACTIVE.take().is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn wait_for_pid_record(path: &Path, timeout: std::time::Duration) -> Result<i32, String> {
+        let deadline = Instant::now() + timeout;
+        let mut last_seen = None;
+        loop {
+            if let Ok(raw) = fs::read_to_string(path) {
+                if raw.ends_with('\n') {
+                    if let Ok(pid) = raw.trim().parse::<i32>() {
+                        if pid > 0 {
+                            return Ok(pid);
+                        }
+                    }
+                }
+                last_seen = Some(raw);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for complete PID record in {} (last_seen={last_seen:?})",
+                    path.display()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    struct CoordinatedTestGuard {
+        dir: PathBuf,
+        stop_file: PathBuf,
+        stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        coord: Option<std::thread::JoinHandle<Result<WorkerWait, String>>>,
+    }
+
+    impl CoordinatedTestGuard {
+        fn spawn(mut cmd: gaudium_base::process::Command, dir: PathBuf) -> Self {
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            };
+            let stop_file = dir.join("STOP");
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_check = Arc::clone(&stop_flag);
+            let stop_path = stop_file.clone();
+            let _ = &mut cmd;
+            let coord = std::thread::spawn(move || {
+                run_coordinated_worker(cmd, &stop_path, move || stop_check.load(Ordering::Acquire))
+            });
+            Self {
+                dir,
+                stop_file,
+                stop_flag,
+                coord: Some(coord),
+            }
+        }
+
+        fn stop_and_join(&mut self) -> Result<WorkerWait, String> {
+            self.stop_flag.store(true, std::sync::atomic::Ordering::Release);
+            self.coord
+                .take()
+                .expect("coordinator handle already joined")
+                .join()
+                .map_err(|_| "coordinator thread panicked".to_string())?
+        }
+    }
+
+    impl Drop for CoordinatedTestGuard {
+        fn drop(&mut self) {
+            self.stop_flag.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(coord) = self.coord.take() {
+                let _ = fs::write(&self.stop_file, b"");
+                let _ = coord.join();
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn pid_record_wait_ignores_empty_or_partial_writes_and_guard_reaps_on_drop() {
+        use std::time::Duration;
+
+        let dir = session().root;
+        let pid_file = dir.join("partial.pid");
+        fs::write(&pid_file, b"").unwrap();
+        assert!(
+            wait_for_pid_record(&pid_file, Duration::from_millis(20)).is_err(),
+            "empty file must not parse or succeed"
+        );
+        let writer_path = pid_file.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            fs::write(&writer_path, b"4242").unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+            fs::write(&writer_path, b"4242\n").unwrap();
+        });
+        assert_eq!(
+            wait_for_pid_record(&pid_file, Duration::from_secs(2)).unwrap(),
+            4242
+        );
+        writer.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        // Dropping CoordinatedTestGuard without calling stop_and_join (simulating an early failure)
+        // must still signal STOP, drain and reap the child, and remove the session root.
+        let guard_dir = session().root;
+        let guard_ready = guard_dir.join("ready.pid");
+        let guard_stop = guard_dir.join("STOP");
+        let guard_drained = guard_dir.join("drained");
+        let mut cmd = gaudium_base::process::Command::new("/bin/bash");
+        cmd.arg("-c")
+            .arg(
+                r#"set -eu
+got_term=0
+trap 'got_term=1' TERM
+printf '%s\n' "$$" > "$1.tmp"
+mv -f "$1.tmp" "$1"
+while (( ! got_term )); do sleep 0.01; done
+test -f "$2"
+printf 'ok\n' > "$3.tmp"
+mv -f "$3.tmp" "$3"
+exit 0"#,
+            )
+            .arg("_")
+            .arg(&guard_ready)
+            .arg(&guard_stop)
+            .arg(&guard_drained);
+        let guard = CoordinatedTestGuard::spawn(cmd, guard_dir.clone());
+        let child_pid = wait_for_pid_record(&guard_ready, Duration::from_secs(5)).unwrap();
+        drop(guard);
+        assert!(
+            !Path::new(&format!("/proc/{child_pid}")).exists(),
+            "drop guard must drain and reap child {child_pid}"
+        );
+        assert!(!guard_dir.exists(), "drop guard must remove temporary dir");
+    }
+
+    #[test]
+    fn coordinator_forwards_parent_term_drains_and_reaps_child() {
+        use std::time::Duration;
+
+        let dir = session().root;
+        let stop_file = dir.join("STOP");
+        let ready_file = dir.join("ready.pid");
+        let drained_file = dir.join("drained");
+        let mut cmd = gaudium_base::process::Command::new("/bin/bash");
+        cmd.arg("-c")
+            .arg(
+                r#"set -eu
+got_term=0
+trap 'got_term=1' TERM
+printf '%s\n' "$$" > "$1.tmp"
+mv -f "$1.tmp" "$1"
+while (( ! got_term )); do sleep 0.02; done
+test -f "$2"
+sleep 0.06
+printf 'ok\n' > "$3.tmp"
+mv -f "$3.tmp" "$3"
+exit 0"#,
+            )
+            .arg("_")
+            .arg(&ready_file)
+            .arg(&stop_file)
+            .arg(&drained_file);
+
+        let mut ready_guard = CoordinatedTestGuard::spawn(cmd, dir.clone());
+        let child_pid = wait_for_pid_record(&ready_file, Duration::from_secs(5))
+            .expect("child did not publish a complete ready PID");
+
+        let t0 = Instant::now();
+        let wait = ready_guard.stop_and_join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "coordinator took too long after stop: {:?}",
+            t0.elapsed()
+        );
+        match wait {
+            WorkerWait::Exited(st) => assert!(st.success(), "unexpected child status: {st}"),
+            WorkerWait::SkippedStop => panic!("expected spawned child to drain and exit"),
+        }
+        assert!(stop_file.is_file(), "coordinator must create STOP file");
+        assert!(
+            drained_file.is_file(),
+            "child must finish draining before coordinator returns"
+        );
+        // Verify child is completely reaped (not alive and not zombie).
+        assert!(
+            !Path::new(&format!("/proc/{child_pid}")).exists(),
+            "child {child_pid} must be reaped before coordinator returns"
+        );
+
+        // Pre-spawn stop skips launching any worker at all (STOP exists in `dir`).
+        let skipped_cmd = gaudium_base::process::Command::new("/bin/false");
+        let skipped = run_coordinated_worker(skipped_cmd, &stop_file, || true).unwrap();
+        assert!(matches!(skipped, WorkerWait::SkippedStop));
+        drop(ready_guard);
+
+        // Parent stop during startup (BEFORE child installs its SIGTERM handler):
+        // stop_child must wait until the child catches SIGTERM rather than killing it abruptly,
+        // while STOP is written immediately and the child exits cleanly after installing its handler.
+        let startup_dir = session().root;
+        let startup_stop = startup_dir.join("STOP");
+        let startup_started = startup_dir.join("started");
+        let startup_drained = startup_dir.join("drained");
+        let mut startup_cmd = gaudium_base::process::Command::new("/bin/bash");
+        startup_cmd
+            .arg("-c")
+            .arg(
+                r#"set -eu
+printf '%s\n' "$$" > "$1.tmp"
+mv -f "$1.tmp" "$1"
+while [[ ! -f "$2" ]]; do sleep 0.01; done
+sleep 0.06
+got_term=0
+trap 'got_term=1' TERM
+while (( ! got_term )); do sleep 0.02; done
+test -f "$2"
+printf 'ok\n' > "$3.tmp"
+mv -f "$3.tmp" "$3"
+exit 0"#,
+            )
+            .arg("_")
+            .arg(&startup_started)
+            .arg(&startup_stop)
+            .arg(&startup_drained);
+        let mut startup_guard = CoordinatedTestGuard::spawn(startup_cmd, startup_dir);
+        let startup_pid = wait_for_pid_record(&startup_started, Duration::from_secs(5))
+            .expect("startup child did not publish a complete started PID");
+        // Flip stop flag immediately during startup, guaranteed before the child installs its TERM trap.
+        let startup_wait = startup_guard.stop_and_join().unwrap();
+        match startup_wait {
+            WorkerWait::Exited(st) => assert!(
+                st.success(),
+                "stop_child must not kill child before trap install: {st}"
+            ),
+            WorkerWait::SkippedStop => panic!("expected startup child to run and drain cleanly"),
+        }
+        assert!(startup_stop.is_file());
+        assert!(startup_drained.is_file());
+        assert!(!Path::new(&format!("/proc/{startup_pid}")).exists());
+        drop(startup_guard);
     }
 }

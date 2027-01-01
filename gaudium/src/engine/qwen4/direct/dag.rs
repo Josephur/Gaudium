@@ -26,7 +26,7 @@ enum Stage {
 }
 const STAGES: [Stage; 4] = [Stage::Up, Stage::Activation, Stage::Down, Stage::Sum];
 
-// TODO(rusty-bends-overhaul): Both joins cover all eight producer slices and every bounded down projection consumes the shared activation.
+// TODO(proof #1217): Both joins cover all eight producer slices and every bounded down projection consumes the shared activation.
 fn dependencies(stage: Stage) -> Vec<usize> {
     match stage {
         Stage::Up => vec![],
@@ -107,7 +107,7 @@ impl Group<'_> {
     }
 }
 
-// TODO(rusty-bends-overhaul): Only complete checked SRAM subranges may be addressed by a transfer.
+// TODO(proof #1217): Only complete checked SRAM subranges may be addressed by a transfer.
 fn offset(slab: Span, item: Span) -> Result<u64> {
     if !slab.contains(item) {
         return Err("expert tensor outside SRAM".into());

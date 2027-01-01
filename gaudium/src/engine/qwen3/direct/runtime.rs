@@ -1,3 +1,5 @@
+//! The card side of a Qwen3 load: its session, its programs, prompt tiles and steps.
+//!
 //! A single target owner. No launch can cross a synchronous section
 //! boundary, and a refusal stops the run before launching more work.
 use super::{
@@ -113,7 +115,7 @@ pub(super) fn tall_tile(rows: u32, pos: usize, prompt: usize, early: bool) -> bo
 // `images`: the pair's rows hold image rows, which its programs cannot place. The text before
 // and after an image pairs as in a request without one: rows two prompts share are read by the
 // same arithmetic, so either may resume from the other's kept positions.
-// TODO(rusty-bends-overhaul): both padded tiles must fit, with the same
+// TODO(proof #1217): both padded tiles must fit, with the same
 // per-tile widths and input state parity as the serial prompt path.
 pub(super) fn pair_len(pos: usize, prompt: usize, odd: bool, images: bool) -> Option<usize> {
     if odd || images || pos > MAX as usize - 2 * ROWS || prompt > MAX as usize {
@@ -126,7 +128,7 @@ pub(super) fn pair_len(pos: usize, prompt: usize, odd: bool, images: bool) -> Op
     Some(remaining.min(2 * ROWS))
 }
 
-// TODO(rusty-bends-overhaul): the second tile's masked padding also
+// TODO(proof #1217): the second tile's masked padding also
 // has to fit in the short QK and PV views.
 pub(super) fn short_pair(pos: usize) -> bool {
     pos.checked_add(2 * ROWS).is_some_and(|end| end <= 512)
@@ -260,7 +262,7 @@ fn gathers(program: &str) -> bool {
     program.rsplit('+').next() == Some("embed")
 }
 
-// TODO(rusty-bends-overhaul): the program that gathered these rows has
+// TODO(proof #1217): the program that gathered these rows has
 // drained, and no program that reads them has started.
 fn place_images(
     s: &mut DagSession,
@@ -286,7 +288,7 @@ fn place_images(
 
 /// The rows the tile of `rows` rows from `pos` adds behind layer `layer`: those of its image tokens,
 /// and zeros.
-// TODO(rusty-bends-overhaul): every row of the tile is written, so none is left of an earlier tile.
+// TODO(proof #1217): every row of the tile is written, so none is left of an earlier tile.
 fn deep_tile(images: &Images, layer: usize, pos: u32, [rows, row]: [usize; 2], limit: u64) -> Result<Vec<u8>> {
     let mut tile = vec![0; rows * row];
     for r in images.overlap(pos, u32::try_from(rows)?, limit)? {
@@ -320,7 +322,7 @@ const ROPE_ROW: u64 = 128 * 4;
 /// The rotary table rows a request's launches can read: its prompt (in whole 512-row tiles, as
 /// the padded last tile runs), its reply, the widest verify window past the last accepted row,
 /// and the drafts' lookahead (`rope::ROW_MARGIN`).
-// TODO(rusty-bends-overhaul): every row a launch of the request reads (prompt tiles, decode,
+// TODO(proof #1217): every row a launch of the request reads (prompt tiles, decode,
 // verify windows and lookahead) is below rope_need(prompt, max_new, widths).
 pub(super) fn rope_need(prompt: u64, max_new: u64, widths: &[u64]) -> u64 {
     let wide = widths.iter().copied().max().unwrap_or(0) + 1;
@@ -337,7 +339,7 @@ pub(super) struct Tables {
 
 impl Tables {
     /// Writes rows `rows` of both in the positions of `rope`, with those of the images.
-    // TODO(rusty-bends-overhaul): the rows written lie inside the two tables.
+    // TODO(proof #1217): the rows written lie inside the two tables.
     pub(super) fn write(
         &self,
         s: &mut DagSession,
@@ -368,7 +370,7 @@ fn keeps(cfg: &crate::engine::EngineConfig) -> bool {
 /// here). With a recurrent `state`, whose bank changes with every tile (`odd`), 1,024 rows are read
 /// in one width: two tiles or four, so that the state behind them is in the first bank, where kept
 /// positions have it.
-// TODO(rusty-bends-overhaul): from row 0 and bank 0 on, the state behind every 1,024 rows is in
+// TODO(proof #1217): from row 0 and bank 0 on, the state behind every 1,024 rows is in
 // bank 0, whatever was asked for at each tile.
 fn halved(pos: usize, odd: bool, state: bool, asked: bool) -> bool {
     if state && pos % 1024 == 512 { !odd } else { asked }
@@ -448,7 +450,7 @@ fn prepare_parts<'p>(
 
 /// Whole steps over the same pages, by their rows, each for the two banks of the recurrent state, or
 /// `None` without room for all of them.
-// TODO(rusty-bends-overhaul): steps without room give back whatever they took.
+// TODO(proof #1217): steps without room give back whatever they took.
 fn whole_steps<'p>(
     s: &mut DagSession,
     kernels: &step::Ready<'_>,
@@ -485,7 +487,7 @@ fn whole_steps<'p>(
 type WholeSteps = BTreeMap<u32, ByWidth<[Vec<Part>; 2]>>;
 
 /// The one of `w` rows at `pos` that attends over `view`, if there is one.
-// TODO(rusty-bends-overhaul): a whole step holds the pages its rows reach.
+// TODO(proof #1217): a whole step holds the pages its rows reach.
 fn whole_step<'a>(whole: &'a WholeSteps, pages: Option<&step::pages::Bank<Compiled>>, w: u32, pos: u32, view: Attention) -> Result<Option<&'a [Vec<Part>; 2]>> {
     match (pages, whole.get(&w)) {
         (Some(pages), Some(steps)) if view == Attention::Full => Ok(steps.serving(pages.reached(pos, w)?).map(|x| x.1)),
@@ -511,7 +513,7 @@ struct Tiling {
 impl Tiling {
     /// The tile of a prompt of `prompt` tokens from row `pos` on, whose state is in bank `odd`.
     /// `images`: a pair of 256-row tiles from `pos` would hold image rows.
-    // TODO(rusty-bends-overhaul): a 512-row tile is lowered only for a long context and starts
+    // TODO(proof #1217): a 512-row tile is lowered only for a long context and starts
     // aligned, past the first KV chunk unless early tiles are enabled. Short or unaligned rows of
     // the first KV page, and every row of it without early tiles, use the paired schedule.
     fn next(&self, pos: usize, prompt: usize, odd: bool, images: bool) -> NextTile {
@@ -602,7 +604,7 @@ impl Runner<'_> {
     /// Reads the next tile of a lane's prompt from row `pos` on, as a request without a drafter
     /// reads it, up to its normed last layer. Two 512-row tiles run together only in a free stride,
     /// and a halved one is two of 256 rows ([`halved`]).
-    // TODO(rusty-bends-overhaul): a lane's prompt is read by the arithmetic one lane reads it with,
+    // TODO(proof #1217): a lane's prompt is read by the arithmetic one lane reads it with,
     // whatever other lanes do between its tiles.
     pub(super) fn read_tile(&mut self, prompt: &[u32], pos: usize, odd: bool, stride: Stride) -> Result<ReadTile> {
         if pos >= prompt.len() {
@@ -647,7 +649,7 @@ impl Runner<'_> {
     /// nothing, leaving an image request restores the blocks from its first image up to the
     /// rows the next request reads, and a change of form writes only the request's own rows.
     /// Returns the rows written.
-    // TODO(rusty-bends-overhaul): no launch of a request reads a table row of another form or
+    // TODO(proof #1217): no launch of a request reads a table row of another form or
     // of another request's images: every row it reads is below `need`.
     pub(super) fn install_positions(
         &mut self,
@@ -664,7 +666,7 @@ impl Runner<'_> {
 
     /// The same for `rows` alone, of the request with number `request` (`RopeRows::update_of`) whose
     /// images are `self.images`.
-    // TODO(rusty-bends-overhaul): no launch reads a row before it is installed for its request.
+    // TODO(proof #1217): no launch reads a row before it is installed for its request.
     pub(super) fn install_rows(
         &mut self,
         model: &super::ModelSpec,
@@ -813,7 +815,7 @@ impl Runner<'_> {
         self.steer_verified_steps += 1;
         Ok(())
     }
-    // TODO(rusty-bends-overhaul): reset parity banks and draft state. Long
+    // TODO(proof #1217): reset parity banks and draft state. Long
     // target KV rows always have an authenticated prefix or a fresh writer.
     pub(super) fn reset(&mut self) -> Result<()> {
         self.clear.run(self.s, self.lease)?;
@@ -827,7 +829,7 @@ impl Runner<'_> {
         }
         Ok(())
     }
-    // TODO(rusty-bends-overhaul): the leading tile is full. The second's
+    // TODO(proof #1217): the leading tile is full. The second's
     // row count excludes padding. Both context passes run in order or neither
     // runs at K=0, and the next tile reads the original state bank.
     fn paired_prompt(&mut self, pos: usize, ids: &[u32], spine: bool) -> Result<()> {
@@ -1036,7 +1038,7 @@ impl Runner<'_> {
         }
     }
     /// Tells the recurrence of a step of up to 64 rows how many of them are tokens (`None`: all).
-    // TODO(rusty-bends-overhaul): no step runs with the word of another: a reply's rows all count.
+    // TODO(proof #1217): no step runs with the word of another: a reply's rows all count.
     fn valid(&mut self, rows: Option<u32>) -> Result<()> {
         let word = rows.map_or(0, |n| n << 24);
         if self.valid != Some(word) {
@@ -1046,7 +1048,7 @@ impl Runner<'_> {
         Ok(())
     }
     /// Writes an input that only the recurrences read. A model without one has no such buffer.
-    // TODO(rusty-bends-overhaul): exactly the layouts with a recurrence have these inputs.
+    // TODO(proof #1217): exactly the layouts with a recurrence have these inputs.
     fn recur(&mut self, name: &str, v: &[u32]) -> Result<()> {
         if self.layout.geom.recurs() { self.put(name, v) } else { Ok(()) }
     }
@@ -1074,7 +1076,7 @@ impl Runner<'_> {
     }
     /// The same, for a tile that is a block of a prompt several cards read, in its `turn`.
     fn part_in(&mut self, w: u32, odd: bool, which: RunPart, pos: u32, mut turn: Option<&mut Turn<'_>>) -> Result<()> {
-        // TODO(rusty-bends-overhaul): the entire submitted tile fits the
+        // TODO(proof #1217): the entire submitted tile fits the
         // selected capacity, including rejected and padded suffix rows.
         let end = u64::from(pos) + u64::from(w);
         if end > self.layout.context() {
@@ -1085,7 +1087,7 @@ impl Runner<'_> {
         let whole = end > super::KV_CHUNK || w == 512 || self.layout.kv8();
         let paged = whole
             && matches!(which, RunPart::Target | RunPart::Prompt { .. });
-        // TODO(rusty-bends-overhaul): a 512-row tile is an aligned prompt
+        // TODO(proof #1217): a 512-row tile is an aligned prompt
         // tile, past the first KV chunk unless early tiles are enabled.
         if w == 512
             && !(paged
@@ -1104,7 +1106,7 @@ impl Runner<'_> {
             self.code.get(&(w, odd, view))
         }
         .ok_or("unprepared program")?;
-        // TODO(rusty-bends-overhaul): every section of a seed program is a
+        // TODO(proof #1217): every section of a seed program is a
         // target section, and no drafter phase can select one.
         let seed = self.layout.seed;
         if seed
@@ -1162,7 +1164,7 @@ impl Runner<'_> {
                 tally(&mut self.reports, &r, draft);
                 cmd.check(&r)
             };
-            // TODO(rusty-bends-overhaul): an attention section without a one-page program only
+            // TODO(proof #1217): an attention section without a one-page program only
             // ever runs on pages.
             let layer = match buf {
                 Part::Run(cmd) => cmd.page.filter(|_| paged),
@@ -1201,7 +1203,7 @@ impl Runner<'_> {
         }
         Ok(())
     }
-    // TODO(rusty-bends-overhaul): recurrent state advances only through the
+    // TODO(proof #1217): recurrent state advances only through the
     // valid prefix. All rows in a tile have distinct in-bounds KV slots.
     fn prompt(
         &mut self,
@@ -1253,7 +1255,7 @@ impl Runner<'_> {
         }
     }
     /// Reads `ids` from `pos` on, a block of a prompt that several cards read, in its `turn`.
-    // TODO(rusty-bends-overhaul): the tile one card reads there, from the same bank.
+    // TODO(proof #1217): the tile one card reads there, from the same bank.
     pub(super) fn read_block(&mut self, ids: &[u32], pos: usize, turn: &mut Turn<'_>) -> Result<()> {
         let (odd, spine) = (ids.len() == 512 && pos % 1024 == 512, turn.drafts());
         self.arrived(odd);
@@ -1308,7 +1310,7 @@ impl Runner<'_> {
         }
         let mut votes = vec![0; w as usize];
         if last {
-            // TODO(rusty-bends-overhaul): only the final valid target state reaches
+            // TODO(proof #1217): only the final valid target state reaches
             // the ordinary single-row readout, after all its consumers drain.
             let from = self.final_row(w, rows, late)?;
             let one = self.layout.hidden_row();
@@ -1331,7 +1333,7 @@ impl Runner<'_> {
         self.cache.as_mut().map_or(Ok(()), |c| c.before_step(self.s, self.lease, pos))
     }
 
-    // TODO(rusty-bends-overhaul): each supplied ID indexes the full
+    // TODO(proof #1217): each supplied ID indexes the full
     // embedding, and even rejected suffix rows have a valid KV position.
     fn launch(&mut self, ids: &[u32], pos: u32, odd: bool, previous: u32) -> Result<Vec<u32>> {
         let w = u32::try_from(ids.len())?;
@@ -1350,7 +1352,7 @@ impl Runner<'_> {
         if w > 1 {
             self.recur(REPLAYED, &[previous])?;
         }
-        // TODO(rusty-bends-overhaul): no whole step runs with the word of another, nor with one that is
+        // TODO(proof #1217): no whole step runs with the word of another, nor with one that is
         // not of its own side and rows.
         let whole = whole_step(&self.whole, self.pages.as_ref(), w, pos, self.view(w, odd, pos)?)?;
         if let Some(sides) = self.sides.as_ref().filter(|_| whole.is_some()) {
@@ -1487,7 +1489,7 @@ impl Runner<'_> {
     }
 
     /// Row `index` of the last launch of `w` rows. `None`: its scores are not finite.
-    // TODO(rusty-bends-overhaul): the row index and byte extent must be
+    // TODO(proof #1217): the row index and byte extent must be
     // inside this launch, even when the backing arena holds more rows.
     fn logits(&mut self, w: u32, index: usize) -> Result<Option<Vec<u16>>> {
         if !matches!(w, 1 | 8 | 16) || index >= w as usize {
@@ -1520,7 +1522,7 @@ pub(super) fn use_shortlist(prompt: &[u32], reply: &[i32], first_special: u32) -
         && !reply.iter().rev().take(32).any(|&v| outside(v as u32))
 }
 
-// TODO(rusty-bends-overhaul): pad only the last tile. The width is independent
+// TODO(proof #1217): pad only the last tile. The width is independent
 // of reuse and parity, and all three sizes have both slot orders and KV views.
 pub(super) fn prompt_width(remaining: usize) -> usize {
     match remaining {
@@ -1545,7 +1547,7 @@ pub(super) fn one_tile(recurs: bool, pos: usize, remaining: usize) -> (usize, us
 /// Decided the same way where the HBM is planned and where the card is opened, for the
 /// matrix-engine firmware the owner of `model` runs.
 fn vision_tower(cfg: &crate::engine::EngineConfig, vs: Option<&crate::vision::VisionSpec>) -> Result<Option<Tower>> {
-    if cfg.vision_max_patches == 0 || cfg.vision_device != crate::verified::VisDevice::VisCard {
+    if cfg.vision_max_patches == 0 || cfg.vision_device != crate::decisions::VisDevice::VisCard {
         return Ok(None);
     }
     Ok(vs.map(|vs| qwen_vl::tower(vs, cfg.vision_max_patches)).transpose()?)
@@ -1576,14 +1578,14 @@ fn plan(
     let (mut config, ledger) = memory(l, extra, plan)?;
     let mut report = super::engine::report(l, extra, ledger, plan)?;
     if tower.is_some() {
-        use crate::verified::HbmCat::{CatScratch, CatWeights};
+        use crate::decisions::HbmCat::{CatScratch, CatWeights};
         let [weights, scratch] = encoder_split(tower)?;
         config.hbm_bytes += weights + scratch;
         report.add(CatWeights, "vision tower", "BF16 encoder and merger", weights);
         report.add(CatScratch, "vision workspace", "encoder activations", scratch);
     }
     if let Some(p) = lanes {
-        use crate::verified::HbmCat::{CatCheckpoints, CatKv, CatScratch};
+        use crate::decisions::HbmCat::{CatCheckpoints, CatKv, CatScratch};
         let [kv, state, work, shelves] = p.bytes;
         report.add(CatKv, "lanes", "K/V of every lane, beside the one prompts are read in", kv);
         report.add(CatCheckpoints, "lanes", "recurrent state of every lane", state);
@@ -1601,11 +1603,11 @@ fn plan(
     }
     if let Some(p) = park {
         config.hbm_bytes += p.bytes();
-        report.add(crate::verified::HbmCat::CatKv, PARK_PART, "prompts parked beside the held one (--prefix-park-gb)", p.bytes());
+        report.add(crate::decisions::HbmCat::CatKv, PARK_PART, "prompts parked beside the held one (--prefix-park-gb)", p.bytes());
     }
     let notes = crate::engine::direct_trace::notes_bytes();
     config.hbm_bytes += notes;
-    report.add(crate::verified::HbmCat::CatOther, "trace", "engine trace notes", notes);
+    report.add(crate::decisions::HbmCat::CatOther, "trace", "engine trace notes", notes);
     let profile = session_size::profile(l.geom.experts > 0, wide);
     let taken = session_size::reserved(config, profile)?;
     if !report.matches_plan(session_size::bytes(&taken)) {
@@ -1619,7 +1621,7 @@ const PARK_PART: &str = "kv-park";
 
 /// The command profile of a load (`images`: its text-and-image programs), with the pages of
 /// the parking copies of `park`.
-// TODO(rusty-bends-overhaul): the pages of prompt reuse are billed exactly when the layout keeps
+// TODO(proof #1217): the pages of prompt reuse are billed exactly when the layout keeps
 // a prompt.
 fn command_profile(
     model: &super::ModelSpec,
@@ -1671,7 +1673,7 @@ fn without_lanes(profile: commands::Profile, groups: u64, wide: u64) -> Result<C
 /// the first ones that fit, so shorter views of the lanes' attention go before a load is refused.
 /// The programs the prompts can do without go before them. (Of the plans whose lanes verify their drafts in
 /// turns, whose shorter views are many for little, it is the first one that costs the prompts the fewest.)
-// TODO(rusty-bends-overhaul): the one plan offered holds every program the lanes prepare.
+// TODO(proof #1217): the one plan offered holds every program the lanes prepare.
 fn lane_choice(profile: commands::Profile, groups: u64, plans: Vec<batch::Plan>) -> Result<(Choice, batch::Plan)> {
     let full = without_lanes(profile, groups, plans.first().map_or(0, |p| p.wide))?;
     let (mut last, mut best): (_, Option<(usize, Choice, batch::Plan)>) = ("no plan of the lanes".into(), None);
@@ -1679,7 +1681,7 @@ fn lane_choice(profile: commands::Profile, groups: u64, plans: Vec<batch::Plan>)
         if best.is_some() && !lanes.takes_turns() {
             break;
         }
-        match (commands::Profile { lanes: Some(lanes.commands), wide: lanes.wide, ..profile }).for_context(groups) {
+        match (commands::Profile { lanes: Some(lanes.bill()), wide: lanes.wide, ..profile }).for_context(groups) {
             Ok(choices) => {
                 let choice = choices.last().copied().ok_or("no Direct command plans")?;
                 let gone = choice.lost(full);
@@ -1704,7 +1706,7 @@ pub(super) fn reserved(l: &Layout, hbm_bytes: u64, plan: StockCommandPlan) -> Re
 }
 
 // All model allocations precede serving.
-// TODO(rusty-bends-overhaul): account for every byte including page padding.
+// TODO(proof #1217): account for every byte including page padding.
 pub(super) fn memory(
     l: &Layout,
     extra: u64,
@@ -1751,7 +1753,7 @@ pub(super) enum Work<'a> {
 
 /// The host-memory steps of a Direct Qwen3 / Qwen3.8 / Qwen3.6 load in execution order
 /// ([`crate::hostmem::Stage`]), evaluated before opening the card.
-// TODO(rusty-bends-overhaul): every host-memory stage of a Direct Qwen3 load (vision encoder,
+// TODO(proof #1217): every host-memory stage of a Direct Qwen3 load (vision encoder,
 // target and drafter weights, RoPE tables) is weighed before opening `/dev/accel/accel0`.
 pub(super) fn host_steps(
     spec: &super::ModelSpec,
@@ -1809,7 +1811,12 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     }
     let word = |fp8| if fp8 { "FP8" } else { "BF16" };
     let drafter = load.proposals.drafter().map_or(String::new(), |d| format!(", drafter: {}", word(d.fp8())));
-    eprintln!("[gaudium] Direct {source}: {} weights, K/V: {}{drafter}", word(layout.fp8), layout.numbers().name());
+    let on_disk = load
+        .model
+        .disk_format
+        .as_deref()
+        .map_or(String::new(), |d| format!(" (from {d} on disk)"));
+    eprintln!("[gaudium] Direct {source}: {} weights{on_disk}, K/V: {}, output layer: {}{drafter}", word(layout.fp8), layout.numbers().name(), word(load.model.lm_head.is_fp8()));
     if !layout.seed && layout.long() {
         eprintln!(
             "[gaudium] Direct {source}: the drafter reads the last {} positions, the model all {}",
@@ -1828,10 +1835,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     // a worker parks what its parent planned and admitted (`park_told`)
     let park = park_plan(cfg, &load.model, &load.proposals, load.nic.is_some())?;
     let profile = command_profile(&load.model, &layout, keeps(cfg), load.vision.is_some(), tower.as_ref(), park.as_ref(), [obs_pages, more(cfg)])?;
-    if matches!(purpose, Work::Lanes { .. }) != (cfg.lanes > 1) {
+    let multi_lane_gen = cfg.lanes > 1 && !load.model.is_embedding;
+    if matches!(purpose, Work::Lanes { .. }) != multi_lane_gen {
         return Err("a load of several lanes needs a server of them".into());
     }
-    let (choices, lanes) = if cfg.lanes > 1 {
+    let (choices, lanes) = if multi_lane_gen {
         let tapped = batch::Tapped::of(taps.as_ref());
         let (choice, lanes) = lane_choice(profile, layout.paged_groups(), batch::Plan::of(cfg, &load.model, &layout, &gs, tapped)?)?;
         let gone = choice.left_out(without_lanes(profile, layout.paged_groups(), lanes.wide)?);
@@ -1883,11 +1891,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         host_caches,
         crate::engine::direct_load::packing::load_threads(),
     );
-    let lane_media = (cfg.lanes > 1)
+    let lane_media = multi_lane_gen
         .then(|| load.vision.as_ref().map(|vs| crate::engine::lane_media::LaneImages::stage(cfg, vs)))
         .flatten();
     crate::engine::direct_load::host::check(&steps, lane_media)?;
-    // TODO(rusty-bends-overhaul): every header and configuration this load reads is parsed ahead of the grant.
+    // TODO(proof #1217): every header and configuration this load reads is parsed ahead of the grant.
     let draft = match &load.proposals {
         super::engine::Proposals::Drafter { draft, block } => Some((draft.as_path(), block)),
         _ => None,
@@ -2203,7 +2211,13 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             steps = Some(step::whole::Steps::plan(&graphs, &layout, slab.span(), sram, &mut lib, &cfg.kernels_dir, tables, late)?);
         }
         lease.before_program()?;
+        let mark_pages = crate::engine::direct_trace::mark_pages();
         let mut short = step::pages::ShortGroups::default();
+        if wide > 0 && lanes.is_none() && routed && load.model.fp8_weights && layout.tall()
+            && layout.paged_groups() > 1 && !layout.half_attention() && step::pages::ShortGroups::enabled()
+        {
+            short.reserve(&mut s, super::clear::LONG_TILE, mark_pages)?;
+        }
         let mut long_plan = layout
             .long()
             .then(|| {
@@ -2383,7 +2397,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             }
             None => None,
         };
-        let (of_one, of_lanes) = if cfg.lanes > 1 { (None, taps) } else { (taps, None) };
+        let (of_one, of_lanes) = if multi_lane_gen { (None, taps) } else { (taps, None) };
         if let (Some(vs), Some(tower)) = (&load.vision, tower) {
             lease.before_program()?;
             live.set_phase("loading", format!("loading Direct {source} vision tower"));
@@ -2440,7 +2454,6 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             lease.before_program()?;
             whole_pages += lanes.fill(plan, &mut s, &kernels, loaded)?;
         }
-        let mark_pages = crate::engine::direct_trace::mark_pages();
         if let Some(steps) = &mut steps {
             let order: Vec<u32> = steps.forms.iter().map(|f| f.pages).collect();
             let left = &mut steps.left;
@@ -2490,9 +2503,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         choice.verify(actual)?;
         if let Some(pages) = &mut pages {
             let before = s.free_command_pages();
-            let groups = short.prepare(pages, &mut s, &kernels, &lease, mark_pages)?;
+            let (groups, replaced) = short.prepare(pages, &mut s, &kernels, &lease, mark_pages)?;
             if cfg.verbose && groups > 0 {
-                eprintln!("[gaudium] Direct {source} short BF16 attention in {groups} groups, {} spare command pages used", before - s.free_command_pages());
+                eprintln!("[gaudium] Direct {source} short BF16 attention in {groups} groups, {replaced} full programs in SRAM, {} spare command pages used", before - s.free_command_pages());
             }
         }
         if cfg.verbose {
@@ -2741,7 +2754,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
 /// Ends a request behind the last readouts of its observer: `end` closes it on the dashboard and `send` answers
 /// its client, each once and ahead of every step of a close. `None`: the owner goes on with the next request.
 /// `rows`: how far a prompt was read that failed.
-// TODO(rusty-bends-overhaul): readouts that did not end stop the owner with an error, whatever the request came
+// TODO(proof #1217): readouts that did not end stop the owner with an error, whatever the request came
 // to, and neither error hides the other. An error that keeps the card closed is noted before anybody is told.
 fn answered(
     result: Result<Event>,
@@ -2890,7 +2903,7 @@ fn cleanup_errors_from_the_qwen3_encoder_and_session() {
 
 /// How an owner ends: where its readers or its session did not close, the card stays closed, whatever
 /// its `work` came to.
-// TODO(rusty-bends-overhaul): no session is left unclosed without a note that keeps the card closed.
+// TODO(proof #1217): no session is left unclosed without a note that keeps the card closed.
 fn ended(source: &str, retired: Result<impl std::fmt::Debug>, close: Result<()>, work: Result<Left>, teardown: &crate::engine::direct_close::Teardown) -> Result<()> {
     if retired.is_err() || close.is_err() {
         let why = format!("Direct {source} teardown failed, NIC {retired:?}, owner {close:?}");
@@ -2934,7 +2947,7 @@ fn a_failed_close_keeps_the_error_of_the_request() {
 
 // A linear verify step commits a contiguous prefix. Its last row supplies
 // the next anchor, including when every candidate was accepted.
-// TODO(rusty-bends-overhaul): no uncommitted position enters a readout,
+// TODO(proof #1217): no uncommitted position enters a readout,
 // recurrence replay or the drafter's attention history.
 pub(super) fn accept(ids: &[u32], predictions: &[u32]) -> Result<usize> {
     if ids.len() != predictions.len() || !matches!(ids.len(), 8 | 16) {
@@ -2946,7 +2959,7 @@ pub(super) fn accept(ids: &[u32], predictions: &[u32]) -> Result<usize> {
         .take_while(|(a, b)| a == b)
         .count())
 }
-// TODO(rusty-bends-overhaul): a seed chain starts at the committed anchor,
+// TODO(proof #1217): a seed chain starts at the committed anchor,
 // fills the loaded verify rows and only indexes the vocabulary. A single
 // row is legal only before any speculative step has left state to replay.
 pub(super) fn seed_ids(chain: &[i32], anchor: u32, rows: usize, replay: bool, vocab: u32) -> Result<Vec<u32>> {
@@ -2968,7 +2981,7 @@ pub(super) struct VerifiedBlock {
     pub votes: Vec<u32>,
 }
 impl VerifiedBlock {
-    // TODO(rusty-bends-overhaul): the proposal and its drained verification
+    // TODO(proof #1217): the proposal and its drained verification
     // move together to the next cursor and opposite step parity, exactly once.
     pub(super) fn consume(
         self,
@@ -3002,7 +3015,7 @@ fn done(report: GenReport, vision: Option<VisionReport>) -> Event {
     Event::Done(Box::new(report), vision, None)
 }
 
-// TODO(rusty-bends-overhaul): only overlap a drained prefix with a
+// TODO(proof #1217): only overlap a drained prefix with a
 // strictly later tile. Join before publishing, cancellation or reuse.
 fn overlap_radar<R>(
     old: Option<impl FnOnce() -> std::result::Result<(), String> + Send>,
@@ -3034,7 +3047,7 @@ impl Runner<'_> {
         let p = &r.params;
         let prompt = r.prompt.len();
         let plain = r.widths.is_empty();
-        // TODO(rusty-bends-overhaul): a seed request is the target's K=0 or
+        // TODO(proof #1217): a seed request is the target's K=0 or
         // verifies exactly the loaded width, with chains only from the head, and every request
         // to a load without a drafter is the target's K=0.
         let seed_k = load.proposals.seed();
@@ -3167,7 +3180,7 @@ impl Runner<'_> {
         };
         if let Some(rt) = &mut self.steer {
             self.lease.before_program()?;
-            // TODO(rusty-bends-overhaul): a failed initial steering dose H2D upload is a fatal
+            // TODO(proof #1217): a failed initial steering dose H2D upload is a fatal
             // device error that ends the owner session, never a soft request rejection.
             rt.begin_request(self.s, 0, init_dose, self.images.is_some())?;
         }
@@ -3176,7 +3189,7 @@ impl Runner<'_> {
         }
         // (cards that read together all start at the first row)
         let together = p.together.filter(|_| self.relay.is_some() && self.images.is_none() && auto_probe.is_none());
-        // TODO(rusty-bends-overhaul): only the card that goes on answers a request that all cards got.
+        // TODO(proof #1217): only the card that goes on answers a request that all cards got.
         if together.is_none() && p.together.is_some_and(|t| !t.goes_on) {
             report.stopped_by_cancel = true;
             return Ok(done(report, vision));
@@ -3261,7 +3274,7 @@ impl Runner<'_> {
             self.relay = Some(relay);
             match read? {
                 CardsRead::Alone => {}
-                // TODO(rusty-bends-overhaul): no later request starts from what a card holds of a prompt it
+                // TODO(proof #1217): no later request starts from what a card holds of a prompt it
                 // read only in part.
                 CardsRead::Elsewhere => {
                     if let Some(cache) = self.cache.as_mut() {
@@ -3284,6 +3297,8 @@ impl Runner<'_> {
         let mut previous = 0;
         let mut next = vec![];
         let mut decode = None;
+        // The drafts of a step that may count.
+        let most = p.draft_tokens.most();
         let mut tested = [0u64; 15];
         let mut accepted = [0u64; 15];
 
@@ -3579,7 +3594,7 @@ impl Runner<'_> {
                 part(Phase::Readout);
                 let mut reading = self.measure();
                 let first = if prefill { covered - 1 } else { 0 };
-                // TODO(rusty-bends-overhaul): no token follows from a row without a finite score, whoever picks.
+                // TODO(proof #1217): no token follows from a row without a finite score, whoever picks.
                 // (read before the card's sampler runs; who needs every row looks at each below)
                 let mut unfounded = Vec::new();
                 for i in (first..covered).filter(|&i| !needs_logits && votes[i] as i32 == NO_PICK) {
@@ -3614,7 +3629,7 @@ impl Runner<'_> {
                 } else {
                     vec![]
                 };
-                // TODO(rusty-bends-overhaul): no request ends as done or cancelled behind a step in which the host
+                // TODO(proof #1217): no request ends as done or cancelled behind a step in which the host
                 // found such a row, also one behind a proposal that was turned down.
                 if !unfounded.is_empty() {
                     return Err(self.not_finite().into());
@@ -3624,7 +3639,7 @@ impl Runner<'_> {
                         report.stopped_by_cancel = true;
                         break;
                     }
-                    if i > first && votes[i - 1] != ids[i] {
+                    if i > first && (votes[i - 1] != ids[i] || (!prefill && i > most)) {
                         break;
                     }
                     // (a row without a finite score is refused below)
@@ -3829,13 +3844,14 @@ impl Runner<'_> {
                     step_start = now;
                 } else {
                     report.launches += 1;
+                    let drafted = (w - 1).min(most);
                     self.live
-                        .step(committed as u64, w as u64 - 1, committed as u64 - 1);
+                        .step(committed as u64, drafted as u64, committed as u64 - 1);
                     if w > 1 {
                         let a = committed - 1;
-                        report.drafted += w as u64 - 1;
+                        report.drafted += drafted as u64;
                         report.draft_accepted += a as u64;
-                        for x in &mut tested[..w - 1] {
+                        for x in &mut tested[..drafted] {
                             *x += 1
                         }
                         for x in &mut accepted[..a] {
@@ -3879,9 +3895,10 @@ impl Runner<'_> {
                     Ok(vec![anchor])
                 } else {
                     // Teacher-forced prefill and host sampling can override the
-                    // graph's greedy accept. Replace the complete handoff before
-                    // running the drafter. Replay uses step parity, not position.
-                    if needs_logits || device_sample {
+                    // graph's greedy accept, and so can the number of drafts the request
+                    // takes. Replace the complete handoff before running the drafter.
+                    // Replay uses step parity, not position.
+                    if needs_logits || device_sample || p.draft_tokens.cuts(t as usize - 1) {
                         let uploading = owner.measure();
                         owner.put("tokens", &votes)?;
                         owner.put("a_out", &[previous])?;
@@ -4042,7 +4059,7 @@ pub(super) fn lanes_plan(
 
 /// Whether the common command memory leaves whole steps of a settled load of one lane out: what
 /// they are counted for (`step::whole::every_step`) is more than its largest set leaves them.
-// TODO(rusty-bends-overhaul): only the number of steps a load has depends on this count, never
+// TODO(proof #1217): only the number of steps a load has depends on this count, never
 // whether it fits or what a step computes.
 pub(super) fn short_of_commands(cfg: &crate::engine::EngineConfig, model: &super::ModelSpec, source: &super::engine::Proposals, profile: bool) -> Result<bool> {
     let cfg = &crate::engine::EngineConfig { more_commands: None, ..cfg.clone() };
@@ -4084,7 +4101,7 @@ pub(super) fn plans(
     let vs = (cfg.vision_max_patches > 0 && images != Some(false))
         .then(|| crate::vision::VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
-    if cfg.lanes > 1 {
+    if cfg.lanes > 1 && !model.is_embedding {
         return Ok(vec![lanes_plan(cfg, model, &layout, &gs, vs.as_ref(), taps.as_ref())?]);
     }
     let tower = vision_tower(cfg, vs.as_ref())?;
@@ -4152,7 +4169,7 @@ pub(super) fn park_plan(
 /// Reports prefill progress to the parent (when running as a remote worker) and then syncs any
 /// live steering dose update delivered in the `PREFILL` ACK immediately before launching the next
 /// prompt tile or decode step. Returns `Ok(true)` if the request was cancelled.
-// TODO(rusty-bends-overhaul): a `GO_DOSE` carried by the `PREFILL` ACK is applied before the
+// TODO(proof #1217): a `GO_DOSE` carried by the `PREFILL` ACK is applied before the
 // upcoming prompt tile launches so that tile neither runs under the old dose nor saves rows under
 // the old key.
 fn ack_and_sync_steer(
@@ -4404,7 +4421,7 @@ mod prompt_tests {
     fn whole_boundary_checks_bank_alignment_padding_width_and_pairing_capability() -> Result<()> {
         use super::super::engine::Proposals;
         use crate::model_spec::ModelSpec;
-        use crate::verified::KvDtype;
+        use crate::decisions::KvDtype;
 
         let plain = |spec: &ModelSpec, ctx: u64, tall: bool| -> Result<Layout> {
             Ok(Proposals::Plain.layout_observed(spec, ctx, true, tall, false, None)?.1)
@@ -4483,7 +4500,7 @@ mod prompt_tests {
         use crate::engine::lane_reuse::{Kept, LaneReuse};
         use crate::engine::qwen3::prefix_cache::{pixel_digest, ImageId, Reuse};
         use crate::model_spec::ModelSpec;
-        use crate::verified::KvDtype;
+        use crate::decisions::KvDtype;
 
         fn tokens(len: usize, salt: i32) -> Vec<i32> {
             (0..len as i32).map(|i| i * 13 + salt + 1).collect()

@@ -24,7 +24,7 @@ static GRANTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether this process never held a [`Lease`]. Every opener of the card holds one from before the
 /// open, so such a process has not touched the card.
-// TODO(rusty-bends-overhaul): a process that opened a card is never called untouched.
+// TODO(proof #1217): a process that opened a card is never called untouched.
 pub(crate) fn card_untouched() -> bool {
     !GRANTED.load(Ordering::Acquire)
 }
@@ -39,7 +39,7 @@ impl Drop for Exclusive {
 
 // A normal server can be a queue member. This isolated process requires
 // a live grant from its parent even when live reporting is disabled.
-// TODO(rusty-bends-overhaul): Only the unexpired named lease may publish new work.
+// TODO(proof #1217): Only the unexpired named lease may publish new work.
 fn granted(record: &str, owner: &str, now: u64) -> bool {
     let mut owners = record.lines().filter_map(|l| l.strip_prefix("owner="));
     let mut deadlines = record
@@ -58,7 +58,7 @@ fn granted(record: &str, owner: &str, now: u64) -> bool {
             .any(|l| l.strip_prefix("stuck=").is_some_and(|s| !s.is_empty()))
 }
 
-// TODO(rusty-bends-overhaul): a renewal may change the expiry, but a
+// TODO(proof #1217): a renewal may change the expiry, but a
 // replacement ticket with the same owner name belongs to a different PID.
 fn same_ticket(holder:&str, parent:Option<u32>)->bool{
     let Some(pid)=parent else{return true};
@@ -105,7 +105,7 @@ struct Reads {
 }
 
 /// The owner and the directory of the grant this process was given, else why there is none.
-// TODO(rusty-bends-overhaul): half a grant is none.
+// TODO(proof #1217): half a grant is none.
 fn named_grant(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<(String, PathBuf)> {
     use crate::own_card::{refusal, LOCK_DIR, OWNER};
     match (get(OWNER), get(LOCK_DIR)) {
@@ -124,7 +124,7 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
-    // TODO(rusty-bends-overhaul): All SCAL entry points hold this guard through final drain and context teardown.
+    // TODO(proof #1217): All SCAL entry points hold this guard through final drain and context teardown.
     pub(crate) fn acquire() -> Result<(Exclusive, Self)> {
         Self::acquire_for(None)
     }
@@ -134,7 +134,7 @@ impl Lease {
         Self::acquire_at(parent, owner, &dir)
     }
 
-    // TODO(rusty-bends-overhaul): an in-process server worker checks the same owner, holder and PID as its queue.
+    // TODO(proof #1217): an in-process server worker checks the same owner, holder and PID as its queue.
     pub(crate) fn acquire_at(parent: Option<u32>, owner: String, dir: &std::path::Path) -> Result<(Exclusive, Self)> {
         if crate::signals::term_requested() {
             return Err(STOPPED_BEFORE_OPEN.into());
@@ -296,7 +296,7 @@ mod tests {
         let dir = crate::engine::test_dir::TestDir::new("holder-delay");
         let lease = grant_for_test(&dir);
         let holder = lease.holder.clone();
-        assert!(std::process::Command::new("mkfifo").arg(&holder).status().unwrap().success());
+        assert!(gaudium_base::process::Command::new("mkfifo").arg(&holder).status().unwrap().success());
         let (started, starting) = mpsc::channel();
         let (done, result) = mpsc::channel();
         let check = std::thread::spawn(move || {
@@ -318,7 +318,7 @@ mod tests {
 
     /// The grant itself closes the Rattle parts: with it in hand, a text that panics there is read by Rust. In a
     /// process of its own with a made-up holder record; nothing here opens a card.
-    // TODO(rusty-bends-overhaul): a `Lease` exists only in a process whose trial parts are closed.
+    // TODO(proof #1217): a `Lease` exists only in a process whose trial parts are closed.
     #[cfg(feature = "rattle")]
     #[test]
     fn a_grant_closes_the_rattle_parts() {
@@ -334,7 +334,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gaudium-made-up-grant-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("holder"), "owner=made-up\nlease_until=99999999999\npid=2\n").unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut child = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
         let out = child.args(["--exact", NAME, "--nocapture"]).env_clear().env(DIR, &dir).env("GAUDI_CARD_OWNER", "made-up").output().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

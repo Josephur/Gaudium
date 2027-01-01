@@ -131,23 +131,6 @@ impl WidthPolicy {
         tokens
     }
 
-    /// [lanes] Expected tokens of a step that verifies `k` drafts (its accepted drafts and the
-    /// bonus token), by the acceptance seen so far; estimates of positions untested for longer
-    /// than [`WidthPolicy::MAX_AGE`] steps count as untested, as in [`Self::choose`]. 0 for a
-    /// width this policy does not have.
-    pub fn expected_tokens(&self, k: u64) -> f64 {
-        let Some(i) = self.shapes.iter().position(|s| s.spine() as u64 == k) else {
-            return 0.0;
-        };
-        Self::expected(&self.stats, &self.age, self.shapes[i].spine())
-    }
-
-    /// Records acceptance for `k` drafts without touching the latency model (used when a
-    /// multi-lane launch time cannot be attributed to a single lane's width).
-    pub fn observe_acceptance(&mut self, k: u64, accepted: usize) {
-        self.step(k, accepted, None);
-    }
-
     /// A step verified `k` drafts, the first `accepted` were right, and it took `ms`.
     pub fn observe(&mut self, k: u64, accepted: usize, ms: f64) {
         self.step(k, accepted, Some(ms));

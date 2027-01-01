@@ -97,7 +97,7 @@ fn leading(all: Span, l: &Layout, rows: u32) -> Result<Span, String> {
 }
 
 /// The query block of a step of `rows` rows and the whole key cache of global layer `unit`.
-// TODO(rusty-bends-overhaul): a radar unit is a global layer, whose step query block no other
+// TODO(proof #1217): a radar unit is a global layer, whose step query block no other
 // layer writes and whose keys are the load's positions in chunks of 4,096.
 fn attention(l: &Layout, unit: u64, rows: u32) -> Result<(Span, Span), String> {
     let layer = unit as usize;

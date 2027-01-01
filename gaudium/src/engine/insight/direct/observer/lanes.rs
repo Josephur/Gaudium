@@ -16,7 +16,7 @@ use super::{
     fw,
     gather::{
         align_copy_span, extract_lane_routes, prepare_gather, prepare_shared_routes, reduce_cells,
-        run_dags, run_dags_chained, skip, FlightGuard,
+        run_dags, run_dags_chained, skip, FlightGuard, Owned,
     },
     wire, Did, DirectLink, Gathered, Kind, Model, Output, Reports, ResidentBuffer, Run, Sample,
     Span, Step, TIMEOUT,
@@ -46,7 +46,7 @@ const MOST: u64 = 64;
 const END_WAIT: Duration = Duration::from_millis(20);
 
 /// The rows of each lane that are copied of a step with `each` of every one of `lanes`.
-// TODO(rusty-bends-overhaul): at least one row of every lane, no more than the step has of it or the
+// TODO(proof #1217): at least one row of every lane, no more than the step has of it or the
 // firmware reads at once, and those of all lanes fit the place.
 fn taken(each: u64, lanes: u64) -> u64 {
     each.min(u64::from(fw::OBS_ROWS)).min((MOST / lanes.max(1)).max(1))
@@ -66,7 +66,7 @@ fn line_at(row: u64, layer: u64) -> u64 {
 /// Splits `views` (one `(buffer, span)` per layer) into per-buffer `(buffer, [(src, dst)])` copy
 /// groups for rows `rows`, keeping each layer's destination at `line_at(to, layer)` in `place`.
 /// When all layers share one buffer (the unsteered case), returns a single group (zero extra DAGs).
-// TODO(rusty-bends-overhaul): every `(row, layer)` appears once in exactly one group, inside its
+// TODO(proof #1217): every `(row, layer)` appears once in exactly one group, inside its
 // source buffer and inside `place`, so every layer lands at `line_at(to, layer)`.
 fn lines_by_buffer<B: Copy + PartialEq>(
     views: &[(B, Span)],
@@ -102,7 +102,7 @@ fn lines_by_buffer<B: Copy + PartialEq>(
 }
 
 /// The first line of rows `rows` of every plane, `stride` bytes a row, and where each goes in `place`.
-// TODO(rusty-bends-overhaul): the line of every layer and row comes once, to a place of its own.
+// TODO(proof #1217): the line of every layer and row comes once, to a place of its own.
 #[cfg(test)]
 fn lines(planes: &[Span], stride: u64, rows: &[u64], place: Span) -> Result<Vec<(Span, Span)>, String> {
     if planes.len() as u64 * CACHE_LINE > u64::from(fw::OBS_STRIDE) {
@@ -119,7 +119,7 @@ fn lines(planes: &[Span], stride: u64, rows: &[u64], place: Span) -> Result<Vec<
 }
 
 /// What the firmware is told of the lines of a lane whose first row lies at `address`.
-// TODO(rusty-bends-overhaul): every address is a line of the place, which lies inside one ARC window.
+// TODO(proof #1217): every address is a line of the place, which lies inside one ARC window.
 fn layer_words(address: u64, layers: u64) -> Vec<u32> {
     (0..layers).map(|layer| address + line_at(0, layer)).flat_map(|a| [a as u32, (a >> 32) as u32]).collect()
 }
@@ -152,7 +152,7 @@ struct Copies<P> {
 impl<P> Copies<P> {
     /// The lines of lane `lane`'s rows of the last program, a step `of`, which `run` copies. The lanes of
     /// one program share a copy. `None`: the reader still takes what lies there.
-    // TODO(rusty-bends-overhaul): no line is written over while the reader may still take it, and none is
+    // TODO(proof #1217): no line is written over while the reader may still take it, and none is
     // told of before all programs of its copy ran.
     fn copied(&mut self, of: StepPlanes, lane: usize, run: impl FnMut(&P) -> Result<(), String>) -> Result<Option<Copied>, String> {
         let part = of.part(self.lanes, lane);
@@ -201,7 +201,8 @@ impl Copies<PreparedDag> {
     /// Makes the copies of every kind of step `source` names, for `lanes` lanes of a model whose rows are
     /// `stride` bytes apart. `place`: where the lines go, and its buffer.
     fn prepare(model: &Model, source: &dyn TapSource, lanes: usize, place: View, session: &mut DagSession) -> Result<Self, String> {
-        let planes = |of: &dyn Fn(u64) -> Result<View, String>| -> Result<Vec<View>, String> {
+        // (asked for before steps with rows at the same addresses are taken for the same)
+        let mut planes = |of: &dyn Fn(u64) -> Result<View, String>| -> Result<Owned, String> {
             let views = (0..model.layers as u64).map(of).collect::<Result<Vec<_>, _>>()?;
             if views.is_empty() {
                 return Err("the observatory watches a model without layers".into());
@@ -209,17 +210,16 @@ impl Copies<PreparedDag> {
             if views.iter().any(|(b, s)| !b.span().contains(*s)) {
                 return Err("a layer's rows lie outside their buffer".into());
             }
-            Ok(views)
+            Owned::of(session, views)
         };
         // Where the rows of a copy lie, and which of them it takes.
-        let (mut kinds, mut own, mut sets): (Vec<(Vec<View>, Vec<u64>)>, _, _) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
-        let begins = |views: &[View]| views.iter().map(|(_, s)| s.address()).collect::<Vec<_>>();
+        let (mut kinds, mut own, mut sets): (Vec<(Owned, Vec<u64>)>, _, _) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
         for (lane, width) in (0..lanes).flat_map(|lane| source.widths().into_iter().map(move |width| (lane, width))) {
             for &odd in source.parities() {
                 let views = planes(&|unit| source.hidden(unit, lane, width, odd))?;
                 let rows: Vec<u64> = (0..taken(width.into(), 1)).collect();
                 // (a narrow step writes the first rows of the widest one's planes)
-                let i = kinds.iter().position(|k| begins(&k.0) == begins(&views)).unwrap_or(kinds.len());
+                let i = kinds.iter().position(|k| k.0.begins() == views.begins()).unwrap_or(kinds.len());
                 if i == kinds.len() {
                     kinds.push((views, rows));
                 } else if kinds[i].1.len() < rows.len() {
@@ -233,7 +233,7 @@ impl Copies<PreparedDag> {
             let took = taken(each.into(), n.into());
             let rows: Vec<u64> = (0..u64::from(n)).flat_map(|place| (0..took).map(move |row| place * u64::from(each) + row)).collect();
             // (steps of several shapes may leave their rows in the same places)
-            let i = kinds.iter().position(|k| k.1 == rows && begins(&k.0) == begins(&views)).unwrap_or(kinds.len());
+            let i = kinds.iter().position(|k| k.1 == rows && k.0.begins() == views.begins()).unwrap_or(kinds.len());
             if i == kinds.len() {
                 kinds.push((views, rows));
             }
@@ -242,7 +242,7 @@ impl Copies<PreparedDag> {
         let (held_in, place) = place;
         let mut copies = Vec::with_capacity(kinds.len());
         for (views, rows) in kinds {
-            let groups = lines_by_buffer(&views, |b: ResidentBuffer, s| b.span().contains(s), model.stride, &rows, place)?;
+            let groups = lines_by_buffer(views.planes(), |b: ResidentBuffer, s| b.span().contains(s), model.stride, &rows, place)?;
             let mut dags = Vec::new();
             for (buffer, moves) in groups {
                 dags.extend(one_way(session, &moves, [buffer.span(), held_in.span()]).map_err(|e| format!("the observatory's copy of a step: {e}"))?);
@@ -371,7 +371,7 @@ fn tell(core: &mut CoreLink, model: &Model, (address, rows): (u64, u32)) -> Resu
 }
 
 /// Reads the rows of `copy`. `told`: the address and the rows the core was told of last.
-// TODO(rusty-bends-overhaul): the core never reads other rows than those of `copy`, and one that failed
+// TODO(proof #1217): the core never reads other rows than those of `copy`, and one that failed
 // is asked nothing more.
 fn read(core: &mut CoreLink, model: &Model, told: &mut (u64, u32), copy: &Copied) -> Sample {
     let (at, start) = ((copy.address, copy.rows), Instant::now());
@@ -467,24 +467,24 @@ impl LaneGather {
                 };
                 layers.push(v);
             }
-            shared_views.push((shape, layers));
+            shared_views.push((shape, Owned::of(session, layers)?));
         }
-        let mut own_views: Vec<((StepPlanes, usize), Vec<View>)> = Vec::new();
+        let mut own_views: Vec<((StepPlanes, usize), Owned)> = Vec::new();
         for lane in 0..lanes {
             for &width in &own_widths {
                 for &odd in source.parities() {
                     let mut layers = Vec::with_capacity(model.layers);
                     for l in 0..model.layers as u64 {
-                        let Some((buf, span)) = source.routes(l, lane, width, odd)? else {
+                        let Some(v) = source.routes(l, lane, width, odd)? else {
                             return Ok(None);
                         };
-                        if span.bytes() < row_bytes {
+                        if v.1.bytes() < row_bytes {
                             return Err(format!("short Direct route tensor at layer {l}"));
                         }
-                        let aligned = align_copy_span(buf, span, own_copy)?;
-                        layers.push((buf, aligned));
+                        layers.push(v);
                     }
-                    own_views.push(((StepPlanes::Own { width, odd }, lane), layers));
+                    let aligned = Owned::of(session, layers)?.cut(|(buf, span)| align_copy_span(buf, span, own_copy))?;
+                    own_views.push(((StepPlanes::Own { width, odd }, lane), aligned));
                 }
             }
         }
@@ -492,10 +492,10 @@ impl LaneGather {
             return Ok(None);
         }
         // Deduplicate own step sources by exact span addresses (all lanes share the same own scratch).
-        let mut unique_own: Vec<(Vec<u64>, Vec<View>)> = Vec::new();
+        let mut unique_own: Vec<(Vec<u64>, Owned)> = Vec::new();
         let mut own_map: Vec<((StepPlanes, usize), usize)> = Vec::new();
         for (key, views) in own_views {
-            let addrs: Vec<u64> = views.iter().map(|v| v.1.address()).collect();
+            let addrs = views.begins();
             let idx = unique_own
                 .iter()
                 .position(|(a, _)| *a == addrs)
@@ -619,18 +619,26 @@ impl LaneGather {
             );
             return Ok(None);
         }
+        // (every plane is asked for before the first program is prepared)
+        let mut planes = |of: &dyn Fn(u64) -> Result<View, String>| -> Result<Owned, String> {
+            Owned::of(session, (0..model.layers as u64).map(of).collect::<Result<_, _>>()?)
+        };
+        let part = |views: &Owned, off: u64| views.cut(|(_, span)| span.subspan(off, row_bytes).map_err(|e| e.to_string()));
+        let shared_views = shapes.into_iter().map(|shape| Ok((shape, planes(&|u| source.hidden_of_set(u, shape))?))).collect::<Result<Vec<_>, String>>()?;
+        let mut own_views = BTreeMap::new();
+        for lane in 0..lanes {
+            for &width in &own_widths {
+                for &odd in parities {
+                    let rows = planes(&|u| source.hidden(u, lane, width, odd))?;
+                    own_views.insert((StepPlanes::Own { width, odd }, lane), part(&rows, 0)?);
+                }
+            }
+        }
         let staging = session.alloc_hbm(alloc_bytes).map_err(|e| e.to_string())?;
         let mut shared = BTreeMap::new();
-        for shape @ (n, each) in shapes {
-            let layer_views: Vec<View> = (0..model.layers as u64)
-                .map(|u| source.hidden_of_set(u, shape))
-                .collect::<Result<_, _>>()?;
+        for (shape @ (n, each), layer_views) in shared_views {
             for place in 0..u64::from(n) {
-                let off = place * u64::from(each) * model.stride;
-                let srcs: Vec<View> = layer_views
-                    .iter()
-                    .map(|&(buf, span)| Ok((buf, span.subspan(off, row_bytes).map_err(|e| e.to_string())?)))
-                    .collect::<Result<_, String>>()?;
+                let srcs = part(&layer_views, place * u64::from(each) * model.stride)?;
                 match prepare_gather(session, &srcs, staging, 0, row_bytes) {
                     Ok(programs) => {
                         shared.insert((shape, place), programs);
@@ -646,19 +654,14 @@ impl LaneGather {
         for lane in 0..lanes {
             for &width in &own_widths {
                 for &odd in parities {
-                    let srcs: Vec<View> = (0..model.layers as u64)
-                        .map(|u| {
-                            let (buf, span) = source.hidden(u, lane, width, odd)?;
-                            Ok((buf, span.subspan(0, row_bytes).map_err(|e| e.to_string())?))
-                        })
-                        .collect::<Result<_, String>>()?;
                     // Only prepare if command pages remain ample; on shortage skip own cells cleanly.
                     if session.free_command_pages() < 32 {
                         break;
                     }
-                    match prepare_gather(session, &srcs, staging, 0, row_bytes) {
+                    let key = (StepPlanes::Own { width, odd }, lane);
+                    match prepare_gather(session, &own_views[&key], staging, 0, row_bytes) {
                         Ok(programs) => {
-                            own.insert((StepPlanes::Own { width, odd }, lane), programs);
+                            own.insert(key, programs);
                         }
                         Err(why) => {
                             skip(session, "Direct lane own cell gather", why, [])?;
@@ -785,7 +788,7 @@ impl LaneGather {
         }
     }
 
-    // TODO(rusty-bends-overhaul): `gen_before == gen_after` ensures no new step overwrote the
+    // TODO(proof #1217): `gen_before == gen_after` ensures no new step overwrote the
     // gathered rows; every returned buffer is a private host copy of one step.
     fn capture(
         &mut self,
@@ -1068,7 +1071,7 @@ impl LaneObserver {
 impl<P> LaneObserver<P> {
     /// What the counted programs took since the last call. Behind a step the drafter made the drafts of
     /// the next one: they are kept for the lanes that had rows there.
-    // TODO(rusty-bends-overhaul): drafts made behind a step count once, in the next step of each lane that
+    // TODO(proof #1217): drafts made behind a step count once, in the next step of each lane that
     // had rows in it and still has its request.
     fn reports(&mut self) -> [Reports; 2] {
         let mut took = take_reports();
@@ -1095,7 +1098,7 @@ impl<P> LaneObserver<P> {
 
     /// [`Self::told`], gating both `Copies::copied` and `LaneGather::capture` on `watched` BEFORE
     /// any copy starts so an unwatched server pays zero copy/gather/NIC work per step.
-    // TODO(rusty-bends-overhaul): a counted program that read rows of a prompt or ran a step is in the
+    // TODO(proof #1217): a counted program that read rows of a prompt or ran a step is in the
     // record of the lanes it did that for, and in no other's; when `!watched` no copy program runs
     // and no uncopied line is handed to the reader.
     fn hears_with_watch(
@@ -1154,7 +1157,7 @@ impl<P> LaneObserver<P> {
                     self.wrote.push(r.lane);
                 }
             }
-            LaneEvent::Ends { lane } => {
+            LaneEvent::Ends { lane, .. } => {
                 self.wrote.retain(|&l| l != lane);
                 self.records.ends(lane)?;
             }
@@ -1433,7 +1436,7 @@ mod tests {
             say(LaneEvent::Wrote(&[wrote(lane, 2)])).unwrap();
         }
         // lane 1 ends, and the drafts are for the others. Its next request goes on behind kept rows
-        say(LaneEvent::Ends { lane: 1 }).unwrap();
+        say(LaneEvent::Ends { lane: 1, restarting: false }).unwrap();
         ran(true, 2_000);
         say(begins(1)).unwrap();
         say(LaneEvent::Stages { lane: Some(1) }).unwrap();
@@ -1448,7 +1451,7 @@ mod tests {
             ran(true, 10_000 * (1 + lane as u32));
         }
         // drafts in the step itself, and a lane that reads the end of its prompt in it
-        say(LaneEvent::Ends { lane: 2 }).unwrap();
+        say(LaneEvent::Ends { lane: 2, restarting: false }).unwrap();
         say(begins(2)).unwrap();
         say(LaneEvent::Runs).unwrap();
         ran(true, 5);
@@ -1558,7 +1561,7 @@ mod tests {
             // Wait deterministically for the worker to process this step and drop its Copied lease.
             assert_eq!(step_rx.recv_timeout(Duration::from_secs(5)).unwrap(), (i + 1) as u64);
         }
-        o.hears_with_watch(LaneEvent::Ends { lane: 0 }, StepPlanes::Shared(EACH), false, &mut None, |_, _| Ok(())).unwrap();
+        o.hears_with_watch(LaneEvent::Ends { lane: 0, restarting: false }, StepPlanes::Shared(EACH), false, &mut None, |_, _| Ok(())).unwrap();
         drop(o);
         let seen = rx.recv().unwrap();
         assert_eq!(copy_runs, 2, "copies must run ONLY on the 2 watched steps");
@@ -1606,5 +1609,139 @@ mod tests {
         let mut bad = mixed;
         bad[1] = (steer_buf, scratch.subspan(0, 4 * stride).unwrap());
         assert!(lines_by_buffer(&bad, |b, s| b.contains(s), stride, &rows, place).is_err());
+    }
+
+    /// Where a load of [`LANES`] lanes leaves the rows and routes of its steps. The steps have their rows at the same
+    /// addresses, as in the engines that keep one scratch for all: whatever compares addresses finds nothing.
+    struct Steps {
+        /// The rows of each layer (the last one in SRAM), then the routes of all.
+        live: [ResidentBuffer; LAYERS + 1],
+        /// What a session that is gone left of them.
+        stale: [ResidentBuffer; LAYERS + 1],
+        /// Which of the planes that are asked for has a stale handle, and how many were.
+        bad: Option<usize>,
+        asked: std::cell::Cell<usize>,
+    }
+
+    const LANES: usize = 4;
+    const LAYERS: usize = 3;
+    /// Rows a lane has at most in a step, and the bytes of one.
+    const WIDTHS: [u32; 2] = [1, 2];
+    const ROW: u64 = 4096;
+
+    impl Steps {
+        fn view(&self, of: usize, offset: u64, bytes: u64) -> Result<View, String> {
+            let n = self.asked.replace(self.asked.get() + 1);
+            let handle = if self.bad == Some(n) { self.stale[of] } else { self.live[of] };
+            handle.span().subspan(offset, bytes).map(|s| (handle, s)).map_err(|e| e.to_string())
+        }
+    }
+
+    impl TapSource for Steps {
+        fn widths(&self) -> Vec<u32> {
+            WIDTHS.to_vec()
+        }
+        fn parities(&self) -> &'static [bool] {
+            &[false, true]
+        }
+        fn hidden(&self, unit: u64, _: usize, width: u32, _: bool) -> Result<View, String> {
+            self.view(unit as usize, 0, u64::from(width) * ROW)
+        }
+        fn query(&self, _: u64, _: usize, _: u32, _: bool) -> Result<View, String> {
+            Err("no queries here".into())
+        }
+        fn keys(&self, _: u64, _: usize) -> Result<View, String> {
+            Err("no keys here".into())
+        }
+        fn attention_blocks(&self, _: u64) -> Result<[super::super::super::Blocks; 2], String> {
+            Err("no keys here".into())
+        }
+        fn sets(&self, lanes: u32) -> Vec<Shape> {
+            vec![(lanes, 1), (lanes, 2), (2, 1)]
+        }
+        fn hidden_of_set(&self, unit: u64, (n, each): Shape) -> Result<View, String> {
+            self.view(unit as usize, 0, u64::from(n * each) * ROW)
+        }
+        fn routes(&self, unit: u64, _: usize, width: u32, _: bool) -> Result<Option<View>, String> {
+            self.view(LAYERS, unit * ROW, u64::from(width) * 32).map(Some)
+        }
+        fn routes_of_set(&self, unit: u64, (n, each): Shape) -> Result<Option<View>, String> {
+            self.view(LAYERS, unit * ROW, u64::from(n * each) * 32).map(Some)
+        }
+    }
+
+    /// On the card: a session that is gone leaves handles with the bytes of the next one's. That one refuses each of
+    /// them, in every step one lane takes alone and in every step several take together, before it prepares a program:
+    /// the lines, the rows behind the cells, and the routes. Its own it takes, and the programs run.
+    #[test]
+    #[ignore = "needs the card"]
+    fn the_session_on_the_card_refuses_the_rows_and_routes_of_the_one_before() {
+        use crate::engine::{direct_owner, direct_prefix::release};
+        use crate::live_report::LiveReporter;
+        const BYTES: u64 = 64 << 10;
+        type Made = Result<Vec<PreparedDag>, String>;
+        let _grant = direct_owner::acquire(None).unwrap();
+        let live = LiveReporter::for_active_device(std::path::Path::new("observatory-owner"));
+        live.set_phase("loading", "observatory owner test");
+        let open = || DagSession::open_stock_sram(direct_owner::stock_config(64 << 20).unwrap()).unwrap();
+        let buffers = |s: &mut DagSession| [false, false, true, false].map(|sram| if sram { s.alloc_sram(BYTES) } else { s.alloc_hbm(BYTES) }.unwrap());
+        let mut first = open();
+        let stale = buffers(&mut first);
+        first.close().unwrap();
+
+        let mut session = open();
+        let live = buffers(&mut session);
+        assert_eq!(live.map(ResidentBuffer::span), stale.map(ResidentBuffer::span), "the card gave the second session other bytes, so this shows nothing");
+        assert!(live.iter().zip(&stale).all(|(a, b)| a != b));
+        let room = session.alloc_hbm(place_bytes(Lanes { count: LANES as u64, rows: 2 * LANES as u64 })).unwrap();
+
+        let dense = Model::dense("a-model", "BF16", LAYERS, ROW);
+        let routed = Model::routed_with_peaks("a-model", "BF16", LAYERS, 256, 8, ROW);
+        let lines = |s: &mut DagSession, of: &Steps| -> Made { Ok(Copies::prepare(&dense, of, LANES, (room, room.span()), s)?.kinds.into_iter().flatten().collect()) };
+        let gather = |model: &Model, s: &mut DagSession, of: &Steps| -> Made {
+            Ok(match LaneGather::prepare(s, model, of, LANES, 1 << 20)?.ok_or("the gather was left out")?.kind {
+                LaneGatherKind::Routes { shared, own_programs, .. } => shared.into_values().flat_map(|(p, _)| p).chain(own_programs.into_iter().flatten()).collect(),
+                LaneGatherKind::Cells { shared, own, .. } => shared.into_values().chain(own.into_values()).flatten().collect(),
+            })
+        };
+        let cells = |s: &mut DagSession, of: &Steps| gather(&dense, s, of);
+        let routes = |s: &mut DagSession, of: &Steps| gather(&routed, s, of);
+        let kinds: [(&str, &dyn Fn(&mut DagSession, &Steps) -> Made); 3] = [("lines", &lines), ("cells", &cells), ("routes", &routes)];
+        for (what, prepare) in kinds {
+            let steps = |bad| Steps { live, stale, bad, asked: 0.into() };
+            let own = steps(None);
+            let programs = prepare(&mut session, &own).unwrap();
+            assert!(!programs.is_empty());
+            programs.iter().for_each(|p| run_dags(&mut session, std::slice::from_ref(p)).unwrap());
+            release(&mut session, programs).unwrap();
+            // each layer of each lane's own steps of two widths and two parities, and of the three kinds they share
+            let planes = own.asked.get();
+            assert_eq!(planes, LAYERS * (LANES * WIDTHS.len() * 2 + 3));
+            for bad in 0..planes {
+                let (pages, before) = (session.free_command_pages(), session.completions());
+                let why = prepare(&mut session, &steps(Some(bad))).map(|p| p.len()).unwrap_err();
+                assert!(why.contains(&format!("tapped plane {} is not memory of this session", bad % LAYERS)), "{what} {bad}: {why}");
+                assert_eq!(session.free_command_pages(), pages, "{what} {bad}: a program was prepared");
+                assert_eq!(session.completions()[..2], before[..2], "{what} {bad}");
+                assert!(!session.is_tainted());
+            }
+            println!("{what}: {planes} stale planes refused before a program was prepared");
+        }
+
+        // the reader of one lane, whose rows and routes lie in one allocation
+        let source = |allocation: ResidentBuffer| super::super::Source {
+            model: routed.clone(),
+            allocation,
+            planes: (0..LAYERS as u64).map(|l| allocation.span().subspan(l * ROW, ROW).unwrap()).collect(),
+            max_rows: 1,
+            route_planes: Some((0..LAYERS as u64).map(|l| allocation.span().subspan(32768 + l * ROW, 32).unwrap()).collect()),
+        };
+        let (rows, routes) = source(live[0]).owned(&mut session).unwrap();
+        assert_eq!((rows.planes().len(), routes.unwrap().planes().len()), (LAYERS, LAYERS));
+        let before = session.completions();
+        assert!(source(stale[0]).owned(&mut session).err().unwrap().contains("tapped plane 0 is not memory of this session"));
+        assert_eq!(session.completions(), before);
+        session.close().unwrap();
+        println!("one lane: a stale allocation refused before a transfer");
     }
 }

@@ -1,6 +1,6 @@
 //! Keeps `gaudium --help-all` and `docs/reference.md` true to the code.
 //!
-//! The test reads the sources of the engine (`src/`, `build.rs` and the runtime kernels) and of its tests, takes every command-line flag and every environment variable
+//! The test reads the sources of the engine (`src/` and the runtime kernels) and of its tests, takes every command-line flag and every environment variable
 //! they name, and fails when one of them is not documented:
 //!
 //! - a flag the binary compares its arguments with (a string literal that is exactly `--name`,
@@ -20,13 +20,16 @@
 //! Test code is a `#[cfg(test)]` item, a file whose name ends in `tests.rs`, and everything
 //! under a `tests` directory.
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 #[path = "support/source_literals.rs"]
 mod source_literals;
 use source_literals::{is_env_name, is_ident, is_project_name, is_test_file, literals, source_files};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use gaudium_base::process::Command;
 
 /// The variable to set to `1` to rewrite the help block of `docs/reference.md` from the binary.
 const UPDATE_VAR: &str = "GAUDIUM_UPDATE_REFERENCE";
@@ -34,7 +37,6 @@ const UPDATE_VAR: &str = "GAUDIUM_UPDATE_REFERENCE";
 const GENERAL_ENV: &[&str] = &[
     "HOME",
     "PATH",
-    "OUT_DIR",
     "USER",
     "TMPDIR",
     "HOSTNAME",
@@ -111,13 +113,11 @@ struct Found {
 fn scan_sources(manifest: &Path) -> Found {
     let mut files = Vec::new();
     source_files(&manifest.join("src"), &["rs"], &mut files);
-    for below in ["both/src", "snapshot/src", "files/src", "text/src", "base/src", "pictures/src", "video/src"] {
+    for below in ["both/src", "decisions/src", "files/src", "text/src", "base/src", "pictures/src", "video/src"] {
         source_files(&manifest.join(below), &["rs"], &mut files);
     }
     source_files(&manifest.join("card/src"), &["rs"], &mut files);
-    files.push(manifest.join("snapshot/build.rs"));
     source_files(&manifest.join("tests"), &["rs"], &mut files);
-    files.push(manifest.join("build.rs"));
     source_files(
         &manifest.join("../kernels/tpc"),
         &["c", "cpp", "h", "hpp", "inc"],
@@ -160,7 +160,7 @@ fn scan_sources(manifest: &Path) -> Found {
 }
 
 fn help_text() -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .arg("--help-all")
         .output()
         .expect("gaudium --help-all runs");
@@ -282,7 +282,7 @@ fn the_scan_finds_this_crates_own_flags_and_variables() {
     for v in [
         "GAUDIUM_KERNELS",
         "GAUDIUM_LOAD_THREADS",
-        "GC_KERNEL_PATH",
+        "HABANA_SCAL_BIN_PATH",
     ] {
         assert!(found.engine_env.contains(v), "{v} not found in the sources");
     }

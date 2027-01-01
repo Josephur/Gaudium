@@ -240,7 +240,7 @@ pub fn upload_stage_weights_with_v2(
                 let e = if mt.experts.num_experts > 10 { 7 } else { 0 };
                 let cname = mt.experts.w1_weight_name(e);
                 if let Ok(Some(bytes)) = store.tensor_bytes(&cname) {
-                    sum += crate::synapse::upload::resident_fraction(bytes);
+                    sum += crate::upload::resident_fraction(bytes);
                     cnt += 1;
                     if cnt >= 3 {
                         break;
@@ -255,7 +255,7 @@ pub fn upload_stage_weights_with_v2(
             .tensor_bytes(&spec.tok_embeddings.name)
             .ok()
             .flatten()
-            .map(crate::synapse::upload::resident_fraction)
+            .map(crate::upload::resident_fraction)
     })()
     .unwrap_or(0.0);
 
@@ -327,7 +327,7 @@ pub fn upload_stage_weights_with_v2(
                     enqueue_tensor_raw(pool, root, emb, &store, &spec.tok_embeddings)?;
                     out.uploaded += emb.bytes;
                 }
-                // TODO(rusty-bends-overhaul): raw manifest entries have disjoint physical slices and exactly one uploader, including padded and fused sources.
+                // TODO(proof #1217): raw manifest entries have disjoint physical slices and exactly one uploader, including padded and fused sources.
                 for e in arena.trunk.iter().filter(|e| e.raw) {
                     direct_load::check_stop()?;
                     let dst = e.dst.bind(root)?;
@@ -517,7 +517,7 @@ pub fn upload_stage_weights_with_v2(
             for ((l_slice, l_plan), l_spec) in mp.layers.iter().zip(&mtp_w.layers) {
                 let scan = scan_mtp_with_threads(&l_plan.moe, l_spec, &store, fair_threads)?;
                 let v2_plan = V2Fp8MtpWeightsPlan::from_scan(&l_plan.moe, &scan)?;
-                // TODO(rusty-bends-overhaul): every uploaded V2 MTP layer fits strictly inside its
+                // TODO(proof #1217): every uploaded V2 MTP layer fits strictly inside its
                 // pre-budgeted `MtpLayerWeightsPlan::moe_slice` with zero extra HBM allocation.
                 if v2_plan.total_bytes > l_plan.moe_slice.bytes {
                     return Err(format!(

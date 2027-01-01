@@ -3,7 +3,7 @@
 use super::*;
 
 /// `cfg` with model `id` at `ctx` positions, in whole KV chunks and within the model's own limit.
-// TODO(rusty-bends-overhaul): the stored context is a positive multiple of KV_CHUNK that no
+// TODO(proof #1217): the stored context is a positive multiple of KV_CHUNK that no
 // later step has to clamp to the model's positions.
 pub(super) fn with(cfg: &ServerConfig, id: &str, ctx: u64) -> Result<(ServerConfig, u64), String> {
     let dir = &cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir;
@@ -41,7 +41,7 @@ fn direct_limit(family: ModelFamily) -> u64 {
 /// is served in (the configured context is the total of the slots: `ctx_budget`). A Direct alias
 /// is also held to its owner's limit per lane. A model that states none is held to the context
 /// the server was started with.
-// TODO(rusty-bends-overhaul): the cap is a positive multiple of KV_CHUNK, and a Direct alias's
+// TODO(proof #1217): the cap is a positive multiple of KV_CHUNK, and a Direct alias's
 // cap per slot never exceeds its owner's limit.
 pub(super) fn cap_of(cfg: &ServerConfig, id: &str, positions: Option<u64>) -> u64 {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
@@ -95,7 +95,7 @@ pub(super) fn cards_well_formed(cfg: &ServerConfig, id: &str) -> bool {
 /// validates launcher substitutions (`{module}`) for every selected card of seat-launched families,
 /// and refuses any missing, unknown, duplicate, or unreadable selected card before device open.
 /// A machine without a readable default card is such an error too ([`default_capacity`]).
-// TODO(rusty-bends-overhaul): capacity resolution for `id` depends only on `id`'s own placement.
+// TODO(proof #1217): capacity resolution for `id` depends only on `id`'s own placement.
 pub(super) fn capacity_for(cfg: &ServerConfig, id: &str) -> Result<Option<u64>, String> {
     if cfg.mock_engine.is_some() {
         return Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES));
@@ -121,7 +121,7 @@ pub(super) fn capacity_for(cfg: &ServerConfig, id: &str) -> Result<Option<u64>, 
 
 /// The stated user HBM (bytes) of this process's default card. A server never goes on without it: `None`
 /// stands for a plan without a size, which only offline planning makes.
-// TODO(rusty-bends-overhaul): every live check of a load (start, restore, registration, change of context or
+// TODO(proof #1217): every live check of a load (start, restore, registration, change of context or
 // formats, model screen) gets the size of a card that is there or an error, never a skipped HBM check.
 pub(super) fn default_capacity(cfg: &ServerConfig) -> Result<Option<u64>, String> {
     if cfg.mock_engine.is_some() {
@@ -152,7 +152,7 @@ pub(super) fn check_with(
 
 /// Refuses a change that leaves the widths of `--draft-k` without a drafter. `cfg` is the whole configuration of the
 /// next start: one that is still put together may pass through states without such a drafter.
-// TODO(rusty-bends-overhaul): a change that the start would refuse for `--draft-k` is refused before the restart.
+// TODO(proof #1217): a change that the start would refuse for `--draft-k` is refused before the restart.
 pub(super) fn check_draft_k(cfg: &ServerConfig) -> Result<(), String> {
     let mut cfg = cfg.clone();
     // (the start knows the families by then, and with them the kind of a drafter; `off` names none)
@@ -161,7 +161,9 @@ pub(super) fn check_draft_k(cfg: &ServerConfig) -> Result<(), String> {
         own.direct_family = own.direct_family.or_else(|| direct::family_of(id));
     }
     check_draft_k_target(&cfg)
-        .map_err(|_| "The server was started with --draft-k, and no other model drafts with it. Keep this model's drafter, or start the server without --draft-k.".into())
+        .map_err(|_| "The server was started with --draft-k, and no other model drafts with it. Keep this model's drafter, or start the server without --draft-k.")?;
+    // TODO(proof #1217): a change that the start would refuse for `--draft-tokens` is refused before the restart.
+    super::draft_tokens::check_start(&cfg)
 }
 
 /// What a passed check knows of the load.
@@ -177,14 +179,20 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, S
         let mut cfg = cfg.clone();
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
         crate::nic::options::set_several_models(serves_several_models(&cfg));
-        let direct = direct::admit(&mut cfg, id, hbm).transpose()?.is_some();
-        if let Ok(spec) = ModelText::open(&dir).and_then(|t| t.spec()) {
-            if !embed_settings_of(&cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
-                ctx_budget::CtxBudget::of(&cfg, id).per_slot()?;
-            }
+        let plan = direct::plan(&mut cfg, id, hbm).transpose().map_err(direct::Refusal::text)?;
+        let direct = plan.is_some();
+        if cfg.mock_engine.is_none()
+            || ModelText::open(&dir)
+                .and_then(|t| t.spec())
+                .ok()
+                .is_none_or(|spec| !embed_settings_of(&cfg, id, &spec).is_ok_and(|(emb, _, _)| emb))
+        {
+            ctx_budget::CtxBudget::of(&cfg, id).per_slot()?;
         }
         let ctx = served_max_ctx(&cfg, id, &dir);
         vision_serve_of(&cfg, id, &dir, ctx)?;
+        room::has_its_images(&cfg, id, &dir, ctx)?;
+        room::has_its_kept(&cfg, id, plan.as_ref().map(|p| p.kept))?;
         if direct || cfg.mock_engine.is_some() {
             let images_left_out = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.images_left_out.clone());
             return Ok(Checked { planned: direct, images_left_out });
@@ -200,21 +208,21 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, S
 
 /// The contexts a model offers, and what is known about them before a load.
 #[derive(Debug, PartialEq)]
-struct Limits {
+pub(super) struct Limits {
     /// Ascending sizes for the slider, up to the model's own limit. All can be asked for.
     stops: Vec<u64>,
     /// The largest size that passed the checks (0: none did).
-    fits: u64,
+    pub(super) fits: u64,
     /// Why the next larger size is refused.
-    reason: Option<String>,
+    pub(super) reason: Option<String>,
 }
 
 /// Sizes tried at once between the largest one admitted and the next one refused.
 const TRIES: u64 = 7;
 
 /// Offers the powers of two and `cap`, and finds the largest admitted size to one KV chunk.
-// TODO(rusty-bends-overhaul): `cap` is always offered, and `fits` was admitted.
-fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits {
+// TODO(proof #1217): `cap` is always offered, and `fits` was admitted.
+pub(super) fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits {
     let mut stops: Vec<u64> =
         std::iter::successors(Some(KV_CHUNK), |n| n.checked_mul(2)).take_while(|&n| n < cap).collect();
     stops.push(cap);
@@ -229,7 +237,7 @@ fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits 
         }
     }
     if let Some((next, why)) = refused.as_mut() {
-        // TODO(rusty-bends-overhaul): every round leaves `fits` admitted and `next` refused, both
+        // TODO(proof #1217): every round leaves `fits` admitted and `next` refused, both
         // whole chunks, and closer together.
         while *next - fits > KV_CHUNK {
             let chunks = (*next - fits) / KV_CHUNK;

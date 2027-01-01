@@ -2,7 +2,7 @@
 
 This archive is Gaudium @VERSION@ for the Intel Gaudi 2 (HL-225), built for Linux x86_64 and
 tested with release @SDK_RELEASE@ of the Intel Gaudi SDK. @BUILT_WITH@
-`bin/gaudium --version` names OpenRattle when it made the binary.
+See [Which build this is](#which-build-this-is-and-the-way-back) for the way back to the other build.
 
 Gaudium is in the middle of a port to Rust (see `README.md`): interfaces and flags still
 change, and this is not a stable release.
@@ -29,10 +29,12 @@ change, and this is not a stable release.
   compiler and header, so the archive has their sources and you build them once with your SDK
   installation.
 
-- **What a model start needs besides:** a build of the driver library that the engine knows and, for some models,
-  Gaudium's own firmware. The vendor's package compiles that library on each machine, and the engine knows two builds
-  of it, so **most machines cannot run a model with this archive yet**
-  (<https://github.com/Josephur/Gaudium/issues/1132>). `docs/upgrading.md` lists every part.
+- **What a model start needs besides:** the tested release of the Intel Gaudi SDK (`libscal.so` and
+  `libhl-thunk.so`) and, for routed-expert models, Gaudium's own firmware from G2CFirm (stock-firmware
+  models run without it). Because the vendor's package compiles `libhl-thunk.so` on each machine,
+  an unlisted build is refused with its SHA-256; verify the file comes from your installed
+  `habanalabs-thunk` package and accept it with `--accept-thunk-sha256 <sha256>` or
+  `GAUDIUM_ACCEPT_THUNK_SHA256=<sha256>`. `docs/upgrading.md` lists every part.
 
 ## Requirements
 
@@ -49,8 +51,8 @@ change, and this is not a stable release.
 - **Linux kernel 6.8+:** boot with `iommu=pt` (`intel_iommu=on` or `amd_iommu=on`) so Gaudi 2's
   host-resident PMMU page tables (`hl_mmu_hr_init`) use an `identity` IOMMU domain rather than a
   translated `DMA`/`DMA-FQ` domain (see `docs/host-tuning.md`).
-- **Containers:** expose `/dev/accel`. Inference needs no RDMA verbs. The card tests, such as
-  `--hpu-smoke`, open `/dev/infiniband/uverbs*` unless `--no-comm-layer` is passed before them.
+- **Containers:** expose `/dev/accel`. A model on one card needs no RDMA verbs. One on several cards that
+  exchange over their network links needs `/dev/infiniband/uverbs*`.
 - A model checkpoint directory (see "Status" in `README.md` for the supported models).
 
 ## Install
@@ -72,19 +74,38 @@ Coming from an older version? `docs/upgrading.md` lists the options that changed
 ```bash
 bin/gaudium --version
 bin/gaudium --help-all                   # every flag and environment variable
-bin/gaudium                              # verified-core self-check (no card needed)
+bin/gaudium                              # self-check of the decision functions (no card needed)
 bin/gaudium --doctor                     # host readiness preflight (no card opened)
-bin/gaudium --hpu-smoke                  # small live test on the card
+bin/gaudium --own-card-lock --doctor --on-card "$PWD/build/kernels"   # and a small calculation on the card
 
 bin/gaudium --own-card-lock --serve --model <model_dir> --kernels "$PWD/build/kernels" --h6 auto \
             --ui-dir "$PWD/ui" --max-ctx 32768    # API + Web UI on port 8090
 ```
 
 `--own-card-lock` says that this machine has no card queue, so the program takes a lock of its own on its one card.
-Leave it out where a queue hands out the card. `--h6 auto` (or `GAUDIUM_H6=auto`) takes the coefficient table of the
+Leave it out where a queue hands out the card. If the first start refuses a host-compiled `libhl-thunk.so` with its
+SHA-256, verify the file and pass `--accept-thunk-sha256 <sha256>` (or set `GAUDIUM_ACCEPT_THUNK_SHA256=<sha256>`).
+`--h6 auto` (or `GAUDIUM_H6=auto`) takes the coefficient table of the
 Direct engines from the installed `libSynapse.so`. A file with the table can be named instead.
 The server stages `--weight-patch` views in a temporary directory by default. Use `--cache-dir <dir>`
 to choose a staging directory and cache Qwen DSpine tables there.
+
+## Which build this is, and the way back
+
+Every version comes in two builds. This archive is: @BUILT_WITH@
+
+| Archive | `bin/gaudium --version` | Runs on |
+|---|---|---|
+| `gaudium-@VERSION@-linux-x86_64.tar.gz`: the release | `gaudium @VERSION@ (<commit>, OpenRattle, unproved link)` | x86-64-v3 processors |
+| `gaudium-@VERSION@-linux-x86_64-cargo.tar.gz` | `gaudium @VERSION@ (<commit>)` | any x86-64 processor |
+
+The two builds can need different glibc versions, and the requirements in each archive name its own. "Unproved
+link" means that no proof covers the finished executable. On an older processor the first one
+refuses to start and names what is missing.
+
+If the release misbehaves, stop the server, unpack the `-cargo` archive beside this one and start its
+`bin/gaudium` with the same arguments, also with the same `--kernels` folder. Models, settings, built kernels
+and caches are the same for both builds, so nothing has to be converted in either direction.
 
 ## HTTPS
 
@@ -101,8 +122,7 @@ bin/gaudium --serve ... --tls-cert <dir>/server.crt --tls-key <dir>/server.key
 kind of device (once per device). For a new name or address later, run it again with
 `--cert-overwrite`: the devices need nothing new. `docs/mcp-proxy-https.md` has the details.
 
-The card tests (`--hpu-smoke` and others) load `libSynapse.so` from `/usr/lib/habanalabs/` or the loader's search path
-(set `GAUDIUM_SYNAPSE_LIB` to use another file). Only one process may open the card at a time.
+Only one process may open the card at a time.
 Always stop Gaudium cleanly with `SIGTERM` (`Ctrl-C` / `systemctl stop`) rather than `SIGKILL`
 (`kill -9` / `docker rm -f`): force-killing during `habanalabs` teardown can wedge a process in
 uninterruptible `D` state holding `/dev/accel/accel*` until reboot. See `docs/host-tuning.md` for

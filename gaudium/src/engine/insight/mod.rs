@@ -12,6 +12,8 @@
 pub mod calibrate;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use direct::selftest as nic_selftest;
 pub(crate) mod tap_file;
 
 use std::path::Path as FsPath;
@@ -22,7 +24,7 @@ use crate::nic::options::{self, TapKind};
 use crate::nic::probes::{self, ProbeSet};
 use crate::nic::twin::RadarShape;
 use crate::nic::{layout as fw, selftest};
-use crate::verified as v;
+use crate::decisions as v;
 
 // ---------------------------------------------------------------------------------------------
 // The description an engine family supplies
@@ -190,7 +192,7 @@ pub fn calibration_unit(units: u64) -> u64 {
 
 /// The calibration unit if probes can be made for this model (rows the firmware takes), or why
 /// not: the probes' own shape rule ([`probes_shape`]), for a set as wide as the model.
-// TODO(rusty-bends-overhaul): calibration is planned only where `it_probes_take` holds for the
+// TODO(proof #1217): calibration is planned only where `it_probes_take` holds for the
 // unit and width the probes will be written with.
 fn calibration_shape(m: &TapModel) -> Result<u64, String> {
     let unit = calibration_unit(m.units);
@@ -220,7 +222,7 @@ fn taken<T>(flag: &'static str, shape: Result<T, String>) -> Result<Option<T>, S
 /// readout cannot run on it. A model whose shape does not fit a readout goes without it beside
 /// other models and fails a load of its own ([`taken`]). `caps`: what the radar's
 /// reader does (`fw::CAP_*`). `None`: no readout runs.
-// TODO(rusty-bends-overhaul): a load that steers plans the readouts of the same load without
+// TODO(proof #1217): a load that steers plans the readouts of the same load without
 // steering.
 fn want(o: &options::Options, m: &TapModel, max_ctx: u64, lanes: u64, caps: u32, probes: ProbeAsk<'_>) -> Result<Option<Want>, String> {
     m.check()?;
@@ -232,16 +234,22 @@ fn want(o: &options::Options, m: &TapModel, max_ctx: u64, lanes: u64, caps: u32,
         match probes {
             ProbeAsk::Calibrate => w.calibrate = taken(options::PROBES_FLAG, calibration_shape(m))?,
             ProbeAsk::File(file) => {
-                // a probes file that cannot be read fails the load (no model could use it); a model
-                // whose calibration gave none runs without, and says why
-                let set = match file {
-                    None => Err(format!("{}: no probes file is named for this model", options::PROBES_FLAG)),
-                    Some(path) if probes::pending(path) || probes::failure(path).is_some() => {
-                        Err(format!("{}: {}", options::PROBES_FLAG, probes::load(path).err().unwrap_or_default()))
-                    }
-                    Some(path) => probes_shape(m, probes::load(path).map_err(|e| format!("{}: {e}", options::PROBES_FLAG))?),
-                };
-                w.probes = taken(options::PROBES_FLAG, set)?;
+                if file.is_none() && options::has_load_note(options::PROBES_FLAG) {
+                    // A named probes file was already refused (e.g. checkpoint fingerprint mismatch)
+                    // with an unavailable note: load the model without the mind reader.
+                    w.probes = None;
+                } else {
+                    // a probes file that cannot be read fails the load (no model could use it); a model
+                    // whose calibration gave none runs without, and says why
+                    let set = match file {
+                        None => Err(format!("{}: no probes file is named for this model", options::PROBES_FLAG)),
+                        Some(path) if probes::pending(path) || probes::failure(path).is_some() => {
+                            Err(format!("{}: {}", options::PROBES_FLAG, probes::load(path).err().unwrap_or_default()))
+                        }
+                        Some(path) => probes_shape(m, probes::load(path).map_err(|e| format!("{}: {e}", options::PROBES_FLAG))?),
+                    };
+                    w.probes = taken(options::PROBES_FLAG, set)?;
+                }
             }
         }
     }
@@ -305,7 +313,7 @@ pub fn radar_reads(m: &TapModel, caps: u32) -> Result<(), String> {
 /// The radar's unit, chunk size and summaries per lane on this model, or why its shape does not
 /// fit the radar (the unit, the limits of the reader, which does `caps`, the key element
 /// type, the context, the lanes).
-// TODO(rusty-bends-overhaul): a chunk of more than DEF_CHUNK_POS positions is picked only for a
+// TODO(proof #1217): a chunk of more than DEF_CHUNK_POS positions is picked only for a
 // reader with CAP_RADAR_WIDE, packed keys are taken only by one with CAP_RADAR_PACKED, and the
 // configuration sent names the chunk's positions.
 fn radar_shape(m: &TapModel, max_ctx: u64, lanes: u64, caps: u32) -> Result<RadarPick, String> {

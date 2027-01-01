@@ -1,3 +1,5 @@
+//! Copies the next piece of a kept prompt ahead of the transfer to the card.
+//!
 //! Copy the next frame while the pump and worker transfer the current one.
 //! These mappings are locked in the server. The worker's session owns the
 //! separate registered DMA buffers and drains its upload before acknowledging.
@@ -28,7 +30,7 @@ fn pair(leave: &mut Admitted) -> Option<[AnonMap; 2]> {
     Some([locked(leave)?, locked(leave)?])
 }
 
-// TODO(rusty-bends-overhaul): frames cover each stage in order without crossing its boundary.
+// TODO(proof #1217): frames cover each stage in order without crossing its boundary.
 fn frames(sizes: &[u64]) -> impl Iterator<Item = (usize, u64, u64, usize)> + '_ {
     sizes.iter().copied().enumerate().flat_map(|(rank, size)| {
         (0..size).step_by(PREFIX_CHUNK).map(move |offset| {
@@ -98,7 +100,7 @@ impl Drop for Recycle {
     }
 }
 
-// TODO(rusty-bends-overhaul): at most two admitted frames exist, and the cache borrow outlives the copy thread.
+// TODO(proof #1217): at most two admitted frames exist, and the cache borrow outlives the copy thread.
 fn pipeline(
     reader: &mut (impl Read + Send),
     sizes: &[u64],

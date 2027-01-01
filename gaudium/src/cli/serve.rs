@@ -92,6 +92,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let mut http_head = gaudium::server::HeadLimits::default();
     let mut per_model: Vec<(String, ModelRunOptions)> = Vec::new();
     let mut draft_k: Vec<u64> = Vec::new();
+    let mut draft_tokens = None;
     let mut vision = true;
     let mut vision_max_patches = gaudium::server::DEFAULT_VISION_MAX_PATCHES;
     let mut vision_max_tokens = gaudium::server::DEFAULT_VISION_MAX_TOKENS;
@@ -114,7 +115,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let mut exit_on_card_fault = None;
     let mut stop_limit = None;
     let mut max_choices = gaudium::server::DEFAULT_MAX_CHOICES;
-    let mut profile: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
+    let mut profile: Vec<gaudium::profiler::ProfileWindow> = Vec::new();
     // `<id>=<path>` options are collected per served model id.
     fn model_opt<'a>(
         per_model: &'a mut Vec<(String, ModelRunOptions)>,
@@ -218,9 +219,9 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 let raw = options.scoped_value()?;
                 let (opts, form) = model_opt(&mut per_model, &raw, "--moe-form")?;
                 opts.moe_form = Some(match form.to_str() {
-                    Some("auto") => gaudium::verified::IkMoeForm::IkMoeAuto,
-                    Some("routed") => gaudium::verified::IkMoeForm::IkMoeRouted,
-                    Some("dense") => gaudium::verified::IkMoeForm::IkMoeDense,
+                    Some("auto") => gaudium::decisions::IkMoeForm::IkMoeAuto,
+                    Some("routed") => gaudium::decisions::IkMoeForm::IkMoeRouted,
+                    Some("dense") => gaudium::decisions::IkMoeForm::IkMoeDense,
                     _ => {
                         return Err(format!(
                             "--moe-form expects <model id>=auto|dense|routed, got '{raw}'"
@@ -232,6 +233,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 let raw = options.scoped_value()?;
                 let (opts, v) = model_opt(&mut per_model, &raw, "--draft-fp8")?;
                 opts.draft_fp8 = Some(parse_switch(&v.to_string_lossy(), "--draft-fp8 <model id>=")?);
+            }
+            "--draft-head" => {
+                let raw = options.scoped_value()?;
+                let (opts, v) = model_opt(&mut per_model, &raw, "--draft-head")?;
+                opts.draft_head = Some(gaudium::engine::step_opts::DraftHead::parse(&v.to_string_lossy())
+                    .ok_or("--draft-head expects <model id>=bf16|fp8|fp8-groups")?);
             }
             "--moe-lanes" => {
                 let raw = options.scoped_value()?;
@@ -263,12 +270,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             "--precision" => {
                 let raw = options.scoped_value()?;
                 let (opts, p) = model_opt(&mut per_model, &raw, "--precision")?;
-                opts.precision =
-                    Some(p.to_str().and_then(WeightPrecision::parse).ok_or_else(|| {
-                        format!(
-                            "--precision expects <model id>=auto|bf16|fp8|fp8-all|hybrid-moe-fp8|lbf16, got '{raw}'"
-                        )
-                    })?);
+                opts.precision = Some(WeightPrecision::named(&p.to_string_lossy()).map_err(|e| format!("{raw}: {e}"))?);
+            }
+            option @ ("--experts" | "--dense" | "--recurrent" | "--attention" | "--latent" | "--draft-experts") => {
+                let raw = options.scoped_value()?;
+                let (opts, word) = model_opt(&mut per_model, &raw, option)?;
+                opts.parts.set(option, &word.to_string_lossy())?;
             }
             "--lm-head" => {
                 let raw = options.scoped_value()?;
@@ -277,7 +284,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     p.to_str()
                         .and_then(gaudium::engine::lm_head::LmHeadPrecision::parse)
                         .ok_or_else(|| {
-                            format!("--lm-head expects <model id>=bf16|fp8|fp8-amax, got '{raw}'")
+                            format!("--lm-head expects <model id>=bf16|fp8, got '{raw}'")
                         })?,
                 );
             }
@@ -388,7 +395,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                         opts.vision_device = None;
                     }
                     Some("host") => {
-                        opts.vision_device = Some(gaudium::verified::VisDevice::VisHost);
+                        opts.vision_device = Some(gaudium::decisions::VisDevice::VisHost);
                         opts.vision_patches = None;
                     }
                     Some(s) if s.starts_with("host:") => {
@@ -401,7 +408,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                                     "--model-vision expects <model id>=<patches>|off|host[:<patches>], got '{raw}'"
                                 )
                             })?;
-                        opts.vision_device = Some(gaudium::verified::VisDevice::VisHost);
+                        opts.vision_device = Some(gaudium::decisions::VisDevice::VisHost);
                         opts.vision_patches = Some(n);
                     }
                     other => {
@@ -413,7 +420,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                                     "--model-vision expects <model id>=<patches>|off|host[:<patches>], got '{raw}'"
                                 )
                             })?;
-                        opts.vision_device = Some(gaudium::verified::VisDevice::VisCard);
+                        opts.vision_device = Some(gaudium::decisions::VisDevice::VisCard);
                         opts.vision_patches = Some(n);
                     }
                 }
@@ -455,8 +462,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 let raw = options.scoped_value()?;
                 let (opts, d) = model_opt(&mut per_model, &raw, "--indexer-cache")?;
                 let parsed = match d.to_str() {
-                    Some("fp8") => gaudium::verified::KvDtype::KvFp8,
-                    Some("bf16") => gaudium::verified::KvDtype::KvBf16,
+                    Some("fp8") => gaudium::decisions::KvDtype::KvFp8,
+                    Some("bf16") => gaudium::decisions::KvDtype::KvBf16,
                     _ => {
                         return Err(format!(
                             "--indexer-cache expects <model id>=fp8|bf16, got '{raw}'"
@@ -481,6 +488,18 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .map(|s| s.trim().parse::<u64>())
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| "invalid --draft-k".to_string())?;
+            }
+            // the default number of draft tokens, of one model or of all
+            "--draft-tokens" => {
+                use gaudium::engine::shared::spec::DraftTokens;
+                let raw = options.scoped_value()?;
+                let read = |s: &str| DraftTokens::parse(s).map_err(|e| format!("--draft-tokens: {e}"));
+                if raw.contains('=') {
+                    let (opts, n) = model_opt(&mut per_model, &raw, "--draft-tokens")?;
+                    opts.draft_tokens = Some(read(&n.to_string_lossy())?);
+                } else {
+                    draft_tokens = Some(read(&raw)?);
+                }
             }
             // one model's own lookup rows
             "--draft-lookup" if options.peek_value().is_some_and(|v| v.contains('=')) => {
@@ -533,7 +552,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--profile-steps" => {
                 options.repeatable();
-                profile.push(gaudium::synapse::profiler::ProfileWindow::parse(&options.value()?)?)
+                profile.push(gaudium::profiler::ProfileWindow::parse(&options.value()?)?)
             }
             "--lazy" => lazy = true,
             "--turn-prefill" => turn_prefill = true,
@@ -632,7 +651,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 prefix_slots = s
                     .parse()
                     .ok()
-                    .filter(|&n| gaudium::verified::ln_prefix_arg_ok(n, MAX_PREFIX_SLOTS))
+                    .filter(|&n| gaudium::decisions::ln_prefix_arg_ok(n, MAX_PREFIX_SLOTS))
                     .ok_or_else(|| {
                         format!("invalid --prefix-cache '{s}' (0..={MAX_PREFIX_SLOTS} positions)")
                     })?;
@@ -645,28 +664,18 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     opts.parallel = Some(
                         n.to_str()
                             .and_then(|v| v.parse::<u64>().ok())
-                            .filter(|&n| {
-                                gaudium::verified::ln_lanes_arg_ok(n, gaudium::engine::MAX_EMBED_LANES)
-                            })
+                            .filter(|&n| n >= 1)
                             .ok_or_else(|| {
-                                format!(
-                                    "--parallel expects <model id>=<1..={}>, got '{s}'",
-                                    gaudium::engine::MAX_EMBED_LANES
-                                )
+                                format!("--parallel expects <model id>=<N>=1.., got '{s}'")
                             })?,
                     );
                 } else {
                     parallel = s
                         .parse()
                         .ok()
-                        .filter(|&n| {
-                            gaudium::verified::ln_lanes_arg_ok(n, gaudium::engine::MAX_EMBED_LANES)
-                        })
+                        .filter(|&n| n >= 1)
                         .ok_or_else(|| {
-                            format!(
-                                "invalid --parallel '{s}' (1 to {} lanes, or <id>=<N>)",
-                                gaudium::engine::MAX_EMBED_LANES
-                            )
+                            format!("invalid --parallel '{s}' (positive slot count, or <id>=<N>)")
                         })?;
                 }
             }
@@ -675,7 +684,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 max_choices = s
                     .parse()
                     .ok()
-                    .filter(|&n| gaudium::verified::ch_n_ok(n, gaudium::server::MAX_CHOICES))
+                    .filter(|&n| gaudium::decisions::ch_n_ok(n, gaudium::server::MAX_CHOICES))
                     .ok_or_else(|| {
                         format!(
                             "invalid --max-choices '{s}' (1 to {} choices)",
@@ -1076,15 +1085,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let registry_may_add_text =
         managed_registry && (models.is_empty() || image_only) && mock_engine.is_none();
     if live {
-        let named = direct.ids.iter().any(|ids| !ids.is_empty());
         direct.serve(&models, standalone_q3, diagnostic_q4)?;
-        // Apply the standalone front-option guard only to routes that actually open a standalone
-        // Direct server (`ids` empty). Routed aliases run `run_routed_server`, where server-wide
-        // weight patches are validated per alias, while a single routed alias with NIC taps still
-        // requires its parsed profile before setup. A single alias that no option names takes no
-        // other global option than its explicit family selector does.
-        // TODO(rusty-bends-overhaul): every standalone Direct server route checks standalone front
-        // controls before global setup, and routed aliases skip the standalone-only exclusion.
+        // Apply the standalone front-option guard to routes that open a standalone Direct server
+        // (`ids` empty), and the shared routed guard to every routed server (one model or several).
+        // TODO(proof #1217): every standalone Direct server route checks standalone front
+        // controls before global setup, and every routed server route (one model or several) checks
+        // routed front controls consistently.
         for ((target, file), ids) in gaudium::engine::direct_target::FAMILIES
             .into_iter()
             .zip(&direct.h6)
@@ -1093,10 +1099,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             if file.is_some() {
                 if ids.is_empty() {
                     super::direct::check_controls(target.engine, turn.front(), q4_profile, stock_profile);
-                } else if models.len() == 1 && named {
-                    super::direct::check_tap_profile(target.engine, turn.front(), q4_profile, stock_profile);
-                } else if models.len() == 1 {
-                    super::direct::check_routed_controls(target.engine, turn.front(), 1, q4_profile, stock_profile);
+                } else {
+                    super::direct::check_routed_controls(target.engine, turn.front(), models.len(), q4_profile, stock_profile);
                 }
             }
         }
@@ -1116,7 +1120,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if prompt_commit && direct_h6.is_none() {
         return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires a Qwen4 Direct model".into());
     }
-    // TODO(rusty-bends-overhaul): a managed registry start never bypasses restoration into the
+    // TODO(proof #1217): a managed registry start never bypasses restoration into the
     // standalone diagnostic Qwen4 path or silently drops pending registry additions.
     if managed_registry && diagnostic {
         // A routed alias says first which value, lane count or schedule it refuses.
@@ -1230,7 +1234,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         recheck_s: 15,
         tool,
     });
-    // TODO(rusty-bends-overhaul): both `serve` and `--serve` run `turn.begin()` only after
+    // TODO(proof #1217): both `serve` and `--serve` run `turn.begin()` only after
     // option, queue, H6, kernels, route, observatory and NIC profile validation succeed.
     if direct.ids.iter().any(|ids| !ids.is_empty()) {
         gaudium::server::check_routed_options(
@@ -1268,6 +1272,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         xray,
         per_model,
         draft_k,
+        draft_tokens,
         draft_step,
         vision,
         vision_max_patches,
@@ -1329,6 +1334,11 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         if image_only && !managed_registry {
             return gaudium::server::images::serve(cfg, &serve_flags);
+        }
+    }
+    if !managed_registry {
+        for (id, _) in &gaudium::nic::options::configured().probes_by_model {
+            gaudium::server::require_model_alias(&cfg.models, id)?;
         }
     }
     // Live managed starts check the installed patches once the registry has bound every owner.

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::safetensors::{advise_dontneed, advise_sequential, MappedShard};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 
 use super::codec::{
     validate_lbf16_slices, EscDataLeBytes, Lbf16Encoded, Lbf16Tile, Lbf16Tiled, TileLayout,
@@ -203,7 +203,7 @@ pub fn cache_file_path(cache_dir: &Path, key: &CacheKey) -> PathBuf {
 /// The SHA-256 fingerprint of the checkpoint in `model_dir`, by the rule that every file made from a
 /// checkpoint's weights follows ([`crate::checkpoint_id::hash_checkpoint`]): saved prompts, FP8 codes
 /// and this cache notice the same changes.
-// TODO(rusty-bends-overhaul): two folders with equal fingerprints open equal weight files.
+// TODO(proof #1217): two folders with equal fingerprints open equal weight files.
 pub fn checkpoint_fingerprint(model_dir: &Path) -> Result<[u8; 32], CacheError> {
     let mut h = Sha256::new();
     h.update(b"gaudium-lbf16-checkpoint-v4");
@@ -230,7 +230,7 @@ fn expected_tile_bounds(expected: &CacheKey) -> Result<(usize, u64), CacheError>
     let total_elems = u64::from(expected.rows)
         .checked_mul(u64::from(expected.cols))
         .ok_or_else(|| CacheError::Corrupt("expected matrix element overflow".into()))?;
-    // TODO(rusty-bends-overhaul): the file bound covers headers, LUTs, all prefixes and sentinels.
+    // TODO(proof #1217): the file bound covers headers, LUTs, all prefixes and sentinels.
     // The planes plus one escape per pair require at most 5.5 bytes per element.
     let per_tile_overhead = tile_count_u64
         .checked_mul(40 + LBF16_LUT_BYTES as u64 + 4 * (LBF16_WORKERS as u64 + 1) + 8)
@@ -399,7 +399,7 @@ impl MappedLbf16Tiled {
 
 /// Cap on concurrent + retained host bytes reserved for LBF16 preparation (half of real
 /// cgroup-available memory, capped at 1.5 GiB so large hosts stay bounded too).
-// TODO(rusty-bends-overhaul): usable_host_budget(avail) <= avail / 2 and <= 1536 MiB.
+// TODO(proof #1217): usable_host_budget(avail) <= avail / 2 and <= 1536 MiB.
 pub fn usable_host_budget(available_bytes: u64) -> u64 {
     const MAX_BUDGET: u64 = 1536 << 20;
     (available_bytes / 2).min(MAX_BUDGET)
@@ -417,7 +417,7 @@ struct BudgetState {
 ///
 /// Guarantees at least one unit always runs (`active_units == 0`) even when a single matrix
 /// exceeds `budget_bytes`.
-// TODO(rusty-bends-overhaul): whenever active_units > 1, used_bytes <= budget_bytes; every
+// TODO(proof #1217): whenever active_units > 1, used_bytes <= budget_bytes; every
 // acquired permit releases its exact current byte charge on Drop.
 pub struct Lbf16HostBudget {
     budget_bytes: u64,
@@ -447,10 +447,10 @@ impl Lbf16HostBudget {
     /// Construct a budget admitting `min_job_bytes` against `available_bytes` (refusing cleanly
     /// if even one job exceeds real cgroup-available memory, while allowing >= 1 job whenever
     /// `min_job_bytes <= available_bytes`).
-    // TODO(rusty-bends-overhaul): try_new returns Err whenever min_job_bytes > available_bytes,
+    // TODO(proof #1217): try_new returns Err whenever min_job_bytes > available_bytes,
     // so a single job never exceeds the cgroup's available host memory.
     pub fn try_new(what: &str, available_bytes: u64, min_job_bytes: u64) -> Result<Self, String> {
-        if !crate::verified::hm_admit(min_job_bytes, available_bytes) {
+        if !crate::decisions::hm_admit(min_job_bytes, available_bytes) {
             let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
             return Err(format!(
                 "{what} needs {:.2} GiB of host memory for one matrix, and only {:.2} GiB are available",
@@ -535,7 +535,7 @@ impl Drop for BudgetPermit<'_> {
 
 /// Atomically stream-write a validated [`Lbf16Tiled`] matrix and its [`CacheKey`] to `path`
 /// using a 64 KiB buffered hash writer (zero full-matrix serialization buffer).
-// TODO(rusty-bends-overhaul): written file is complete before rename and its trailing SHA-256
+// TODO(proof #1217): written file is complete before rename and its trailing SHA-256
 // covers every preceding header and payload byte.
 pub fn store_tiled(path: &Path, key: &CacheKey, tiled: &Lbf16Tiled) -> Result<(), CacheError> {
     tiled.validate().map_err(CacheError::Corrupt)?;
@@ -649,7 +649,7 @@ pub fn store_tiled(path: &Path, key: &CacheKey, tiled: &Lbf16Tiled) -> Result<()
 ///
 /// Returns `Ok(None)` solely when `path` does not exist. Any corruption, truncation,
 /// oversized file, bad SHA-256, ABI version mismatch, or key mismatch returns `Err(...)`.
-// TODO(rusty-bends-overhaul): file length is bounded from expected geometry prior to mapping,
+// TODO(proof #1217): file length is bounded from expected geometry prior to mapping,
 // full-file SHA-256 and canonical per-tile LUT/CSR/conservation checks succeed over the mapped
 // bytes before returning, and EvictingShard calls MADV_DONTNEED on drop.
 pub fn load_mapped_tiled(
@@ -910,7 +910,7 @@ pub fn load_mapped_tiled(
 ///
 /// Returns `Ok(None)` solely when `path` does not exist. Any corruption, truncation,
 /// oversized file, bad SHA-256, ABI version mismatch, or key mismatch returns `Err(...)`.
-// TODO(rusty-bends-overhaul): file length is bounded from expected geometry prior to mapping,
+// TODO(proof #1217): file length is bounded from expected geometry prior to mapping,
 // full-file SHA-256 is verified before accepting any tile payload, and the returned Lbf16Tiled
 // passes canonical validate().
 pub fn load_tiled(path: &Path, expected: &CacheKey) -> Result<Option<Lbf16Tiled>, CacheError> {

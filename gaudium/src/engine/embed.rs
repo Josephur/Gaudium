@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use super::EmbedOpts;
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::verified::align_up;
+use crate::decisions::align_up;
 
 /// Default packed sequence batch budget in tokens.
 pub const DEFAULT_EMBED_BATCH: u64 = 512;
@@ -15,7 +15,7 @@ pub const MAX_EMBED_BATCH: u64 = 4096;
 
 /// Validates and clamps an asked `--embed-batch` capacity to `[MIN_EMBED_BATCH, MAX_EMBED_BATCH]`,
 /// aligned up to a multiple of `64`.
-// TODO(rusty-bends-overhaul): prove normalized embed_batch stays in [64, 4096] and 64-aligned.
+// TODO(proof #1217): prove normalized embed_batch stays in [64, 4096] and 64-aligned.
 pub fn normalize_embed_batch(asked: u64) -> Result<u64, String> {
     if asked == 0 {
         return Ok(DEFAULT_EMBED_BATCH);
@@ -33,7 +33,7 @@ pub fn normalize_embed_batch(asked: u64) -> Result<u64, String> {
 /// every text starts at a multiple of its own size (or of 128). The sums over its keys are grouped by key: 64
 /// lanes that a reduction adds in pairs of 1, 2, 4, 8, 16 and 32 apart, two such vectors interleaved for the
 /// matrix engines, and pieces of 128. From such a start each group holds the keys it holds in a text alone.
-// TODO(rusty-bends-overhaul): slots of falling size lie at multiples of their size, none is shorter than its text.
+// TODO(proof #1217): slots of falling size lie at multiples of their size, none is shorter than its text.
 pub(crate) fn slot(len: usize, cap: usize) -> usize {
     let whole = if len <= 128 { len.next_power_of_two().max(8) } else { len.next_multiple_of(128) };
     whole.min(cap.max(len))
@@ -42,7 +42,7 @@ pub(crate) fn slot(len: usize, cap: usize) -> usize {
 /// First-Fit Decreasing (FFD) bin packing of sequence indices `[0..lengths.len()]` with `len <= cap`.
 ///
 /// Sequences exceeding `cap` are skipped here (handled by long-sequence chunked prefill).
-// TODO(rusty-bends-overhaul): prove every emitted bin sums to <= cap and covers every idx with len <= cap once.
+// TODO(proof #1217): prove every emitted bin sums to <= cap and covers every idx with len <= cap once.
 pub fn plan_packed_batches(lengths: &[usize], cap: usize) -> Vec<Vec<usize>> {
     let mut short: Vec<usize> = lengths
         .iter()
@@ -138,7 +138,7 @@ pub fn finalize_embedding_row(
 }
 
 /// Refuses inputs or options no embedding request can have on a model of `hidden` channels.
-// TODO(rusty-bends-overhaul): an admitted input has 1 to `max_ctx` ids, all in the vocabulary.
+// TODO(proof #1217): an admitted input has 1 to `max_ctx` ids, all in the vocabulary.
 pub(crate) fn check_inputs(inputs: &[Vec<i32>], opts: &EmbedOpts, vocab: u64, hidden: u64, max_ctx: u64) -> Result<(), String> {
     for (i, seq) in inputs.iter().enumerate() {
         if seq.is_empty() {

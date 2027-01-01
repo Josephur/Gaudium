@@ -15,7 +15,7 @@ use crate::core::kv_cache::KvDtype;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
 use crate::engine::mem_report::MemReport;
 use crate::model_spec::{ModelFamily, ModelSpec, MuseGlimmerSpec};
-use crate::verified::{align_up, HbmCat};
+use crate::decisions::{align_up, HbmCat};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct;
@@ -36,6 +36,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         multi_lane_width: None,
         fixed_widths: &[("dflash2", &[DIRECT_WIDTH]), ("dfusion", &[DIRECT_WIDTH])],
         beside_widths: None,
+        lookup: None,
     };
 
 fn align256(n: u64) -> u64 {
@@ -68,7 +69,7 @@ pub fn tap_model(spec: &ModelSpec) -> Result<TapModel, String> {
         unit: Unit::Layer,
         units,
         hidden: spec.hidden,
-        hidden_stride: crate::verified::nc_bf16_row(spec.hidden),
+        hidden_stride: crate::decisions::nc_bf16_row(spec.hidden),
         hidden_bf16: true,
         default_radar_unit: tapl::default_radar_unit(units, &attention),
         attention_units: attention,
@@ -89,8 +90,8 @@ pub fn tap_model(spec: &ModelSpec) -> Result<TapModel, String> {
 /// `prefill_tile` rows (text decoder weights, SWA rings, global KV caches, RoPE tables, and
 /// scratch workspace).
 ///
-/// TODO(rusty-bends-overhaul): prove Muse Glimmer HBM accounting and SWA ring/global KV capacity
-/// conservation when re-enabling Bend.
+/// TODO(proof #1217): prove Muse Glimmer HBM accounting and SWA ring/global KV capacity
+/// conservation.
 pub fn hbm_plan_report(
     spec: &ModelSpec,
     max_ctx: u64,

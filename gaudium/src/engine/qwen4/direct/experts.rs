@@ -4,9 +4,9 @@ use super::{
     abi, device, read_capture, rows, tensors, ACT, DOWN, EXPERTS, EXPERT_MAGIC, HEADER,
     MATRIX, OUT, PAYLOAD, POISON, ROW,
 };
+use crate::engine::direct_abi::admit_object;
 use crate::engine::shared::weight_pack::transpose_bf16;
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
-use g2cf_exec::kernel::Kernel;
 use g2cf_exec::packets::{self, Group, Job, MmeTpcMme, PacketError};
 use g2cf_exec::tpc::{Authenticated, Cache, Element, IndexSpace, KernelSpec, Operand, Tensor};
 use g2cf_mme_desc::{Bf16Matrix, Gemm, K, N};
@@ -17,7 +17,7 @@ pub(super) use crate::engine::direct_abi::ONE;
 type Result<T> = std::result::Result<T, String>;
 
 // Wave WAVE_SWIGLU, BF16. Each slot has exactly one live row. The kernel clamps the slot count to C and loads four vectors.
-// TODO(rusty-bends-overhaul): Enforce complete gate and up vectors and one bounded counter per slot.
+// TODO(proof #1217): Enforce complete gate and up vectors and one bounded counter per slot.
 pub(super) const ALL: IndexSpace = IndexSpace {
     grid: [EXPERTS as u32, 1, 1, 1, 1],
     ..ONE
@@ -105,15 +105,7 @@ pub(super) fn checked<'a>(
     name: &str,
     spec: KernelSpec<'static>,
 ) -> Result<Authenticated<'a>> {
-    Kernel::elf(data, ".text")
-        .and_then(|k| {
-            if name == super::point::PLAN {
-                spec.authenticate_u32_slice(k, super::point::SLICE)
-            } else {
-                spec.authenticate(k)
-            }
-        })
-        .map_err(|e| format!("expected pinned BF16 {name}: {e}"))
+    admit_object(name, spec, data, (name == super::point::PLAN).then_some(super::point::SLICE))
 }
 
 /// Only these two pinned images have been audited here for use without TPC
@@ -147,7 +139,7 @@ pub(super) struct Outputs {
 }
 
 impl Outputs {
-    // TODO(rusty-bends-overhaul): Disjoint full rows with checked poison between all three matrix boundaries.
+    // TODO(proof #1217): Disjoint full rows with checked poison between all three matrix boundaries.
     pub fn verify(&self, data: &[u8], expected: [&[u8]; 3]) -> Result<()> {
         if data.len() as u64 != self.guarded.bytes() {
             return Err("short expert readback".into());
@@ -256,7 +248,7 @@ impl Layout {
         Ok((first, last))
     }
 
-    // TODO(rusty-bends-overhaul): Each slot owns a unique pair of command pages, both dependency edges and output row.
+    // TODO(proof #1217): Each slot owns a unique pair of command pages, both dependency edges and output row.
     pub fn build(
         &self,
         kernel: &Authenticated<'_>,
@@ -310,7 +302,7 @@ impl Layout {
     }
     // Each group has independent outputs. The caller must fully drain
     // W12 before the eight-slot TPC launch, and drain that before W3.
-    // TODO(rusty-bends-overhaul): Separate static pages cover each product and one full eight-slot work distribution.
+    // TODO(proof #1217): Separate static pages cover each product and one full eight-slot work distribution.
     pub fn stages(
         &self,
         kernel: &Authenticated<'_>,
@@ -342,7 +334,7 @@ impl Layout {
             dims(self.count, [n, 1, 1])?,
             dims(act, [N / 2, 1, n])?,
         ];
-        // TODO(rusty-bends-overhaul): The one-box chain only proves code
+        // TODO(proof #1217): The one-box chain only proves code
         // residency for its own ranks. Prefetch before using all eight boxes.
         let launch = kernel
             .launch(&owned, code, &args, &[], ALL, Cache::Prefetch)
@@ -377,7 +369,7 @@ pub(super) struct Page {
     pub image: Vec<u8>,
 }
 
-// TODO(rusty-bends-overhaul): The checked broadcast launch fits below its context and ECB.
+// TODO(proof #1217): The checked broadcast launch fits below its context and ECB.
 pub(super) fn tpc_page(page: Span, launch: &g2cf_exec::tpc::Launch) -> Result<(Job, Vec<u8>)> {
     use super::PAGE;
     let n = std::mem::size_of_val(launch.program());
@@ -419,6 +411,25 @@ pub(super) fn tpc_page(page: Span, launch: &g2cf_exec::tpc::Launch) -> Result<(J
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::direct_abi::fixtures::{is_pin_mismatch, object_of};
+    use g2cf_exec::kernel::Kernel;
+
+    #[test]
+    fn a_kernel_of_another_build_is_named_with_its_pin() {
+        const PLAN: &str = super::super::point::PLAN;
+        let object = object_of(&[0; 32]);
+        let mut own = SWIGLU;
+        own.text_sha384 = g2cf_proto::crypto::sha384(&[0; 32]);
+        let why = checked(&object, "one.o", SWIGLU).err().unwrap();
+        assert!(is_pin_mismatch(&why, "one.o"), "{why}");
+        assert!(checked(&object, "one.o", own).is_ok());
+        // SWIGLU publishes no routes, so as the publisher its contract is wrong beside its text.
+        let why = checked(&object, PLAN, SWIGLU).err().unwrap();
+        assert!(is_pin_mismatch(&why, PLAN) && why.contains(&PacketError::Job.to_string()), "{why}");
+        // With the right pin the wrong contract is still refused, and only that is told.
+        let why = checked(&object, PLAN, own).err().unwrap();
+        assert_eq!(why, format!("authenticate {PLAN}: {}", PacketError::Job));
+    }
 
     #[test]
     fn replay_weights_transpose_each_expert_without_moving_it() {

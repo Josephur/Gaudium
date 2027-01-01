@@ -8,7 +8,7 @@
 //! deleted file is never handed out again, also across restarts.
 //!
 //! Which upload is stored, what the quota holds and which id a file gets are decided by the
-//! verified ledger (`verified/file_store.bend`):
+//! verified ledger (`gaudium/decisions/src/file_store.rs`):
 //! - `fs_restore` counts the files found at start and `fs_start` refuses to start when they hold
 //!   more than the configured quota (a quota lowered since);
 //! - `fs_hold` reserves an upload's room before its bytes are read (its declared size, at most
@@ -48,7 +48,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::json::{parse_json, JsonValue};
-use crate::verified::{
+use crate::decisions::{
     fs_commit, fs_count_fits, fs_count_give, fs_count_live, fs_count_open, fs_count_restore,
     fs_count_take, fs_delete, fs_free, fs_hold, fs_hold_ledger, fs_hold_ticket, fs_kill, fs_live,
     fs_next, fs_open, fs_quota, fs_restore, fs_size, fs_start, fs_take_count, fs_upload_ledger,

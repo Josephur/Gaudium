@@ -21,16 +21,27 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
 #error build with -DFP8_OUT
 #endif
 
+// -DSCALED: res is a raw FP8 product and `rs` {HID} its scale per channel. LDR is then the one BF16 multiplication of
+// direct_chscale, so the bits are those of the two launches behind each other.
+#ifdef SCALED
+#define RS tensor rs,
+#define LDR(c_) v_bf16_mul_b(v_bf16_ld_tnsr_b(c_, res), v_bf16_ld_tnsr_b((int5){c_[0], 0, 0, 0, 0}, rs))
+#else
+#define RS
+#define LDR(c_) v_bf16_ld_tnsr_b(c_, res)
+#endif
+
 __local__ bfloat128 sv0[24], sv1[24];
 
 #ifdef WRITE_Y
-void main(tensor x, tensor res, tensor w, tensor cs, tensor sum, tensor y, tensor y_xq, int T)
+void main(tensor x, tensor res, tensor w, tensor cs, RS tensor sum, tensor y, tensor y_xq, int T)
 #else
-void main(tensor x, tensor res, tensor w, tensor cs, tensor sum, tensor y_xq, int T)
+void main(tensor x, tensor res, tensor w, tensor cs, RS tensor sum, tensor y_xq, int T)
 #endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
+    if (idx[0] >= T) return;                          // a box past the rows: the core only keeps up with the launches
     const uchar256 lid8 = read_lane_id_1b_b();
     const uchar256 l16 = (lid8 >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
@@ -49,17 +60,17 @@ void main(tensor x, tensor res, tensor w, tensor cs, tensor sum, tensor y_xq, in
         int b = 0;
         for (; b < NBU; b += 4) {
             int5 xc0 = {(b) * 256, t, 0, 0, 0};
-            const bfloat128 xa0 = v_bf16_ld_tnsr_b(xc0, x), ra0 = v_bf16_ld_tnsr_b(xc0, res); xc0[0] += 128;
-            const bfloat128 xb0 = v_bf16_ld_tnsr_b(xc0, x), rb0 = v_bf16_ld_tnsr_b(xc0, res);
+            const bfloat128 xa0 = v_bf16_ld_tnsr_b(xc0, x), ra0 = LDR(xc0); xc0[0] += 128;
+            const bfloat128 xb0 = v_bf16_ld_tnsr_b(xc0, x), rb0 = LDR(xc0);
             int5 xc1 = {(b + 1) * 256, t, 0, 0, 0};
-            const bfloat128 xa1 = v_bf16_ld_tnsr_b(xc1, x), ra1 = v_bf16_ld_tnsr_b(xc1, res); xc1[0] += 128;
-            const bfloat128 xb1 = v_bf16_ld_tnsr_b(xc1, x), rb1 = v_bf16_ld_tnsr_b(xc1, res);
+            const bfloat128 xa1 = v_bf16_ld_tnsr_b(xc1, x), ra1 = LDR(xc1); xc1[0] += 128;
+            const bfloat128 xb1 = v_bf16_ld_tnsr_b(xc1, x), rb1 = LDR(xc1);
             int5 xc2 = {(b + 2) * 256, t, 0, 0, 0};
-            const bfloat128 xa2 = v_bf16_ld_tnsr_b(xc2, x), ra2 = v_bf16_ld_tnsr_b(xc2, res); xc2[0] += 128;
-            const bfloat128 xb2 = v_bf16_ld_tnsr_b(xc2, x), rb2 = v_bf16_ld_tnsr_b(xc2, res);
+            const bfloat128 xa2 = v_bf16_ld_tnsr_b(xc2, x), ra2 = LDR(xc2); xc2[0] += 128;
+            const bfloat128 xb2 = v_bf16_ld_tnsr_b(xc2, x), rb2 = LDR(xc2);
             int5 xc3 = {(b + 3) * 256, t, 0, 0, 0};
-            const bfloat128 xa3 = v_bf16_ld_tnsr_b(xc3, x), ra3 = v_bf16_ld_tnsr_b(xc3, res); xc3[0] += 128;
-            const bfloat128 xb3 = v_bf16_ld_tnsr_b(xc3, x), rb3 = v_bf16_ld_tnsr_b(xc3, res);
+            const bfloat128 xa3 = v_bf16_ld_tnsr_b(xc3, x), ra3 = LDR(xc3); xc3[0] += 128;
+            const bfloat128 xb3 = v_bf16_ld_tnsr_b(xc3, x), rb3 = LDR(xc3);
             const bfloat128 pa0 = v_convert_f32_to_bf16_all_b(v_f32_add_x2_b(v_convert_bf16_to_f32_all_b(xa0), v_convert_bf16_to_f32_all_b(ra0).v1, v_convert_bf16_to_f32_all_b(ra0).v2));
             const bfloat128 pb0 = v_convert_f32_to_bf16_all_b(v_f32_add_x2_b(v_convert_bf16_to_f32_all_b(xb0), v_convert_bf16_to_f32_all_b(rb0).v1, v_convert_bf16_to_f32_all_b(rb0).v2));
             const bfloat128 pa1 = v_convert_f32_to_bf16_all_b(v_f32_add_x2_b(v_convert_bf16_to_f32_all_b(xa1), v_convert_bf16_to_f32_all_b(ra1).v1, v_convert_bf16_to_f32_all_b(ra1).v2));
@@ -91,8 +102,8 @@ void main(tensor x, tensor res, tensor w, tensor cs, tensor sum, tensor y_xq, in
         }
         for (; b < NB; ++b) {
             int5 xc0 = {(b) * 256, t, 0, 0, 0};
-            const bfloat128 xa0 = v_bf16_ld_tnsr_b(xc0, x), ra0 = v_bf16_ld_tnsr_b(xc0, res); xc0[0] += 128;
-            const bfloat128 xb0 = v_bf16_ld_tnsr_b(xc0, x), rb0 = v_bf16_ld_tnsr_b(xc0, res);
+            const bfloat128 xa0 = v_bf16_ld_tnsr_b(xc0, x), ra0 = LDR(xc0); xc0[0] += 128;
+            const bfloat128 xb0 = v_bf16_ld_tnsr_b(xc0, x), rb0 = LDR(xc0);
             const bfloat128 pa0 = v_convert_f32_to_bf16_all_b(v_f32_add_x2_b(v_convert_bf16_to_f32_all_b(xa0), v_convert_bf16_to_f32_all_b(ra0).v1, v_convert_bf16_to_f32_all_b(ra0).v2));
             const bfloat128 pb0 = v_convert_f32_to_bf16_all_b(v_f32_add_x2_b(v_convert_bf16_to_f32_all_b(xb0), v_convert_bf16_to_f32_all_b(rb0).v1, v_convert_bf16_to_f32_all_b(rb0).v2));
             const float128 qa0 = v_convert_bf16_to_f32_all_b(pa0), qb0 = v_convert_bf16_to_f32_all_b(pb0);

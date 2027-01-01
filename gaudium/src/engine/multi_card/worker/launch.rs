@@ -1,8 +1,11 @@
+//! Starts the card workers, connects them and pumps commands and answers.
+
 use super::super::telemetry::fold;
 use super::super::transport::{CardRank, ShmRingMapping};
 use super::wire_cmd::{read_reply, write_cmd};
 use super::{WorkerCmd, WorkerOpenSpec, WorkerReply, CARD_WORKER_FLAG};
 use crate::engine::direct_close::{keep_closed, Teardown};
+use crate::engine::direct_left::{Peer, PeerStream};
 use crate::live_report::LiveReporter;
 use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::net::UnixStream;
@@ -10,7 +13,7 @@ use std::path::Path;
 use gaudium_base::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Coordinator owning N workers (subprocesses on live cards, or threads in tests).
@@ -25,6 +28,24 @@ pub enum WorkerHandle {
 }
 
 impl WorkerHandle {
+    pub(crate) fn peer(&self) -> Option<Peer> {
+        match self {
+            Self::Process(worker) => Some(worker.peer()),
+            Self::Thread(_) => None,
+        }
+    }
+
+    pub(crate) fn check_peer(&self) -> std::io::Result<()> {
+        match self {
+            Self::Process(worker) => worker.peer().check(),
+            Self::Thread(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn reader<'a>(&self, sock: &'a UnixStream, limit: Option<Duration>) -> PeerStream<'a> {
+        PeerStream::new(sock, self.peer(), limit)
+    }
+
     pub(super) fn wait_clean(&mut self, sock: &UnixStream, teardown: &Teardown) -> Result<(), String> {
         let _ = sock.shutdown(std::net::Shutdown::Both);
         match self {
@@ -78,7 +99,7 @@ pub fn configure_worker_command_with_flag(
         .env("GAUDI_CARD_ACCEL_INDEX", spec.accel_index.to_string())
         .env("GAUDI_CARD_STAGE_RANK", spec.rank.to_string())
         .env("GAUDI_CARD_WORLD_SIZE", spec.world_size.to_string())
-        .env("GAUDI_LIVE_TAG", spec.live_tag(base_live_tag))
+        .env("GAUDI_LIVE_TAG", spec.live_tag(&crate::live_report::job_tag(base_live_tag)))
         .stdin(Stdio::null());
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     cmd.envs(crate::engine::direct_load::packing::child_env());
@@ -97,6 +118,20 @@ pub fn configure_worker_command_with_flag(
 /// What the card counted goes to `live`, as card `rank`. `answer` returns `false` to stop. The first failure goes to `fail` and ends both directions.
 pub fn pump_card<I: Send>(
     sock: &UnixStream,
+    (live, rank): (&LiveReporter, usize),
+    rx: std::sync::mpsc::Receiver<I>,
+    to_cmd: impl Fn(&I) -> WorkerCmd + Send,
+    answer: impl Fn(WorkerReply, I) -> bool,
+    fail: impl Fn(String),
+) {
+    pump_card_peer(sock, None, (live, rank), rx, to_cmd, answer, fail);
+}
+
+/// Same as [`pump_card`], additionally watching a subprocess worker [`Peer`] so reads fail
+/// immediately if the worker stops behind a fault signal or exits without closing the socket.
+pub(crate) fn pump_card_peer<I: Send>(
+    sock: &UnixStream,
+    peer: Option<Peer>,
     (live, rank): (&LiveReporter, usize),
     rx: std::sync::mpsc::Receiver<I>,
     to_cmd: impl Fn(&I) -> WorkerCmd + Send,
@@ -134,7 +169,7 @@ pub fn pump_card<I: Send>(
             }
         });
         let mut open: VecDeque<(Option<u64>, I)> = VecDeque::new();
-        let mut input = sock;
+        let mut input = PeerStream::new(sock, peer, None);
         let mut failed = |e: String| {
             reported = true;
             stop.store(true, Ordering::Release);

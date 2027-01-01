@@ -17,7 +17,7 @@ use super::batch::BatchLaneServer;
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, Stepped, Environment, Features, WorkerProfile};
 
 const BATCH: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"MGBDRAW1"),
+    version: u64::from_le_bytes(*b"MGBDRAW2"),
     worker_arg: "--mg-direct-worker",
     long_name: "Muse Glimmer Direct batch",
     short_name: "Muse Glimmer",
@@ -114,7 +114,7 @@ use crate::{
     engine::{EngineConfig, GenEngine, GenParams, GenReport},
     model_spec::ModelSpec,
     nic::insight::InsightTap,
-    verified::VisDevice,
+    decisions::VisDevice,
     vision::{preprocess::PreparedImage, VisionReport, VisionSpec},
 };
 use crate::engine::shared::prefix_cache::PrefixStats;
@@ -185,7 +185,7 @@ const STEER_DOSE: u8 = 31;
 const STEER_AUTO: u8 = 32;
 const STEER_VERDICT: u8 = 33;
 const T_STEER: u8 = 34;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERJ");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERL");
 /// Longest error text a DFusion refusal may carry.
 const MAX_FAIL_TEXT: usize = 1024;
 const H6_PATH: &str = "/proc/self/fd/1";
@@ -198,6 +198,14 @@ impl Link {
     /// side that stays awake). Only the wait is timed: a frame's body is always read without one.
     fn wait_code(&mut self, timeout: Duration) -> io::Result<Option<u8>> {
         if !self.wait.socket(&self.read) {
+            if self.read.buffer().is_empty() {
+                if let Some(peer) = self.read.get_ref().peer() {
+                    if !peer.wait_readable(std::os::fd::AsRawFd::as_raw_fd(self.read.get_ref()), Some(timeout))? {
+                        return Ok(None);
+                    }
+                    return self.code().map(Some);
+                }
+            }
             self.read.get_ref().set_read_timeout(Some(timeout))?;
             let filled = self.read.fill_buf().map(|b| b.len());
             self.read.get_ref().set_read_timeout(None)?;
@@ -226,9 +234,9 @@ impl Link {
         if self.read.buffer().is_empty() {
             // The flag is on the socket both halves share; this thread is
             // the only user of either and restores it before any write.
-            self.read.get_ref().set_nonblocking(true)?;
+            self.read.get_mut().set_nonblocking(true)?;
             let filled = self.read.fill_buf().map(|b| b.len());
-            self.read.get_ref().set_nonblocking(false)?;
+            self.read.get_mut().set_nonblocking(false)?;
             match filled {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Ok(_) => {}
@@ -277,7 +285,7 @@ impl Link {
         self.send_bf16(row)
     }
 
-    // TODO(rusty-bends-overhaul): a received row holds exactly one entry per
+    // TODO(proof #1217): a received row holds exactly one entry per
     // vocabulary token.
     fn recv_row(&mut self) -> io::Result<(u32, Vec<u16>)> {
         let pos = self.recv_u32()?;
@@ -331,7 +339,7 @@ impl Link {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a call frame's counts never exceed one block.
+    // TODO(proof #1217): a call frame's counts never exceed one block.
     fn recv_call(&mut self, code: u8) -> io::Result<Call> {
         let count = |link: &mut Self| -> io::Result<usize> {
             let n = link.recv_u32()? as usize;
@@ -370,6 +378,7 @@ impl Link {
         self.tag(p.reuse().word())?;
         self.send_width(p.spec_k)?;
         self.send_width(p.force_draft_k)?;
+        self.send_draft_tokens(p)?;
         for word in Together::words(p.together) {
             self.send_u64(word)?;
         }
@@ -394,6 +403,7 @@ impl Link {
         p.set_reuse(self.code()?)?;
         p.spec_k = self.recv_width()?;
         p.force_draft_k = self.recv_width()?;
+        p.draft_tokens = self.recv_draft_tokens()?;
         let who = [self.recv_u64()?, self.recv_u64()?];
         p.together = Together::of_words(who).map_err(bad)?;
         if !flag(self.code()?)? {
@@ -489,7 +499,7 @@ pub(crate) fn start_with_grant(
         let ask = read.as_ref().map(|plan| taps::Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
         let vision = super::engine::image_spec(cfg, &spec);
         let (mode, _) = super::engine::mode_of(cfg)?;
-        let drafter = mode.info(super::engine::drafter_of(cfg, mode, spec.fp8_weights));
+        let drafter = mode.info(super::engine::drafter_of(cfg, mode));
         let features = Features { staged: nic, taps: ask, vision, drafter, lanes_media: true, lanes_taps: true, lanes_draft: true, ..Default::default() };
         return direct_batch_worker::start_featured(BATCH, cfg, h6, features, grant, |cfg, _| {
             let (report, total) = super::batch::LaneLoad::of(cfg, nic.is_some())?.report()?;
@@ -502,7 +512,7 @@ pub(crate) fn start_with_grant(
     }
     let cfg = &cfg;
     let (mode, draft_dir) = super::engine::mode_of(cfg)?;
-    let drafter = super::engine::drafter_of(cfg, mode, spec.fp8_weights);
+    let drafter = super::engine::drafter_of(cfg, mode);
     let plan = super::engine::tap_plan(cfg, nic.is_some())?;
     let ask = taps::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .and_then(taps::Ask::with_decode_capture)
@@ -528,7 +538,7 @@ pub(crate) fn start_with_grant(
     // Only the worker that actually owns the card publishes live progress.
     let h6_file = File::open(h6).map_err(|e| format!("open Direct H6: {e}"))?;
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
-    let link = Link::new(parent).map_err(|e| e.to_string())?;
+    let mut link = Link::new(parent).map_err(|e| e.to_string())?;
     let mut cmd = seat::program(cfg)?;
     // A worker that is given the staged NIC profile opens through it, taps
     // or none, and verifies it against its own environment before the card
@@ -552,7 +562,8 @@ pub(crate) fn start_with_grant(
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn Muse Glimmer Direct worker: {e}"))?;
-    let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(link.read.get_ref()));
+    let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(&**link.read.get_ref()));
+    link.watch_peer(&child);
     drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let vision_spec = super::engine::image_spec(cfg, &spec);
@@ -672,7 +683,7 @@ struct Readouts {
 }
 
 impl Readouts {
-    // TODO(rusty-bends-overhaul): a step never reports more final rows than
+    // TODO(proof #1217): a step never reports more final rows than
     // reply tokens delivered, and a frame belongs to the step before it.
     fn step(&mut self, rows: u64, generated: usize) -> io::Result<()> {
         if let Some((rows, ..)) = self.current.take() {
@@ -721,7 +732,7 @@ struct Views<'a> {
 /// Parent side of one one-lane request: deliver its tokens, forward a
 /// cancel once, and answer the child's DFusion frames with the request's own
 /// tap. The learned head never leaves this process.
-// TODO(rusty-bends-overhaul): a child frame reaches the tap only when the request
+// TODO(proof #1217): a child frame reaches the tap only when the request
 // carries one and the loaded verifier can send that frame; steps strictly increase.
 // A row reaches the request's picker only when the request reads its rows, at
 // most once per output token, in increasing input positions.
@@ -964,7 +975,7 @@ impl Proxy {
         let p_insight = p.insight.as_ref().filter(|_| self.tapped || self.steer.is_some());
         let pace = p.dfusion.as_ref().map(Pace::of);
         let mode = self.mode;
-        // TODO(rusty-bends-overhaul): the request drafts exactly when the child routes it to a verifier.
+        // TODO(proof #1217): the request drafts exactly when the child routes it to a verifier.
         let drafts = !matches!(fusion::route(mode, p.non_speculative, p.force_tokens.is_some(), pace), super::fusion::Route::K0);
         self.feed.begin(prompt.len(), LABEL, if drafts { "drafting" } else { "K=0" });
         let (link, feed) = (&mut self.link, &mut self.feed);
@@ -1103,6 +1114,15 @@ impl GenEngine for Proxy {
         if self.broken {
             return Err("closed Muse Glimmer Direct worker".into());
         }
+        if let Err(e) = self.link.check_peer() {
+            self.broken = true;
+            let msg = format!("Muse Glimmer Direct worker link: {e}");
+            self.repeats.ended(&msg);
+            if let Some(tap) = &p.insight {
+                tap.no_readout("the Direct worker did not finish the request");
+            }
+            return Err(msg);
+        }
         self.generate_one_lane(prompt, p, cancel, on_token)
     }
 }
@@ -1117,6 +1137,23 @@ pub fn serve_worker() -> Reply<()> {
     let socket = UnixStream::from(fd);
     let mut link = Link::new(socket).map_err(|e| e.to_string())?;
     serve(&mut link)
+}
+
+/// The load that a worker reads from what its parent sends for `cfg`.
+#[cfg(test)]
+pub(in crate::engine) fn told(cfg: &EngineConfig) -> Reply<EngineConfig> {
+    let spec = super::descriptor(cfg)?;
+    if cfg.lanes > 1 {
+        return direct_batch_worker::told(BATCH, cfg, &spec);
+    }
+    let (mode, dir) = super::engine::mode_of(cfg)?;
+    let drafter = super::engine::drafter_of(cfg, mode);
+    let (a, b) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let (mut parent, mut child) = (Link::new(a).map_err(|e| e.to_string())?, Link::new(b).map_err(|e| e.to_string())?);
+    send_one_lane_open(&mut parent, direct_owner::OPEN, cfg, (0, 0), mode, drafter, dir.as_deref(), None, &taps::Ask::default(), &spec)
+        .map_err(|e| e.to_string())?;
+    let version = child.code().and_then(|_| child.recv_u64()).map_err(|e| e.to_string())?;
+    recv_one_lane_open(&mut child, version).map_err(|e| e.to_string())?.map(|(cfg, ..)| cfg)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1221,7 +1258,12 @@ fn recv_one_lane_open(
     // (what the parent planned and admitted: nothing else is parked here)
     cfg.park_told = Some(park);
     cfg.prompt_store = crate::prompt_store::from_frame(store);
-    cfg.step.draft_fp8 = Some(draft_fp8);
+    // TODO(proof #1217): a load without a drafter names no format of one, and one with a drafter the
+    // format its parent admitted.
+    if draft_fp8 && !mode.has_drafter() {
+        return Ok(Err("the Muse Glimmer Direct open frame names the format of a drafter it has not".into()));
+    }
+    cfg.step.draft_fp8 = mode.has_drafter().then_some(draft_fp8);
     cfg.spec = match (mode, draft_dir.is_empty()) {
         (Mode::Plain, true) => None,
         (Mode::Seed, true) if lanes == 1 => Some(SpecConfig {
@@ -1437,7 +1479,7 @@ impl Host for LinkHost<'_> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): the frames of a step follow its row count
+    // TODO(proof #1217): the frames of a step follow its row count
     // and precede the next step's, so the parent can place every readout.
     fn tapped(&mut self, rows: usize) {
         if self.tap.is_none() {
@@ -1589,7 +1631,7 @@ impl Host for LinkHost<'_> {
         })
     }
 
-    // TODO(rusty-bends-overhaul): only an explicit seed decision can skip
+    // TODO(proof #1217): only an explicit seed decision can skip
     // verification. The owner checks every block's anchor and vocabulary.
     fn fusion(&mut self, call: Call, _generated: &[i32]) -> Reply<Option<[i32; BLOCK]>> {
         let asked = (|| -> io::Result<Reply<Option<[i32; BLOCK]>>> {
@@ -1779,7 +1821,7 @@ mod tests {
         assert!(seed.samples && seed.drafter_matrix.is_none());
         assert_eq!(seed.draft_k, [15]);
         let fp8 = Mode::Assistant.info(Drafter::Fp8).unwrap();
-        assert_eq!((fp8.method, fp8.drafter_matrix), ("dflash2", Some(crate::synapse::ffi::SynDataType::Fp8_143)));
+        assert_eq!((fp8.method, fp8.drafter_matrix), ("dflash2", Some(crate::graph::DataType::Fp8_143)));
     }
 
     fn pair() -> (Link, Link) {
@@ -1789,7 +1831,7 @@ mod tests {
 
     #[test]
     fn the_worker_loads_the_precision_the_parent_planned() {
-        use crate::{core::kv_cache::word, engine::fp8_graph::WeightPrecision, verified::KvDtype};
+        use crate::{core::kv_cache::word, engine::fp8_graph::WeightPrecision, decisions::KvDtype};
         let (mut w, mut r) = pair();
         let mut cfg = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
         cfg.fp8_act = Some(PathBuf::from("elsewhere/scales.txt"));
@@ -2558,6 +2600,34 @@ mod tests {
             assert_eq!(lanes, 1);
             assert_eq!(got.hbm_limit_bytes, cap);
             assert_eq!(got.cards, None);
+        }
+
+        // The format of a drafter crosses the border, and a load without one names none.
+        for (mode, drafter, want) in [
+            (Mode::Plain, Drafter::Absent, Some(None)),
+            (Mode::Seed, Drafter::Absent, Some(None)),
+            (Mode::Assistant, Drafter::Bf16, Some(Some(false))),
+            (Mode::Assistant, Drafter::Fp8, Some(Some(true))),
+            (Mode::Plain, Drafter::Fp8, None),
+            (Mode::Seed, Drafter::Fp8, None),
+        ] {
+            let (mut parent, mut child) = pair();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.max_ctx = 65_536;
+            let method = match mode {
+                Mode::Plain => None,
+                Mode::Seed => Some(SpecMethod::DFusion),
+                Mode::Assistant => Some(SpecMethod::DFlash2 { draft_model: "drafter".into() }),
+            };
+            cfg.spec = method.map(|method| SpecConfig { method, draft_k: vec![fusion::WIDTH] });
+            send_one_lane_open(&mut parent, direct_owner::OPEN, &cfg, (0, 0), mode, drafter, (mode == Mode::Assistant).then_some(Path::new("drafter")), None, &taps::Ask::default(), &spec).unwrap();
+            assert_eq!(child.code().unwrap(), direct_owner::OPEN);
+            let version = child.recv_u64().unwrap();
+            match (recv_one_lane_open(&mut child, version).unwrap(), want) {
+                (Ok((got, ..)), Some(want)) => assert_eq!(got.step.draft_fp8, want, "{mode:?} {drafter:?}"),
+                (Err(e), None) => assert!(e.contains("format of a drafter"), "{e}"),
+                (got, _) => panic!("{mode:?} {drafter:?}: {:?}", got.map(|_| "opened")),
+            }
         }
 
         // Missing physical card in worker: inherited cap must fail closed before load_owner.

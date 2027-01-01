@@ -531,7 +531,7 @@ pub fn opening_in_rust(data: &[u8]) -> u8 {
 
 /// The next marker of the segments at or behind `pos`, by the language that `GAUDIUM_RATTLE` names. (The restart
 /// markers inside the entropy-coded data are searched by `find_marker` in Rust alone.)
-// TODO(rusty-bends-overhaul): the position behind a found marker is at most the length of the file, and the search
+// TODO(proof #1217): the position behind a found marker is at most the length of the file, and the search
 // ends on every input (`gr_jpeg_marker` in gaudium/rattle/rt/src/media/jpeg.rt proves both of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 fn marker_at(data: &[u8], pos: usize) -> Option<(u8, usize)> {
@@ -551,7 +551,7 @@ pub fn marker_in_rattle(data: &[u8], pos: usize) -> Option<(u8, usize)> {
 /// The body of the marker segment whose 2-byte length is at `pos`, by the language that `GAUDIUM_RATTLE` names.
 /// `loose`: a length below 2 reads as an empty segment, as the reference decoder treats the segments it only
 /// skips or inspects.
-// TODO(rusty-bends-overhaul): an accepted body is `pos + 2..end` with `end` at most the length of the file
+// TODO(proof #1217): an accepted body is `pos + 2..end` with `end` at most the length of the file
 // (`gr_jpeg_segment` in gaudium/rattle/rt/src/media/jpeg.rt proves it of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 fn segment_at(data: &[u8], pos: usize, loose: bool) -> Result<std::ops::Range<usize>, &'static str> {
@@ -584,7 +584,7 @@ pub fn segment_in_rattle(data: &[u8], pos: usize, loose: bool) -> Result<std::op
 }
 
 /// What the body of a frame header says, by the language that `GAUDIUM_RATTLE` names.
-// TODO(rusty-bends-overhaul): an accepted frame is 1 to 65,500 pixels on each side with 1, 3 or 4 components whose
+// TODO(proof #1217): an accepted frame is 1 to 65,500 pixels on each side with 1, 3 or 4 components whose
 // sampling factors are 1 to 4 and divide the largest, so no size derived from them overflows (`gr_jpeg_frame` in
 // gaudium/rattle/rt/src/media/jpeg.rt proves it of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
@@ -1788,25 +1788,13 @@ mod tests {
         max_pixels: 1 << 24,
     };
 
-    macro_rules! fixture {
-        ($name:literal) => {
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../tests/data/vision/jpeg/",
-                $name
-            )) as &[u8]
-        };
+    fn fixture(name: &str) -> Vec<u8> {
+        super::super::vision_fixture("jpeg", name)
     }
 
-    macro_rules! fixtures {
-        ($(($name:literal, $w:literal, $h:literal, $hash:literal),)*) => {
-            &[$(($name, fixture!($name), $w, $h, $hash),)*]
-        };
-    }
-
-    /// File, bytes, width, height and the FNV-1a 64 hash of the RGB bytes the reference
+    /// File, width, height and the FNV-1a 64 hash of the RGB bytes the reference
     /// library returns, as `tests/data/vision/jpeg/make_fixtures.py` prints them.
-    const FIXTURES: &[(&str, &[u8], usize, usize, u64)] = fixtures![
+    const FIXTURES: &[(&str, usize, usize, u64)] = &[
         ("base_411_33x13.jpg", 33, 13, 0x6ef37706e571829f),
         ("base_420_17x13.jpg", 17, 13, 0x5b3a110a1483ff34),
         ("base_420_q1_33x49.jpg", 33, 49, 0xcda5a62bf03ba736),
@@ -1830,8 +1818,13 @@ mod tests {
         ("ycck_420_17x13.jpg", 17, 13, 0x447a2ab5f9ee787b),
     ];
 
-    const BASELINE: &[u8] = fixture!("base_420_17x13.jpg");
-    const PROGRESSIVE: &[u8] = fixture!("prog_420_33x49.jpg");
+    fn baseline() -> Vec<u8> {
+        fixture("base_420_17x13.jpg")
+    }
+
+    fn progressive() -> Vec<u8> {
+        fixture("prog_420_33x49.jpg")
+    }
 
     fn fnv1a(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
@@ -1857,9 +1850,10 @@ mod tests {
 
     #[test]
     fn fixtures_match_the_reference() {
-        for &(name, bytes, width, height, hash) in FIXTURES {
-            assert_eq!(probe(bytes), Ok((width, height)), "{name}");
-            let still = decode(bytes, &LIMITS).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for &(name, width, height, hash) in FIXTURES {
+            let bytes = fixture(name);
+            assert_eq!(probe(&bytes), Ok((width, height)), "{name}");
+            let still = decode(&bytes, &LIMITS).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!((still.width, still.height), (width, height), "{name}");
             assert_eq!(still.rgb.len(), width * height * 3, "{name}");
             assert_eq!(fnv1a(&still.rgb), hash, "{name}");
@@ -1868,28 +1862,30 @@ mod tests {
 
     #[test]
     fn exif_block_is_returned_unapplied() {
-        let still = decode(fixture!("exif_thumbnail_17x13.jpg"), &LIMITS).unwrap();
+        let still = decode(&fixture("exif_thumbnail_17x13.jpg"), &LIMITS).unwrap();
         let exif = still.exif.expect("the fixture has an EXIF segment");
         assert_eq!(exif.len(), 666);
         assert!(exif.starts_with(b"MM\0*"));
         assert_eq!(fnv1a(&exif), 0x3b21561e8d3a0584);
-        assert_eq!(decode(BASELINE, &LIMITS).unwrap().exif, None);
+        assert_eq!(decode(&baseline(), &LIMITS).unwrap().exif, None);
     }
 
     #[test]
     fn only_the_first_picture_is_decoded() {
-        let alone = decode(BASELINE, &LIMITS).unwrap();
-        let mut two = BASELINE.to_vec();
-        two.extend_from_slice(fixture!("gray_prog_33x49.jpg"));
+        let base = baseline();
+        let alone = decode(&base, &LIMITS).unwrap();
+        let mut two = base.clone();
+        two.extend_from_slice(&fixture("gray_prog_33x49.jpg"));
         assert_eq!(decode(&two, &LIMITS).unwrap(), alone);
-        let mut padded = BASELINE.to_vec();
+        let mut padded = base;
         padded.extend_from_slice(b"\0\0trailing bytes \xff\xd8\xff\xc0");
         assert_eq!(decode(&padded, &LIMITS).unwrap(), alone);
     }
 
     #[test]
     fn every_truncation_is_refused() {
-        for &(name, bytes, ..) in FIXTURES {
+        for &(name, ..) in FIXTURES {
+            let bytes = fixture(name);
             for len in 0..bytes.len() {
                 assert!(
                     decode(&bytes[..len], &LIMITS).is_err(),
@@ -1897,18 +1893,20 @@ mod tests {
                 );
             }
         }
-        assert!(error_of(&BASELINE[..BASELINE.len() - 2]).contains("truncated"));
-        assert!(error_of(&PROGRESSIVE[..PROGRESSIVE.len() / 2]).contains("JPEG"));
+        let base = baseline();
+        let prog = progressive();
+        assert!(error_of(&base[..base.len() - 2]).contains("truncated"));
+        assert!(error_of(&prog[..prog.len() / 2]).contains("JPEG"));
         // The frame header is enough for the size.
-        let sof_end = marker_at(BASELINE, 0xC0) + 19;
-        assert_eq!(probe(&BASELINE[..sof_end]), Ok((17, 13)));
-        assert!(probe(&BASELINE[..sof_end - 1]).is_err());
+        let sof_end = marker_at(&base, 0xC0) + 19;
+        assert_eq!(probe(&base[..sof_end]), Ok((17, 13)));
+        assert!(probe(&base[..sof_end - 1]).is_err());
     }
 
     #[test]
     fn damaged_files_give_ok_or_err() {
-        for &(name, bytes, ..) in FIXTURES {
-            let mut data = bytes.to_vec();
+        for &(name, ..) in FIXTURES {
+            let mut data = fixture(name);
             let mut pos = 2;
             while pos < data.len() {
                 let original = data[pos];
@@ -1928,7 +1926,8 @@ mod tests {
 
     #[test]
     fn unsupported_kinds_are_refused() {
-        let sof = marker_at(BASELINE, 0xC0);
+        let base = baseline();
+        let sof = marker_at(&base, 0xC0);
         for (marker, word) in [
             (0xC3, "lossless"),
             (0xC5, "hierarchical"),
@@ -1937,20 +1936,20 @@ mod tests {
             (0xCB, "arithmetic"),
             (0xCD, "hierarchical"),
         ] {
-            let mut data = BASELINE.to_vec();
+            let mut data = base.clone();
             data[sof + 1] = marker;
             assert!(error_of(&data).contains(word), "marker {marker:02X}");
             assert!(probe(&data).is_err());
         }
-        let mut data = BASELINE.to_vec();
+        let mut data = base.clone();
         data[sof + 4] = 12;
         assert!(error_of(&data).contains("12-bit"));
         // Two components.
-        let mut data = BASELINE.to_vec();
+        let mut data = base.clone();
         data[sof + 9] = 2;
         assert!(error_of(&data).contains("components"));
         // A sampling factor that does not divide the largest one.
-        let mut data = BASELINE.to_vec();
+        let mut data = base;
         data[sof + 11] = 0x32;
         data[sof + 14] = 0x21;
         assert!(error_of(&data).contains("sampling"));
@@ -1966,12 +1965,13 @@ mod tests {
     #[test]
     fn canvas_limit_is_checked_before_decoding() {
         let tight = DecodeLimits { max_pixels: 220 };
-        assert!(decode(BASELINE, &tight).is_err());
+        let base = baseline();
+        assert!(decode(&base, &tight).is_err());
         let exact = DecodeLimits { max_pixels: 221 };
-        assert!(decode(BASELINE, &exact).is_ok());
+        assert!(decode(&base, &exact).is_ok());
         // A header that claims the largest canvas is refused without allocating it.
-        let sof = marker_at(BASELINE, 0xC0);
-        let mut data = BASELINE.to_vec();
+        let sof = marker_at(&base, 0xC0);
+        let mut data = base;
         data[sof + 5..sof + 9].copy_from_slice(&[0xFF, 0xDC, 0xFF, 0xDC]);
         assert_eq!(probe(&data), Ok((65500, 65500)));
         assert!(decode(&data, &LIMITS).is_err());
@@ -1983,46 +1983,48 @@ mod tests {
 
     #[test]
     fn incomplete_progressive_file_is_refused() {
-        let error = error_of(fixture!("prog_incomplete_17x13.jpg"));
+        let error = error_of(&fixture("prog_incomplete_17x13.jpg"));
         assert!(error.contains("incomplete"), "{error}");
         // Without its Huffman tables a progressive file has none: the standard tables are
         // for sequential files only.
-        let dht = marker_at(PROGRESSIVE, 0xC4);
-        let mut data = PROGRESSIVE.to_vec();
+        let prog = progressive();
+        let dht = marker_at(&prog, 0xC4);
+        let mut data = prog;
         data[dht + 1] = 0xEF;
         assert!(error_of(&data).contains("Huffman table"));
     }
 
     #[test]
     fn broken_structure_is_refused() {
-        let restart = fixture!("restart_420_33x49.jpg");
+        let restart = fixture("restart_420_33x49.jpg");
         let first = restart
             .windows(2)
             .position(|w| w == [0xFF, 0xD0])
             .expect("the fixture has restart markers");
-        let mut data = restart.to_vec();
+        let mut data = restart;
         data[first + 1] = 0xD1;
         assert!(error_of(&data).contains("restart"));
         // A second start-of-image marker and a second frame header.
-        let dqt = marker_at(BASELINE, 0xDB);
-        let mut data = BASELINE.to_vec();
+        let base = baseline();
+        let dqt = marker_at(&base, 0xDB);
+        let mut data = base.clone();
         data.splice(dqt..dqt, [0xFF, 0xD8]);
         assert!(error_of(&data).contains("second start-of-image"));
-        let sof = marker_at(BASELINE, 0xC0);
-        let mut data = BASELINE.to_vec();
-        data.splice(sof..sof, BASELINE[sof..sof + 19].iter().copied());
+        let sof = marker_at(&base, 0xC0);
+        let mut data = base.clone();
+        data.splice(sof..sof, base[sof..sof + 19].iter().copied());
         assert!(error_of(&data).contains("more than one frame"));
         // A scan that names a component the frame does not have.
-        let sos = marker_at(BASELINE, 0xDA);
-        let mut data = BASELINE.to_vec();
+        let sos = marker_at(&base, 0xDA);
+        let mut data = base.clone();
         data[sos + 5] = 9;
         assert!(error_of(&data).contains("component"));
         // Entropy-coded data cut short by an early end-of-image marker.
-        let mut data = BASELINE[..BASELINE.len() - 40].to_vec();
+        let mut data = base[..base.len() - 40].to_vec();
         data.extend_from_slice(&[0xFF, 0xD9]);
         assert!(error_of(&data).contains("corrupt or ends early"));
         // A quantization table slot that was never defined.
-        let mut data = BASELINE.to_vec();
+        let mut data = base;
         data[sof + 12] = 3;
         assert!(error_of(&data).contains("quantization table"));
     }

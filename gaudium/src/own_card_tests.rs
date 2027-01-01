@@ -1,6 +1,8 @@
+//! Tests of the card lock of a machine without a queue.
+
 use super::*;
 use crate::engine::test_dir::TestDir;
-use std::process::{Command, Stdio};
+use gaudium_base::process::{Child, Command, Stdio};
 
 const ACTIVE: CardState = CardState { active: true, in_release: false, opens: None };
 const RELEASED: CardState = CardState { active: false, in_release: true, opens: None };
@@ -53,24 +55,59 @@ fn the_grant_is_one_that_a_lease_takes() {
 #[test]
 fn an_unknown_driver_library_is_explained_with_its_digest() {
     let digest = "0123456789abcdef".repeat(4);
-    let thunk = unknown_library(&format!("unverified libhl-thunk.so SHA-256 {digest}")).unwrap();
-    assert!(thunk.contains(&digest) && thunk.contains("compiles this library on each machine") && thunk.contains("/1132"), "{thunk}");
-    let scal = unknown_library(&format!("unverified libscal.so SHA-256 {digest}")).unwrap();
+    let thunk = unknown_library(&format!(
+        "unverified libhl-thunk.so build (SHA-256 {digest}, version text \"1.24.2-\"): digest is not listed and not accepted by the caller"
+    ))
+    .unwrap();
+    assert!(
+        thunk.contains(&digest)
+            && thunk.contains(&format!("{ACCEPT_THUNK_FLAG} {digest}"))
+            && thunk.contains(&format!("{ACCEPT_THUNK_ENV}={digest}")),
+        "{thunk}"
+    );
+    let bad_version = unknown_library(&format!(
+        "unverified libhl-thunk.so build (SHA-256 {digest}, version text \"1.24.3-\"): digest was accepted by the caller, but version text \"1.24.3-\" does not start with \"1.24.2-\""
+    ))
+    .unwrap();
+    assert!(
+        bad_version.contains("version text or exported functions do not match")
+            && !bad_version.contains(&format!("{ACCEPT_THUNK_FLAG} {digest}")),
+        "{bad_version}"
+    );
+    let scal = unknown_library(&format!("unverified libscal.so build (SHA-256 {digest})")).unwrap();
     assert!(scal.contains(&digest) && scal.contains("another release"), "{scal}");
     assert_eq!(unknown_library("libscal.so: cannot open shared object file"), None);
+}
+
+#[test]
+fn accepted_thunk_digests_are_validated_and_merged() {
+    let a = "0123456789abcdef".repeat(4);
+    let b = "fedcba9876543210".repeat(4);
+    assert_eq!(parse_thunk_digests(&[], None).unwrap(), Vec::<String>::new());
+    assert_eq!(parse_thunk_digests(&[], Some(OsStr::new(""))).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        parse_thunk_digests(&[a.clone(), format!("{b},{a}")], Some(OsStr::new(&b))).unwrap(),
+        vec![a.clone(), b.clone()]
+    );
+    for bad in ["", "short", &"0123456789ABCDEF".repeat(4), &format!("{a},"), &format!(",{a}"), &format!("{a}0")] {
+        assert!(parse_thunk_digests(&[bad.to_string()], None).is_err(), "CLI should reject {bad:?}");
+    }
+    for bad in ["short", &"0123456789ABCDEF".repeat(4), &format!("{a},")] {
+        assert!(parse_thunk_digests(&[], Some(OsStr::new(bad))).is_err(), "env should reject {bad:?}");
+    }
 }
 
 const ROLE: &str = "GAUDIUM_TEST_OWN_CARD";
 
 /// This test program again as `role`, with the card `file` stands for and `vars`, and nothing else in its environment.
-fn start(role: &str, file: &Path, vars: &[(&str, &str)]) -> std::process::Child {
+fn start(role: &str, file: &Path, vars: &[(&str, &str)]) -> Child {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "own_card::tests::one_process_at_a_time_has_the_card", "--nocapture"]).env_clear();
     cmd.env(ROLE, role).env(probe::CARD_CONTROL_ENV, format!("scan:{}", file.display())).env("TMPDIR", file.parent().unwrap());
     cmd.envs(vars.iter().copied()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
 }
 
-fn said(child: std::process::Child) -> String {
+fn said(child: Child) -> String {
     let out = child.wait_with_output().unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
 }

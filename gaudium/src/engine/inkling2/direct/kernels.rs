@@ -135,7 +135,7 @@ pub(crate) const DEFS: [TableKernel; 59] = [
         &[Input(Bf16), Input(F32), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 9, structural::<5>),
     def("ik_kvpreph_gaudi2.o", pin("f54338fd0fc870c0dd52cfa11673a4239ad434cbfe540436732de1afec69b4b8b4adc7006a62f86d2ede5c8cd5f7707a"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(I32), Output(Bf16), Output(Bf16)], 9, structural::<7>),
-    def("ik_softmaxh_gaudi2.o", pin("61418c7d411ea09fefc57ee9ad61728323d5c0b683a5abd8119541fb5e9f0e17766fdfbcf2a602fa75b26fd7097bb896"),
+    def("ik_softmaxh_gaudi2.o", pin("e37c950eb5fa99aecc007834c4ec7c85912ff67cb4bb660538f152f6c4f2a81b13752671495bb1656d1056eb852232cf"),
         &[Input(F32), Input(F32), Input(I32), Output(Bf16), Output(F32)], 8, structural::<3>),
     def("ik_combineh_gaudi2.o", pin("75545abd8caaf2f8eb9d9c258f6e601f5eb1fb4bb5bbfb7be5ea14908a2fa46382f563f034681d526dbd105d142ace21"),
         &[Input(F32), Input(F32), Input(Bf16), Input(Bf16), Output(Bf16)], 5, structural::<4>),
@@ -238,7 +238,7 @@ pub(crate) const DEFS: [TableKernel; 59] = [
 /// index space starts at the origin and runs on 1 to 24 cores. The launch checks each view's bytes
 /// against its element kind, and what each text addresses inside its views is fixed by the
 /// geometry [`lower`] checked when it picked the launch.
-// TODO(rusty-bends-overhaul): every byte a launch admitted here touches lies inside one of its
+// TODO(proof #1217): every byte a launch admitted here touches lies inside one of its
 // views, and no output view overlaps another operand.
 fn structural<const INPUTS: usize>(t: &[Tensor], _scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     // (an input may be the blocks that products of several heads stored)
@@ -287,7 +287,7 @@ pub(crate) struct Call {
 
 /// The dims a merge of parts `[channels of a product, rows of a head, heads and pages]` reads them with: those
 /// of the blocks alone that products of several heads store.
-// TODO(rusty-bends-overhaul): the view names every element such a product stores once, and no other.
+// TODO(proof #1217): the view names every element such a product stores once, and no other.
 pub(crate) fn parts(dims: &[u64]) -> Vec<u64> {
     let &[wide, rows, all] = dims else { return dims.to_vec() };
     let joint = wide / 128;
@@ -310,7 +310,7 @@ pub(crate) fn element(t: Ty) -> Result<Element, String> {
 
 /// The index space of `grid` (the glue's geometry; unused dimensions 1) split into at most 24
 /// boxes: the largest dimensions are divided first.
-// TODO(rusty-bends-overhaul): the boxes cover the grid exactly, number 1..=24, and every box is
+// TODO(proof #1217): the boxes cover the grid exactly, number 1..=24, and every box is
 // non-empty.
 pub(crate) fn split(grid: [u32; 5]) -> Result<IndexSpace, String> {
     if grid.contains(&0) {
@@ -378,7 +378,7 @@ pub(crate) fn flat(guid: &str, p: &[u32]) -> bool {
 
 /// The launch the glue makes of a graph node `guid` with these tensors and node parameters (the
 /// node's parameter bytes as little-endian words).
-// TODO(rusty-bends-overhaul): a node is lowered iff the glue instantiates it, to the same text,
+// TODO(proof #1217): a node is lowered iff the glue instantiates it, to the same text,
 // scalar words and index-space geometry.
 pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Result<Call, String> {
     use Ty::{Bf16 as B, Float as F, Fp16 as H, Int32 as I, Int8 as C, Uint8 as U};
@@ -436,7 +436,7 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
                 "inputs",
             )?;
             // The kernel walks runs of channels that stay inside one block of f and one of g.
-            // TODO(rusty-bends-overhaul): a run divides h, and it is h or divides the block and holds whole pairs of 128 channels.
+            // TODO(proof #1217): a run divides h, and it is h or divides the block and holds whole pairs of 128 channels.
             let (w, run) = (ins[2].d(0), if h % ins[2].d(0) == 0 { h.min(ins[2].d(0)) } else { h % ins[2].d(0) });
             want(run == h || h % run == 0 && w % run == 0 && run % 256 == 0, guid, "blocks of the gates")?;
             call(if f32g { K::MGateF } else { K::MGate }, p[..2].to_vec(), &[h / 128, t])
@@ -866,7 +866,7 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
 
 /// The launch that sums `parts` FP32 parts of `len` elements each (stacked `{len, parts}`) into
 /// BF16 `{len}`.
-// TODO(rusty-bends-overhaul): the launch reads exactly the parts and writes every output element once.
+// TODO(proof #1217): the launch reads exactly the parts and writes every output element once.
 pub(crate) fn sum(len: u64, parts: u64) -> Result<Call, String> {
     want(len > 0 && len % 128 == 0 && parts >= 1, "sum", "parts")?;
     Ok(Call { kernel: K::Sum, scalars: vec![u32of(parts, "parts")?], space: split(grid(&[len / 128])?)? })

@@ -1,4 +1,4 @@
-//! The slot decisions of `gaudium_base::verified`: how many prefix slots a plan is granted, the life of a slot
+//! The slot decisions of `gaudium_base::decisions`: how many prefix slots a plan is granted, the life of a slot
 //! that is filled, read and retired, and the pool of decoder slots.
 #![dialect(Rust)]
 use super::{num, product, sum, Num};
@@ -20,8 +20,11 @@ pub(crate) fn grant(asked: u64, slot_bytes: u64, planned: u64, usable: u64) -> u
 
 /// `pc_grant_checked`: all of the slots if they fit beside what is planned, else none of them.
 pub(crate) fn grant_checked(slots: u64, slot_bytes: u64, planned: u64, usable: u64) -> Option<u64>
+    ensures representable { (r : ℕ) → result ≡ Some r → planned + slots * slot_bytes ≤ 18446744073709551615 }
     ensures all_or_none { (r : ℕ) → result ≡ Some r → (r ≡ slots) ⊎ (r ≡ 0) }
     ensures beside { (r : ℕ) → result ≡ Some r → 0 < r → planned + r * slot_bytes ≤ usable }
+    ensures all_that_fit { planned + slots * slot_bytes ≤ usable → usable ≤ 18446744073709551615 → result ≡ Some slots }
+    ensures none { result ≡ None → 18446744073709551615 < planned + slots * slot_bytes }
 {
     let Some(bytes) = product(slots, slot_bytes) else { return None };
     let Some(total) = sum(planned, bytes) else { return None };
@@ -94,6 +97,8 @@ pub(crate) fn slot_access(state: u8) -> u8
     ensures reads { result ≡ 1 → (state ≡ 3) ⊎ (state ≡ 4) ⊎ (state ≡ 5) }
     ensures writes { result ≡ 2 → state ≡ 1 }
     ensures one { result ≤ 2 }
+    ensures each_read { ((state ≡ 3) ⊎ (state ≡ 4) ⊎ (state ≡ 5)) → result ≡ 1 }
+    ensures each_write { state ≡ 1 → result ≡ 2 }
 {
     match state {
         READY | RETIRING | RETIRING_EPOCH => READ,
@@ -111,13 +116,63 @@ pub struct Pool {
     free: u64,
 }
 
+/// `vdec_slot_init`: a pool of `cap` slots, all of them free.
+pub(crate) fn pool_init(cap: u64) -> Pool
+    ensures made { result.ok ≡ true }
+    ensures none_taken { result.allocated ≡ 0 }
+    ensures all_free { result.free ≡ cap }
+{
+    Pool { ok: true, allocated: 0, free: cap }
+}
+
+/// `vdec_slot_allocated`: the slots that are taken.
+pub(crate) fn pool_allocated(allocated: u64, _free: u64) -> u64
+    ensures same { result ≡ allocated }
+{
+    allocated
+}
+
+/// `vdec_slot_free`: the slots that are free.
+pub(crate) fn pool_free(_allocated: u64, free: u64) -> u64
+    ensures same { result ≡ free }
+{
+    free
+}
+
+/// `vdec_slot_total`: all slots of a pool, or none for counts that no pool reaches from `pool_init`.
+pub(crate) fn pool_total(allocated: u64, free: u64) -> Option<u64>
+    ensures exact { (n : ℕ) → result ≡ Some n → n ≡ allocated + free }
+    ensures none { result ≡ None → 18446744073709551615 < allocated + free }
+    ensures whenever_it_fits { allocated + free ≤ 18446744073709551615 → result ≡ Some (allocated + free) }
+{
+    sum(allocated, free)
+}
+
+/// `vdec_slot_can_acquire`: whether `req` slots are free.
+pub(crate) fn pool_can_acquire(_allocated: u64, free: u64, req: u64) -> bool
+    ensures only_free_ones { result ≡ true → req ≤ free }
+    ensures whenever_free { req ≤ free → result ≡ true }
+{
+    req <= free
+}
+
+/// `vdec_slot_can_release`: whether `rel` slots are taken.
+pub(crate) fn pool_can_release(allocated: u64, _free: u64, rel: u64) -> bool
+    ensures only_taken_ones { result ≡ true → rel ≤ allocated }
+    ensures whenever_taken { rel ≤ allocated → result ≡ true }
+{
+    rel <= allocated
+}
+
 /// `vdec_slot_acquire`: `req` slots taken from the free ones, or the pool as it was if it has fewer.
 pub(crate) fn pool_acquire(allocated: u64, free: u64, req: u64) -> Pool
     ensures kept { result.ok ≡ true → result.allocated + result.free ≡ allocated + free }
     ensures taken { result.ok ≡ true → req ≤ free → (result.allocated ≡ allocated + req) × (result.free + req ≡ free) }
     ensures refused { result.ok ≡ true → free < req → (result.allocated ≡ allocated) × (result.free ≡ free) }
+    ensures whenever_the_pool_fits { allocated + free ≤ 18446744073709551615 → result.ok ≡ true }
+    ensures none { result.ok ≡ false → (req ≤ free) × (18446744073709551615 < allocated + req) }
 {
-    if req > free {
+    if !pool_can_acquire(allocated, free, req) {
         return Pool { ok: true, allocated, free };
     }
     match sum(allocated, req) {
@@ -131,8 +186,10 @@ pub(crate) fn pool_release(allocated: u64, free: u64, rel: u64) -> Pool
     ensures kept { result.ok ≡ true → result.allocated + result.free ≡ allocated + free }
     ensures given { result.ok ≡ true → rel ≤ allocated → (result.allocated + rel ≡ allocated) × (result.free ≡ free + rel) }
     ensures refused { result.ok ≡ true → allocated < rel → (result.allocated ≡ allocated) × (result.free ≡ free) }
+    ensures whenever_the_pool_fits { allocated + free ≤ 18446744073709551615 → result.ok ≡ true }
+    ensures none { result.ok ≡ false → (rel ≤ allocated) × (18446744073709551615 < free + rel) }
 {
-    if rel > allocated {
+    if !pool_can_release(allocated, free, rel) {
         return Pool { ok: true, allocated, free };
     }
     match sum(free, rel) {
@@ -159,6 +216,36 @@ pub extern "C" fn gr_safety_slot_step(state: u8, epoch: u64, op: u8, arg: u64) -
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_safety_slot_access(state: u8) -> u8 {
     slot_access(state)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_pool_init(cap: u64) -> Pool {
+    pool_init(cap)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_pool_allocated(allocated: u64, free: u64) -> u64 {
+    pool_allocated(allocated, free)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_pool_free(allocated: u64, free: u64) -> u64 {
+    pool_free(allocated, free)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_pool_total(allocated: u64, free: u64) -> Num {
+    num(pool_total(allocated, free))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_pool_can_acquire(allocated: u64, free: u64, req: u64) -> bool {
+    pool_can_acquire(allocated, free, req)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_pool_can_release(allocated: u64, free: u64, rel: u64) -> bool {
+    pool_can_release(allocated, free, rel)
 }
 
 #[unsafe(no_mangle)]

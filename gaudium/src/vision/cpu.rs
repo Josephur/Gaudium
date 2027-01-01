@@ -61,7 +61,7 @@ unsafe extern "C" {
 
 /// The answer for a processor, from its CPUID registers (`cpuid(leaf, part)` gives EAX, EBX, ECX
 /// and EDX) and its XCR0: the rule of the standard library.
-// TODO(rusty-bends-overhaul): `xcr0` is read only after leaf 1 has reported XSAVE and OSXSAVE, and the
+// TODO(proof #1217): `xcr0` is read only after leaf 1 has reported XSAVE and OSXSAVE, and the
 // answer holds AVX2 only if XCR0 keeps the XMM and YMM state and leaf 7 exists and reports AVX2.
 #[cfg(any(
     all(test, target_arch = "x86_64"),

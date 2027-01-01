@@ -2,7 +2,7 @@
 //! saved prompts and packed weights. It notices weights changed in place, by their file time.
 //! (The learning files of DFusion bind a checkpoint by [`crate::dfusion`]'s own digest, which has
 //! no file times and must stay as it is.)
-use crate::{safetensors::indexed_shards, synapse::recipe_cache::Sha256};
+use crate::{safetensors::indexed_shards, sha256::Sha256};
 use std::{
     fs::{self, File, Metadata},
     io::{Error, Read, Result, Seek, SeekFrom},
@@ -22,10 +22,53 @@ const INDEX: &str = "model.safetensors.index.json";
 /// time in nanoseconds count, and its text or, of a shard, the header and three samples.
 ///
 /// Not noticed: bytes changed between the samples by a writer that sets the old file time again.
-// TODO(rusty-bends-overhaul): two folders with equal digests have equal names, lengths, file times,
+// TODO(proof #1217): two folders with equal digests have equal names, lengths, file times,
 // headers and samples of every weight file a load opens.
 pub(crate) fn hash_checkpoint(h: &mut Sha256, dir: &Path) -> Result<()> {
+    if crate::gguf::looks_like_gguf(dir) {
+        return hash_gguf(h, dir);
+    }
     hash_checkpoint_files(h, dir, "config.json", INDEX)
+}
+
+/// Adds a GGUF checkpoint (single file or split shards) to `h`: every shard's name, length,
+/// modification time, full header up to `data_start` (bounded by `MAX_TEXT`), and three samples
+/// of its tensor data section.
+fn hash_gguf(h: &mut Sha256, path: &Path) -> Result<()> {
+    let g = crate::gguf::Gguf::open(path).map_err(|e| at(path, e))?;
+    h.update_str("gguf-checkpoint-v1");
+    h.update_u64(g.files.len() as u64);
+    let mut buf = vec![0; SAMPLE];
+    for shard in &g.files {
+        let name = shard
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut f = File::open(&shard.path).map_err(|e| at(&shard.path, e))?;
+        let meta = f.metadata().map_err(|e| at(&shard.path, e))?;
+        let len = meta.len();
+        h.update_str(&name);
+        h.update_u64(len);
+        hash_time(h, &meta)?;
+        let header = shard.data_start.min(len).min(MAX_TEXT);
+        h.update_u64(header);
+        hash_run(h, &mut f, &mut buf, header)?;
+        let start = shard.data_start.min(len);
+        let weights = len - start;
+        let sample = SAMPLE as u64;
+        if weights <= 3 * sample {
+            f.seek(SeekFrom::Start(start))?;
+            hash_run(h, &mut f, &mut buf, weights)?;
+        } else {
+            for from in [start, start + (weights - sample) / 2, len - sample] {
+                f.seek(SeekFrom::Start(from))?;
+                h.update_u64(from);
+                hash_run(h, &mut f, &mut buf, sample)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Use the same config and shard manifest as the loader, including consolidated checkpoints.
@@ -80,6 +123,21 @@ fn shards_beside(dir: &Path, named: &[String]) -> Result<Vec<String>> {
 /// The files of the checkpoint in `dir` that [`hash_checkpoint`] takes, for a person: a line each with the
 /// length, the modification time and the name.
 pub(crate) fn describe(dir: &Path) -> Result<String> {
+    if crate::gguf::looks_like_gguf(dir) {
+        let g = crate::gguf::Gguf::open(dir).map_err(|e| at(dir, e))?;
+        let mut out = String::new();
+        for shard in &g.files {
+            let m = fs::metadata(&shard.path).map_err(|e| at(&shard.path, e))?;
+            let secs = m.modified()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let name = shard
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| shard.path.display().to_string());
+            out.push_str(&format!("{:>14}  {}  {name}\n", m.len(), crate::server::rfc3339(secs)));
+        }
+        return Ok(out);
+    }
     let index = dir.join(INDEX);
     let (mut names, mut named) = (vec!["config.json".to_owned()], Vec::new());
     if let Ok(f) = File::open(&index) {

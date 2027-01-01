@@ -40,9 +40,9 @@ const LOOK_BACK: u64 = 8192;
 
 /// Whether a load of `m` keeps BF16 keys and FP8 values: with FP8 weights, unless BF16 values are
 /// asked for, where the attention has kernels for its heads.
-// TODO(rusty-bends-overhaul): true exactly when the layout of the load has `Numbers::Values8`.
+// TODO(proof #1217): true exactly when the layout of the load has `Numbers::Values8`.
 pub(crate) fn fp8_values(m: &ModelSpec) -> bool {
-    use crate::{model_spec::ModelFamily, verified::KvDtype};
+    use crate::{model_spec::ModelFamily, decisions::KvDtype};
     matches!(m.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe)
         && m.fp8_weights
         && !m.bf16_values
@@ -97,7 +97,7 @@ fn drafter_graphs(s: &ModelSpec, dc: &Drafter, ctx: u64) -> Vec<(u32, GraphBuild
     build_graphs(s, ctx, Some(dc))
 }
 
-// TODO(rusty-bends-overhaul): a seed program set is the DSpine target with
+// TODO(proof #1217): a seed program set is the DSpine target with
 // every drafter node, weight and cache removed, and nothing else changed.
 /// The programs of a DFusion seed verifier. The host supplies each chain,
 /// so the decode, verify and prompt graphs are the target's alone. Both
@@ -120,20 +120,20 @@ fn deep_rows(layer: usize) -> String {
     format!("deep{layer}")
 }
 
-// TODO(rusty-bends-overhaul): the graphs never depend on the K/V precision: the layout sizes FP8
+// TODO(proof #1217): the graphs never depend on the K/V precision: the layout sizes FP8
 // caches and the lowering stores and reads them.
 fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>) -> Vec<(u32, GraphBuilder)> {
     let s = &emitted(s);
     // Select the replay nodes by their registered kind. Each ELF is
     // authenticated separately against the Direct catalog before use.
     let hs = [(spec::replay::GDNR_ELF.to_string(), String::new())];
-    let mut graphs = vec![(1, super::build_decode_step_graph_ir(s, ctx, 1, &hs))];
+    let mut graphs = vec![(1, super::build_decode_step_graph(s, ctx, 1, &hs))];
     for w in [8, 16] {
         // (every verify width runs in the 16 slots of the convolution's rows)
         let g = match dc {
             Some(d) if w > d.rows() => continue,
             Some(d) => d.step(s, ctx, w.into(), 16, &hs),
-            None => spec::build_spec_step_graph_ir(s, ctx, 1, w.into(), 16, None, &hs),
+            None => spec::build_spec_step_graph(s, ctx, 1, w.into(), 16, None, &hs),
         };
         graphs.push((w, g));
     }
@@ -154,7 +154,7 @@ fn emitted(s: &ModelSpec) -> ModelSpec {
     let recurs = s.n_full_attention_layers() < s.n_layers as usize;
     // (two slots: a step with drafts may be taken back into the chunk before the one it ends in)
     let chunk_slots = if recurs { 2 } else { 0 };
-    ModelSpec { kv_dtype: crate::verified::KvDtype::KvBf16, moe_routed: moe, direct_experts: moe, chunk_slots, ..s.clone() }
+    ModelSpec { kv_dtype: crate::decisions::KvDtype::KvBf16, moe_routed: moe, direct_experts: moe, chunk_slots, ..s.clone() }
 }
 
 fn prompt_tile(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>, rows: u64) -> GraphBuilder {
@@ -211,9 +211,10 @@ mod rotate;
 pub(crate) use runtime::rapid;
 mod runtime;
 mod sides;
+pub(crate) const LANE_KEPT: u64 = batch::KEPT;
 pub(crate) use engine::serving_lanes;
 pub use engine::{load, seed_width, serving_bytes};
-pub(crate) use engine::{admit_load, admitted_formats, qualify as qualify_target, with_values};
+pub(crate) use engine::{admit_load, admitted_formats, qualify as qualify_target};
 #[cfg(test)]
 pub(crate) use engine::loaded_spec_info_for_test;
 use engine::{Ask, Event, Load, Prepared, Request};

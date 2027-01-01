@@ -1,12 +1,13 @@
 // The message box: text, attachments (button, paste, drop), microphone recording (models with audio input), thinking / effort /
 // method, send and stop, and the context ring around the send button (docs/ui.md 10).
 import { html, cx } from './h.js';
-import { useState, useRef, useEffect } from 'preact/hooks';
+import { useState, useRef, useEffect, useLayoutEffect } from 'preact/hooks';
 import { Icon } from './icons.js';
 import { Attachment } from './message.js';
 import { readAttachment, textAttachment, VIDEO_TYPES } from '../lib/attachments.js';
 import { methodInfo, greedyOnly, fmtInt } from '../lib/stats.js';
 import { methodPickLabel } from '../lib/methods.js';
+import { DraftPick } from './drafts.js';
 import { userContent } from '../lib/tree.js';
 import { ringLevel, ringFrac, ringLabel, estimateText, estimateImage, estimateVideo } from '../lib/context.js';
 import { estimateAudio, fmtDuration, recordUnavailable, startRecording, recordingToClip, audioMaxS, SILENT_DB } from '../lib/audio.js';
@@ -109,7 +110,7 @@ function CtxPanel({ ring, used, draft, onCompact, onSettings, onClose }) {
   </div>`;
 }
 
-export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName, engineStatus, steer, onToggleSteer }) {
+export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName, engineStatus, steer, onToggleSteer, drafts, onDrafts, thinkingWhy, onFiles, changed = [], openReplies }) {
   const [text, setText] = useState(() => { try { return sessionStorage.getItem('gaudium-ui.draft.' + draftKey) || ''; } catch { return ''; } });
   const [atts, setAtts] = useState([]);
   const [drag, setDrag] = useState(false);
@@ -143,6 +144,7 @@ export function Composer({ settings, defaultMethodName, setSetting, busy, onSend
   useEffect(() => { if (ta.current) ta.current.focus(); }, [focusKey]);
   useEffect(() => { try { const d = sessionStorage.getItem('gaudium-ui.draft.' + draftKey); setText(d || ''); } catch { setText(''); } setAtts([]); }, [draftKey]);
   useEffect(size, [text]);
+  useLayoutEffect(() => { if (onFiles) onFiles(atts.length); }, [atts]);
   useEffect(() => { if (docked) size(); }, [docked]);
   const saveDraft = (t) => { try { sessionStorage.setItem('gaudium-ui.draft.' + draftKey, t); } catch { /* no storage */ } };
   const add = async (files) => {
@@ -188,7 +190,7 @@ export function Composer({ settings, defaultMethodName, setSetting, busy, onSend
           onChange=${(e) => { add([...e.target.files]); e.target.value = ''; }} />
         <button class="icon-btn" title=${`Attach ${[vision && 'images', vision && video && 'videos or animations', audio && 'audio clips', 'text files or PDFs'].filter(Boolean).join(', ')}`} onClick=${() => file.current.click()}><${Icon} name="clip" /></button>
         ${audio ? html`<${Recorder} onClip=${(a) => setAtts((x) => [...x, a])} notify=${notify} />` : null}
-        <button class=${cx('chip', thinkOn && 'on')} title="Thinking: the model reasons before it answers" aria-pressed=${thinkOn} onClick=${() => setSetting('thinking', thinkOn ? 'off' : 'on')}><${Icon} name="brain" />${thinkOn ? 'Thinking' : 'No thinking'}</button>
+        <button class=${cx('chip', thinkOn && 'on')} title=${thinkingWhy || 'Thinking: the model reasons before it answers'} aria-pressed=${thinkOn} disabled=${!!thinkingWhy} onClick=${() => setSetting('thinking', thinkOn ? 'off' : 'on')}><${Icon} name="brain" />${thinkOn ? 'Thinking' : 'No thinking'}</button>
         ${steer && steer.shown ? html`<button id="steer-toggle" type="button" class=${cx('chip steer-chip', steer.on && 'on')} role="switch" aria-checked=${steer.on}
           disabled=${steer.disabled}
           title=${steer.disabled ? `Steering unavailable: ${steer.reason}` : `Steering for this chat (${steer.on ? 'on' : 'off'}; ${steer.control.mode === 'manual' ? `manual α=${steer.control.alpha.toFixed(2)}` : 'auto'}). Mode and strength are in the Dimmer card.`}
@@ -204,9 +206,12 @@ export function Composer({ settings, defaultMethodName, setSetting, busy, onSend
             ${methods.map((m) => html`<option value=${m}>${methodPickLabel(m)}${greedyOnly(m, greedyOnlyList) ? ' · greedy' : ''}</option>`)}
           </select></label>`
           : methods.length === 1 || defaultMethodName ? html`<span class="badge" title="The only speculative method this model's engine runs">${methodInfo(methods[0] || defaultMethodName).label}</span>` : null}
+        ${drafts && drafts.range && drafts.range.max ? html`<label class="select-chip" title=${drafts.why || 'Draft tokens: how many tokens the drafter guesses ahead in a step. The reply is the same at every number, only the speed changes.'}><span class="sr">Draft tokens</span>
+          <${DraftPick} plan=${drafts} onPick=${onDrafts} prefix="drafts: " /></label>` : null}
         ${methodPlan ? html`<span class="greedy-chip" title=${methodPlan.kind === 'greedy'
           ? `${methodInfo(methodPlan.method).label} is greedy-only: these requests run it at temperature 0 (greedy). Set a positive temperature to use the engine’s sampled method.`
           : `${methodInfo(methodPlan.method).label} is greedy-only and the temperature is set to ${settings.temperature}: these requests sample with ${methodInfo(methodPlan.used).label} instead. Clear the temperature (or set 0) to run ${methodInfo(methodPlan.method).label}.`}>${methodPlan.kind === 'greedy' ? 'greedy' : `sampled: ${methodInfo(methodPlan.used).label}`}</span>` : null}
+        ${changed.length ? html`<button type="button" class="chip changed-chip" title=${`Not at the default: ${changed.map((o) => (o.kind ? o.label : `${o.label} ${o.choices ? o.choices.find(([v]) => v === settings[o.key])?.[1].toLowerCase() : settings[o.key]}`)).join(', ')}. Click to see or reset them.`} onClick=${openReplies}><${Icon} name="sliders" />${changed.length} changed</button>` : null}
         ${engineStatus ? html`<span class=${cx('engine-chip', engineStatus.phase === 'failed' && 'bad')} role="status" title="The engine's state (Engine & Model has the details)">${engineStatus.phase !== 'failed' && engineStatus.phase !== 'parked' ? html`<span class="dot warn pulse"></span>` : null}${engineStatus.chip}</span>` : null}
         ${toolCount ? html`<span class="badge" title="Tools offered to the model"><${Icon} name="tool" />${toolCount}</span>` : null}
         <span class="grow"></span>

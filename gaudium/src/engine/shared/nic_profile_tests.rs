@@ -1,3 +1,5 @@
+//! Tests of the private firmware folder and of the checks before it is used.
+
 use super::*;
 use crate::engine::insight::direct::profile::WORDS;
 use g2cf_exec::firmware::{Layout, NicDiscovery, Source};
@@ -36,6 +38,8 @@ fn a_plain_copy_holds_the_images_and_the_wide_patch_its_worker_is_started_on() -
     std::os::unix::fs::symlink("mme.bin", images.join("b.bin"))?;
     let patch = g2cf_exec::runtime::dag_override(MmeImage::Reports, true);
     assert_ne!(patch, g2cf_exec::runtime::dag_override(MmeImage::Reports, false));
+    let sram_b_patch = g2cf_exec::runtime::dag_override(MmeImage::SramB, true);
+    assert_ne!(sram_b_patch, g2cf_exec::runtime::dag_override(MmeImage::SramB, false));
     let copy = Wide::plain(&images, patch)?;
     let root = copy.root().to_path_buf();
     assert_eq!(std::fs::read(root.join(WIDE_PATCH))?, patch);
@@ -45,7 +49,7 @@ fn a_plain_copy_holds_the_images_and_the_wide_patch_its_worker_is_started_on() -
     }
     assert_eq!(std::fs::read_link(root.join("images/a.bin"))?, stock.join("a.bin"));
     // The worker started on the copy finds the 96 MiB more by the two names it is given.
-    let mut cmd = std::process::Command::new("worker");
+    let mut cmd = gaudium_base::process::Command::new("worker");
     wide_environment(&mut cmd, &root);
     let named = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v).map(PathBuf::from);
     let (config, bin) = (named("SCAL_CFG_OVERRIDE_PATH"), named("HABANA_SCAL_BIN_PATH"));
@@ -168,7 +172,10 @@ fn a_nic_profile_does_not_relax_the_mme_gate() {
             check_reader(reader, MmeImage::Reports).is_ok(),
             reader != Reader::Compact
         );
-        assert!(check_reader(reader, MmeImage::SramB).is_err());
+        assert_eq!(
+            check_reader(reader, MmeImage::SramB).is_ok(),
+            reader != Reader::Compact
+        );
     }
 }
 

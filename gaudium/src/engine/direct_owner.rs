@@ -26,7 +26,7 @@ pub(super) trait OwnerLink {
 /// and the caches the parent planned HBM for, the FP8 table and caches it uses, and the recipe cache.
 /// `kv`: the K/V format of the load ([`super::kv_word`]). The worker starts with a cleared environment, so a file the parent's environment names crosses as
 /// a setting.
-// TODO(rusty-bends-overhaul): the worker loads exactly the weight and K/V formats its parent planned.
+// TODO(proof #1217): the worker loads exactly the weight and K/V formats its parent planned.
 pub(super) fn send_weight_files(
     w: &mut impl OwnerLink,
     cfg: &EngineConfig,
@@ -54,6 +54,9 @@ pub(super) fn send_weight_files(
             w.put_path(p)?
         }
     }
+    // The owner gets the requested head independently of trunk and KV.
+    w.put_flag(cfg.lm_head.is_fp8())?;
+    w.put_flag(cfg.lm_head == super::lm_head::LmHeadPrecision::Fp8Amax)?;
     w.put_flag(cfg.no_cache)?;
     w.put_flag(kv & 1 != 0)?;
     w.put_flag(kv & 2 != 0)
@@ -71,6 +74,13 @@ pub(super) fn recv_weight_files(w: &mut impl OwnerLink, cfg: &mut EngineConfig) 
     for slot in [&mut cfg.fp8_act, &mut cfg.fp8_cache, &mut cfg.cache_dir] {
         *slot = if w.get_flag()? { Some(w.get_path()?) } else { None };
     }
+    use super::lm_head::LmHeadPrecision;
+    cfg.lm_head = match (w.get_flag()?, w.get_flag()?) {
+        (false, false) => LmHeadPrecision::Bf16,
+        (true, false) => LmHeadPrecision::Fp8,
+        (true, true) => LmHeadPrecision::Fp8Amax,
+        (false, true) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid worker output format")),
+    };
     cfg.no_cache = w.get_flag()?;
     let kv = u64::from(w.get_flag()?) + 2 * u64::from(w.get_flag()?);
     (cfg.kv_dtype, cfg.kv_fp8_values) = crate::core::kv_cache::of_word(kv)
@@ -93,7 +103,7 @@ pub(super) fn finish_command(
 
 /// The configuration of a stock session of `bytes`, for the open that follows it. Every stock
 /// owner gets its configuration here, so none opens before the last owner's memory is back.
-// TODO(rusty-bends-overhaul): a configuration is returned only after check_free passed for
+// TODO(proof #1217): a configuration is returned only after check_free passed for
 // everything stock_total charges.
 pub(super) fn stock_config(bytes: u64) -> Result<DagConfig, String> {
     stock_config_with(bytes, 0)
@@ -123,7 +133,7 @@ pub(crate) fn holds_more_commands(total: u64, card: Option<u64>) -> bool {
 /// The bytes for commands beyond the common ones that a load of one lane whose finished plan is `total`
 /// bytes takes: [`CommandArea::WIDE`] where its programs need them (`short`) and the card holds that plan
 /// with them, so nothing else of the load gives way, and none otherwise.
-// TODO(rusty-bends-overhaul): a load that fits without the larger area is never refused, nor made
+// TODO(proof #1217): a load that fits without the larger area is never refused, nor made
 // smaller, for it.
 pub(crate) fn more_commands(short: bool, total: u64, card: Option<u64>) -> u64 {
     let plan = || match CommandArea::chosen() {
@@ -154,7 +164,7 @@ pub(crate) fn widen(cmd: &mut Command, root: &Path, routed: bool) -> Result<supe
 
 /// The bytes for commands beyond the common ones on the profile this worker was started on: what its
 /// parent planned, read from the patch the session opens on.
-// TODO(rusty-bends-overhaul): the parent that started this worker planned the same bytes.
+// TODO(proof #1217): the parent that started this worker planned the same bytes.
 pub(crate) fn own_more_commands(routed: bool) -> Result<u64, String> {
     let Some(root) = staged_profile().filter(|p| super::shared::nic_profile::holds_nic(p)) else { return Ok(0) };
     let wide = if routed { super::shared::nic_profile::is_wide(&root) } else { super::insight::direct::stock::is_wide(&root) };
@@ -174,7 +184,7 @@ pub(crate) const WIDE_PATCH: &str = "config-wide.json";
 /// step's programs name the buffers of its lanes, so several lanes need room for many. None for one
 /// lane, or where `GAUDIUM_DIRECT_ROUTED_PROFILE` names no profile, or one with neither the NIC image
 /// ([`routed_environment`] makes its wide copy) nor [`WIDE_PATCH`].
-// TODO(rusty-bends-overhaul): the parent that starts a worker and the worker see the same profile, so
+// TODO(proof #1217): the parent that starts a worker and the worker see the same profile, so
 // both count the same bytes.
 pub(crate) fn wide_commands(lanes: usize) -> u64 {
     if widens(lanes, std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new)) { CommandArea::WIDE } else { 0 }
@@ -184,7 +194,7 @@ pub(crate) fn wide_commands(lanes: usize) -> u64 {
 /// its `SCAL_CFG_OVERRIDE_PATH` and `HABANA_SCAL_BIN_PATH`: all of them where the patch is a [`WIDE_PATCH`] beside
 /// its images, none otherwise. For a stage that opens its card on the server's own profile, not on a
 /// worker's. The SDK compares the patch with its own before the card opens.
-// TODO(rusty-bends-overhaul): no bytes without both names, for another patch or for the images of another profile.
+// TODO(proof #1217): no bytes without both names, for another patch or for the images of another profile.
 pub(crate) fn wide_commands_of(config: Option<&Path>, images: Option<&Path>) -> u64 {
     match (config, images) {
         (Some(config), Some(images)) if own_wide(config, images) => CommandArea::WIDE,
@@ -204,7 +214,7 @@ thread_local! {
 /// The rule every family can use is [`CommandArea::choose`]: a load takes the 96 MiB more for
 /// commands on each card where they can be had and its plan with them fits, and is planned as
 /// before otherwise, so no context or user that fits without them is lost.
-// TODO(rusty-bends-overhaul): a load is planned with the wide area only if a plan with it was
+// TODO(proof #1217): a load is planned with the wide area only if a plan with it was
 // made; the choice of one load never reaches another thread or outlives its guard.
 #[must_use = "the choice ends when this is dropped"]
 pub(crate) struct CommandArea {
@@ -242,7 +252,7 @@ impl CommandArea {
         Self::choose_for_lanes(available, 1, plan)
     }
 
-    // TODO(rusty-bends-overhaul): the lane count and command bytes follow the same scope through fallback.
+    // TODO(proof #1217): the lane count and command bytes follow the same scope through fallback.
     pub(crate) fn choose_for_lanes<T>(
         available: bool, lanes: usize, plan: impl Fn() -> Result<T, String>,
     ) -> Result<(Self, T), String> {
@@ -297,6 +307,21 @@ fn a_load_takes_the_wide_command_area_only_where_its_plan_with_it_fits() {
     assert_eq!(std::thread::spawn(CommandArea::chosen).join().unwrap(), None);
 }
 
+/// Which SCAL profile a spawned multi-card worker process starts on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WorkerProfile<'a> {
+    /// Existing shared worker profile resolution (`GAUDIUM_DIRECT_ROUTED_PROFILE`, staged Reports,
+    /// or `GAUDIUM_DIRECT_STOCK_CONFIG`).
+    #[default]
+    Default,
+    /// Eligible four-card Flash route on an inherited `SramB` profile without a wide copy
+    /// (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, common-area HBM fallback, or an inherited wide patch):
+    /// preserve the parent's `SramB` environment instead of applying `GAUDIUM_DIRECT_STOCK_CONFIG`.
+    InheritedSramB,
+    /// Private copy of the staged profile with [`WIDE_PATCH`] (`224 MiB` command pool).
+    Wide(&'a Path),
+}
+
 /// The switch of the wide command area of a NemoChonk load: `0` keeps the engine from choosing
 /// it. Unset, the engine chooses ([`nemo_area`]).
 pub(crate) const NEMO_WIDE: &str = "GAUDIUM_NEMO_WIDE_COMMANDS";
@@ -307,12 +332,20 @@ pub(crate) const NEMO_WIDE: &str = "GAUDIUM_NEMO_WIDE_COMMANDS";
 pub(crate) enum NemoArea {
     /// The workers inherit this process's profile, so its own names say it all.
     Inherited,
+    /// Eligible four-card load on an inherited `SramB` profile keeping the parent's environment
+    /// without a wide copy (`GAUDIUM_NEMO_WIDE_COMMANDS=0` or an inherited wide patch).
+    InheritedSramB,
     /// The workers start on a profile with the common area, whatever this process itself runs on.
     Common,
     /// The workers can start on a copy of this profile with the wide area
     /// ([`super::qwen4::direct::nic_profile::Wide::of_reports`]), if the plan with it fits
-    /// ([`CommandArea::choose`]).
-    Offered(PathBuf),
+    /// ([`CommandArea::choose`]); `sram_b` records whether common-area fallback preserves an
+    /// inherited `SramB` profile against `GAUDIUM_DIRECT_STOCK_CONFIG`.
+    Offered { root: PathBuf, sram_b: bool },
+}
+
+const fn accepts_sram_b_staged(cards: usize, lanes: usize) -> bool {
+    cards == 4 && lanes > 0
 }
 
 /// [`NemoArea`] of a load of `lanes` lanes on `cards` cards, with (`reader`) or without a reader
@@ -320,10 +353,10 @@ pub(crate) enum NemoArea {
 /// (`measured`) or others. No file is touched.
 ///
 /// The engine offers the wide area where the switch is unset, one card serves one to four lanes
-/// in the formats measured for that layout,
+/// or four cards serve one or more lanes in the formats measured for that layout,
 /// no reader runs, and the workers start on a staged profile: the one named for them, else this process's own with the
-/// Reports image. A process on a wide patch of its own keeps it for its workers as before.
-// TODO(rusty-bends-overhaul): a worker that is started on a named profile is never planned with
+/// Reports image (or SramB on four cards). A process on a wide patch of its own keeps it for its workers as before.
+// TODO(proof #1217): a worker that is started on a named profile is never planned with
 // the pages of another one; the wide area is offered only with the profile its copy is made of.
 pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool) -> Result<NemoArea, String> {
     let [config, images] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"].map(|name| std::env::var_os(name).map(PathBuf::from));
@@ -332,6 +365,12 @@ pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool
         std::env::var_os(ROUTED_PROFILE).map(PathBuf::from),
         wide_commands_of(config.as_deref(), images.as_deref()) > 0,
         || staged_profile().filter(|_| g2cf_exec::runtime::dag_report_preflight().is_ok()),
+        || {
+            let own_root = config.as_deref().zip(images.as_deref()).and_then(|(c, i)| {
+                c.parent().filter(|r| r.is_absolute() && c == r.join(WIDE_PATCH) && i == r.join("images")).map(Path::to_path_buf)
+            });
+            staged_profile().or(own_root).filter(|_| g2cf_exec::runtime::dag_sram_b_preflight().is_ok())
+        },
         reader,
         cards,
         lanes,
@@ -340,33 +379,49 @@ pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool
 }
 
 /// [`nemo_area`] by the switch, the profile named for the workers, whether this process is on a
-/// wide patch of its own (`own`), the Reports profile it was started on (`staged`), the reader,
-/// the cards, the lanes and the formats.
-// TODO(rusty-bends-overhaul): unset, the switch offers the wide area to no load with a reader,
-// multiple cards, more than four lanes or unmeasured formats.
+/// wide patch of its own (`own`), the G2R1 Reports (`reports`) or SramB (`sram_b`) profile it was
+/// started on, the reader, the cards, the lanes and the formats.
+// TODO(proof #1217): unset, the switch offers the wide area to no load with a reader,
+// unmeasured formats, zero/five-plus lanes on one card, unmeasured card counts, or zero lanes across four cards.
 #[allow(clippy::too_many_arguments)]
 fn nemo_area_of(
     switch: Option<&std::ffi::OsStr>,
     named: Option<PathBuf>,
     own: bool,
-    staged: impl FnOnce() -> Option<PathBuf>,
+    reports: impl FnOnce() -> Option<PathBuf>,
+    sram_b: impl FnOnce() -> Option<PathBuf>,
     reader: bool,
     cards: usize,
     lanes: usize,
     measured: bool,
 ) -> Result<NemoArea, String> {
+    let layout = (cards == 1 && (1..=4).contains(&lanes)) || (cards == 4 && lanes > 0);
+    let eligible = layout && !reader && measured;
     let offers = match switch {
-        None => cards == 1 && (1..=4).contains(&lanes) && !reader && measured,
+        None => eligible,
         Some(word) if word == "0" => false,
         Some(word) => return Err(format!("{NEMO_WIDE} is 0 or unset, not {word:?}: the engine chooses the wide command area itself")),
     };
+    let allow_sram_b = eligible && accepts_sram_b_staged(cards, lanes);
     Ok(match (named, own) {
         // (a named profile is what the workers start on: its common patch, see `spawn_with_grant`)
-        (Some(root), _) if offers => NemoArea::Offered(root),
+        (Some(root), _) if offers => NemoArea::Offered { root, sram_b: false },
         (Some(_), _) => NemoArea::Common,
-        (None, true) => NemoArea::Inherited,
-        (None, false) => match staged().filter(|_| offers) {
-            Some(root) => NemoArea::Offered(root),
+        (None, true) => {
+            if allow_sram_b && reports().is_none() && sram_b().is_some() {
+                NemoArea::InheritedSramB
+            } else {
+                NemoArea::Inherited
+            }
+        }
+        (None, false) => match reports() {
+            Some(root) if offers => NemoArea::Offered { root, sram_b: false },
+            Some(_) => NemoArea::Inherited,
+            None if allow_sram_b => match sram_b() {
+                Some(root) if offers => NemoArea::Offered { root, sram_b: true },
+                Some(_) => NemoArea::InheritedSramB,
+                None => NemoArea::Inherited,
+            },
             None => NemoArea::Inherited,
         },
     })
@@ -376,28 +431,70 @@ fn nemo_area_of(
 fn nemo_wide_area_needs_a_measured_layout_one_card_no_reader_and_a_staged_profile() {
     use std::ffi::OsStr;
     let (p, q) = (PathBuf::from("/p"), PathBuf::from("/q"));
+    let offered = |root: &PathBuf, sram_b: bool| NemoArea::Offered { root: root.clone(), sram_b };
     let on = |switch: Option<&str>, named: Option<&PathBuf>, own, staged: Option<&PathBuf>, reader, cards, lanes| {
-        nemo_area_of(switch.map(OsStr::new), named.cloned(), own, || staged.cloned(), reader, cards, lanes, true)
+        nemo_area_of(switch.map(OsStr::new), named.cloned(), own, || staged.cloned(), || None, reader, cards, lanes, true)
+    };
+    let on_sram_b = |switch: Option<&str>, named: Option<&PathBuf>, own, staged: Option<&PathBuf>, reader, cards, lanes, measured| {
+        nemo_area_of(switch.map(OsStr::new), named.cloned(), own, || None, || staged.cloned(), reader, cards, lanes, measured)
     };
     let of = |switch, named, own, staged, reader, cards| on(switch, named, own, staged, reader, cards, 1);
-    // The process's own Reports profile: offered to one lane on one card without a reader, else as before.
-    assert_eq!(of(None, None, false, Some(&p), false, 1), Ok(NemoArea::Offered(p.clone())));
-    for (reader, cards) in [(true, 1), (false, 2), (false, 4), (true, 4)] {
+    // The process's own Reports profile: offered to one lane on one or four cards without a reader, else as before.
+    assert_eq!(of(None, None, false, Some(&p), false, 1), Ok(offered(&p, false)));
+    assert_eq!(of(None, None, false, Some(&p), false, 4), Ok(offered(&p, false)));
+    for (reader, cards) in [(true, 1), (false, 2), (true, 4)] {
         assert_eq!(of(None, None, false, Some(&p), reader, cards), Ok(NemoArea::Inherited), "{reader} {cards}");
     }
     for lanes in 1..=4 {
-        assert_eq!(on(None, None, false, Some(&p), false, 1, lanes), Ok(NemoArea::Offered(p.clone())));
-        for (switch, reader, cards) in [(Some("0"), false, 1), (None, true, 1), (None, false, 4)] {
-            assert_eq!(on(switch, None, false, Some(&p), reader, cards, lanes), Ok(NemoArea::Inherited));
+        assert!(!accepts_sram_b_staged(1, lanes));
+        assert_eq!(on(None, None, false, Some(&p), false, 1, lanes), Ok(offered(&p, false)));
+        // One-card Nano never takes an SramB profile offer.
+        assert_eq!(on_sram_b(None, None, false, Some(&p), false, 1, lanes, true), Ok(NemoArea::Inherited));
+        for (switch, reader) in [(Some("0"), false), (None, true)] {
+            assert_eq!(on(switch, None, false, Some(&p), reader, 1, lanes), Ok(NemoArea::Inherited));
         }
-        assert_eq!(nemo_area_of(None, None, false, || Some(p.clone()), false, 1, lanes, false), Ok(NemoArea::Inherited));
+        assert_eq!(nemo_area_of(None, None, false, || Some(p.clone()), || None, false, 1, lanes, false), Ok(NemoArea::Inherited));
     }
     for lanes in [0, 5, 16] {
         assert_eq!(on(None, None, false, Some(&p), false, 1, lanes), Ok(NemoArea::Inherited), "{lanes}");
         assert_eq!(on(None, Some(&q), false, Some(&p), false, 1, lanes), Ok(NemoArea::Common), "{lanes}");
     }
+    // Four-card loads: zero lanes keep the inherited/common area; one or more lanes take the
+    // wide area without an upper slot cap whenever no reader runs and formats are measured.
+    // Unmeasured multi-card counts (2, 3, 8) keep the inherited/common area on both Reports and SramB.
+    for cards in [0, 2, 3, 8] {
+        for lanes in [0, 1, 2, 4, 8, 16] {
+            assert_eq!(on(None, None, false, Some(&p), false, cards, lanes), Ok(NemoArea::Inherited), "{cards} {lanes}");
+            assert_eq!(on(None, Some(&q), false, Some(&p), false, cards, lanes), Ok(NemoArea::Common), "{cards} {lanes}");
+            assert_eq!(on_sram_b(None, None, false, Some(&p), false, cards, lanes, true), Ok(NemoArea::Inherited), "sram_b {cards} {lanes}");
+        }
+    }
+    assert!(!accepts_sram_b_staged(4, 0));
+    assert_eq!(on(None, None, false, Some(&p), false, 4, 0), Ok(NemoArea::Inherited));
+    assert_eq!(on(None, Some(&q), false, Some(&p), false, 4, 0), Ok(NemoArea::Common));
+    assert_eq!(on_sram_b(None, None, false, Some(&p), false, 4, 0, true), Ok(NemoArea::Inherited));
+    for lanes in [1, 2, 4, 5, 8, 16, 32] {
+        assert!(accepts_sram_b_staged(4, lanes) && !accepts_sram_b_staged(2, lanes) && !accepts_sram_b_staged(1, lanes));
+        assert_eq!(on(None, None, false, Some(&p), false, 4, lanes), Ok(offered(&p, false)));
+        assert_eq!(on(None, Some(&q), false, Some(&p), false, 4, lanes), Ok(offered(&q, false)));
+        assert_eq!(on(Some("0"), None, false, Some(&p), false, 4, lanes), Ok(NemoArea::Inherited));
+        assert_eq!(on(Some("0"), Some(&q), false, Some(&p), false, 4, lanes), Ok(NemoArea::Common));
+        assert_eq!(on(None, None, false, Some(&p), true, 4, lanes), Ok(NemoArea::Inherited));
+        assert_eq!(nemo_area_of(None, None, false, || Some(p.clone()), || None, false, 4, lanes, false), Ok(NemoArea::Inherited));
+
+        // Inherited SramB on eligible 4-card Flash: offers with sram_b=true when unset, preserves
+        // InheritedSramB on GAUDIUM_NEMO_WIDE_COMMANDS=0 or own wide patch, and stays ordinary
+        // Inherited when unmeasured or with a reader.
+        assert_eq!(on_sram_b(None, None, false, Some(&p), false, 4, lanes, true), Ok(offered(&p, true)));
+        assert_eq!(on_sram_b(Some("0"), None, false, Some(&p), false, 4, lanes, true), Ok(NemoArea::InheritedSramB));
+        assert_eq!(on_sram_b(None, None, true, Some(&p), false, 4, lanes, true), Ok(NemoArea::InheritedSramB));
+        assert_eq!(on_sram_b(None, None, false, Some(&p), false, 4, lanes, false), Ok(NemoArea::Inherited));
+        assert_eq!(on_sram_b(None, None, false, Some(&p), true, 4, lanes, true), Ok(NemoArea::Inherited));
+        assert_eq!(on_sram_b(None, Some(&q), false, Some(&p), false, 4, lanes, true), Ok(offered(&q, false)));
+        assert_eq!(on_sram_b(Some("0"), Some(&q), false, Some(&p), false, 4, lanes, true), Ok(NemoArea::Common));
+    }
     // Formats the wide tiles were not measured with keep what they had, like more lanes.
-    let other = |named: Option<&PathBuf>| nemo_area_of(None, named.cloned(), false, || Some(p.clone()), false, 1, 1, false);
+    let other = |named: Option<&PathBuf>| nemo_area_of(None, named.cloned(), false, || Some(p.clone()), || None, false, 1, 1, false);
     assert_eq!((other(None), other(Some(&q))), (Ok(NemoArea::Inherited), Ok(NemoArea::Common)));
     // Stock images, or a wide patch of the process's own: the workers inherit, nothing is chosen.
     assert_eq!(of(None, None, false, None, false, 1), Ok(NemoArea::Inherited));
@@ -405,8 +502,9 @@ fn nemo_wide_area_needs_a_measured_layout_one_card_no_reader_and_a_staged_profil
     // A profile named for the workers is what they start on, also where the process itself is on
     // a wide patch: planned with a copy of the named profile, or with its common area.
     for own in [false, true] {
-        assert_eq!(of(None, Some(&q), own, Some(&p), false, 1), Ok(NemoArea::Offered(q.clone())));
-        for (switch, reader, cards) in [(None, true, 1), (None, false, 4), (Some("0"), false, 1)] {
+        assert_eq!(of(None, Some(&q), own, Some(&p), false, 1), Ok(offered(&q, false)));
+        assert_eq!(of(None, Some(&q), own, Some(&p), false, 4), Ok(offered(&q, false)));
+        for (switch, reader, cards) in [(None, true, 1), (None, false, 2), (None, true, 4), (Some("0"), false, 1), (Some("0"), false, 4)] {
             assert_eq!(of(switch, Some(&q), own, Some(&p), reader, cards), Ok(NemoArea::Common), "{own} {switch:?} {reader} {cards}");
         }
     }
@@ -439,7 +537,7 @@ fn widens(lanes: usize, root: Option<&Path>) -> bool {
     lanes > 1 && root.is_some_and(|p| super::qwen4::direct::nic_profile::holds_nic(p) || p.join(WIDE_PATCH).is_file())
 }
 
-// TODO(rusty-bends-overhaul): socket loss, cancellation and setup errors
+// TODO(proof #1217): socket loss, cancellation and setup errors
 // never release a grant while the opener could have work in flight.
 pub(super) fn finish_child(
     worker: &mut super::direct_left::Launched,
@@ -486,7 +584,7 @@ pub(crate) fn tell_stoppable() {
 
 /// Takes the word of [`tell_stoppable`] off `socket` if that comes next, and leaves anything else there. Whether
 /// the worker behind it is this process's own child: a launcher in between has no such handler.
-// TODO(rusty-bends-overhaul): `take_stoppable` consumes all `STOPPABLE_WORDS` bytes (retrying EINTR)
+// TODO(proof #1217): `take_stoppable` consumes all `STOPPABLE_WORDS` bytes (retrying EINTR)
 // and returns `Some` only when all 5 bytes were removed from the socket.
 #[allow(unsafe_code)]
 fn take_stoppable(socket: &UnixStream) -> Option<bool> {
@@ -532,7 +630,7 @@ fn take_stoppable_with(
 /// ([`tell_stoppable`], which every worker does first); the worker ends its load at the next boundary, closes the
 /// device and answers with the reason. Nothing else is taken for that word: a child that catches the signal may be
 /// a launcher, and ends or passes it on as it likes.
-// TODO(rusty-bends-overhaul): a stop request reaches a loading worker at most once and never before its
+// TODO(proof #1217): a stop request reaches a loading worker at most once and never before its
 // handler is in place, it reaches no process between the two, and the wait ends only with the worker's answer or
 // its exit.
 pub(super) fn await_start(child: &mut Child, socket: &UnixStream, stop: &LoadStop) {
@@ -543,8 +641,8 @@ pub(super) fn await_start(child: &mut Child, socket: &UnixStream, stop: &LoadSto
                 Some(own) => stoppable = own,
                 None => return,
             }
-        } else if super::direct_left::gone(&child.try_wait()) {
-            // (what it said just before it left is still there)
+        } else if super::direct_left::gone(&child.try_wait()) || super::direct_left::faulted(child.id()) {
+            // (what it said just before it left or faulted is still there)
             take_stoppable(socket);
             return;
         }
@@ -567,7 +665,7 @@ pub(super) fn load_failed(why: String, close: Result<(), impl std::fmt::Display>
 /// was refused: before the worker opened the card, or behind the open for want of room
 /// ([`super::direct_refusal`]). Any other failure ends the worker with an error, and the parent then
 /// keeps the card closed.
-// TODO(rusty-bends-overhaul): a failed load counts as a clean end only if no close reported a
+// TODO(proof #1217): a failed load counts as a clean end only if no close reported a
 // failure, and either the card was never opened, or a stop was asked for and ended the load, or the
 // load was refused and its session settled.
 pub(super) fn end_of_failed_load(why: String, teardown: &std::sync::Mutex<Option<String>>) -> Result<(), String> {
@@ -614,7 +712,7 @@ pub(crate) fn stock_environment(cmd: &mut Command) -> Result<(), String> {
 /// The setup of the card for one lane of a model of `spec` in a process of its own: the staged profile its
 /// worker gets (`nic`), else what a worker of its family without one gets, which for Qwen4 is what this
 /// process has. What is returned must live until the process has ended.
-// TODO(rusty-bends-overhaul): the same choice as the workers of these families make.
+// TODO(proof #1217): the same choice as the workers of these families make.
 pub(crate) fn one_lane_environment(cmd: &mut Command, spec: &super::ModelSpec, nic: Option<&Path>) -> Result<Option<super::qwen4::direct::nic_profile::Wide>, String> {
     use crate::model_spec::ModelFamily::Qwen4Moe;
     if let Some(root) = nic {
@@ -698,7 +796,7 @@ pub(crate) fn wide_environment(cmd: &mut Command, copy: &Path) {
 }
 
 /// The staged profile this worker was started on ([`profile_environment`]), if any.
-// TODO(rusty-bends-overhaul): the patch and the images name one and the same profile directory.
+// TODO(proof #1217): the patch and the images name one and the same profile directory.
 pub(crate) fn staged_profile() -> Option<PathBuf> {
     let [config, images] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"].map(std::env::var_os);
     profile_root(Path::new(&config?), Path::new(&images?)).map(Path::to_path_buf)
@@ -848,7 +946,7 @@ impl LaneViews {
     }
 
     /// Called once per live lane after the collective step completes: `pos` rows of it are read.
-    // TODO(rusty-bends-overhaul): from its prompt's last row on, a lane has made a token per row.
+    // TODO(proof #1217): from its prompt's last row on, a lane has made a token per row.
     pub fn advanced(&mut self, live: &LiveReporter, lane: usize, pos: usize, elapsed: Duration) {
         let row = &mut self.lanes[lane];
         let pos = pos as u64;
@@ -870,7 +968,7 @@ impl LaneViews {
     }
 
     /// Cancellation and admission can both precede the next step.
-    // TODO(rusty-bends-overhaul): retirement drops only this lane and its prefill cursor.
+    // TODO(proof #1217): retirement drops only this lane and its prefill cursor.
     pub fn retire(&mut self, live: &LiveReporter, lane: usize) {
         self.lanes[lane] = LaneView::default();
         live.lane_view(&self.lanes);
@@ -907,7 +1005,7 @@ impl LaneViews {
     }
 
     /// Close the running request with its real outcome instead of a normal end.
-    // TODO(rusty-bends-overhaul): a request ends once, with the first outcome reported.
+    // TODO(proof #1217): a request ends once, with the first outcome reported.
     pub fn ended(&mut self, live: &LiveReporter, status: &str) {
         if std::mem::take(&mut self.active) {
             // A later clear must not report a pending step and reopen a closed session.
@@ -917,7 +1015,7 @@ impl LaneViews {
     }
 }
 
-// TODO(rusty-bends-overhaul): declare the owner after the session so its
+// TODO(proof #1217): declare the owner after the session so its
 // exclusive grant and reporter outlive the last drain and session drop.
 pub(super) struct Owner {
     pub lease: Lease,
@@ -1220,7 +1318,7 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let child = Command::new("bash")
             .args(["-c", script])
-            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(theirs)))
+            .stdin(gaudium_base::process::Stdio::from(std::os::fd::OwnedFd::from(theirs)))
             .spawn()
             .unwrap();
         (child, ours)

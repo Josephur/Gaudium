@@ -42,6 +42,7 @@ pub use launch::{
     build_chain_rings, configure_worker_command, configure_worker_command_with_flag, pump_card,
     WorkerHandle,
 };
+pub(crate) use launch::pump_card_peer;
 pub use serve::{serve_card_worker, serve_card_worker_with, CardStageBackend, NoBreak, TileBreak};
 pub use prefix_bytes::PrefixBytes;
 pub use wire_cmd::{read_cmd, read_reply, write_cmd, write_reply};
@@ -264,6 +265,12 @@ pub enum PrefixOp {
     Write { offset: u64, total: u64, bytes: PrefixBytes },
 }
 
+impl PrefixOp {
+    pub(crate) fn reads_frame(&self) -> bool {
+        matches!(self, Self::Read { .. } | Self::Delta { offset: Some(_), .. })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrefixPart {
     pub lane: usize,
@@ -366,6 +373,10 @@ pub enum LaneNote {
     /// A prompt of `prompt` tokens, of which the lane has `cached` already.
     Begin { prompt: u64, cached: u64 },
     End(Outcome),
+    /// The retiring lane keeps its card for post-reply prefix reads.
+    ExportStart,
+    /// The reads have drained and the lane can take another request.
+    ExportEnd,
 }
 
 /// How a request ended.

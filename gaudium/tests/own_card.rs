@@ -1,12 +1,15 @@
 //! `--own-card-lock` and `--h6 auto` on the command line. Every start here is told of a card that is a plain file or of
 //! a queue that does not exist, so none can open a device.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use std::path::Path;
-use std::process::Command;
+use gaudium_base::process::Command;
 
 /// What the program says and its exit code, in a process with nothing in its environment but `vars`.
 fn run(args: &[&str], card: &Path, vars: &[(&str, &str)]) -> (String, Option<i32>) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+    let mut cmd = Command::new(bin_path::gaudium());
     cmd.args(args).env_clear().env("GAUDIUM_CARD_CONTROL", format!("scan:{}", card.display()));
     let out = cmd.env("TMPDIR", card.parent().unwrap()).envs(vars.iter().copied()).output().unwrap();
     (String::from_utf8_lossy(&out.stderr).into_owned(), out.status.code())
@@ -57,6 +60,19 @@ fn the_option_takes_the_card_or_says_why_not() {
     // a word behind the command is not the option
     let (prompt, _) = run(&["--generate", "--model", "no-model", "--kernels", "k", "--prompt", "--own-card-lock"], &card, &queue);
     assert!(prompt.contains("no-model"), "{prompt}");
+
+    // --accept-thunk-sha256: malformed digests, missing arguments and non-card commands fail before opening anything
+    let valid_sha = "0123456789abcdef".repeat(4);
+    let (missing, code) = run(&["--accept-thunk-sha256"], &card, &[]);
+    assert!(code == Some(2) && missing.contains("--accept-thunk-sha256 requires"), "{code:?} {missing}");
+    let (bad_flag, code) = run(&join(&["--accept-thunk-sha256", "not-a-sha"], &GENERATE), &card, &[]);
+    assert!(code == Some(2) && bad_flag.contains("64 lowercase hexadecimal digits"), "{code:?} {bad_flag}");
+    let (bad_env, code) = run(&GENERATE, &card, &[("GAUDIUM_ACCEPT_THUNK_SHA256", "ABCDEF")]);
+    assert!(code == Some(2) && bad_env.contains("GAUDIUM_ACCEPT_THUNK_SHA256") && bad_env.contains("64 lowercase"), "{code:?} {bad_env}");
+    let (offline, code) = run(&["--accept-thunk-sha256", &valid_sha, "--inspect-model", "no-model"], &card, &[]);
+    assert!(code == Some(2) && offline.contains("goes in front of a command that opens the card"), "{code:?} {offline}");
+    let (good_flag, code) = run(&join(&["--accept-thunk-sha256", &valid_sha], &GENERATE), &card, &[]);
+    assert!(code == Some(1) && good_flag.contains("no-model"), "{code:?} {good_flag}");
 
     // the vendor's library is looked for only where the command says so, and a wrong one is refused with the reason
     std::fs::write(dir.join("libSynapse.so"), "no library").unwrap();

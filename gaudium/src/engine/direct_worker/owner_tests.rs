@@ -1,3 +1,5 @@
+//! Tests of the worker link with a scripted engine as the owner.
+//!
 //! No device, runtime libraries, model files, external queue or listening socket.
 //! Re-exec this exact unit test with one private socket for the owner endpoint.
 use super::*;

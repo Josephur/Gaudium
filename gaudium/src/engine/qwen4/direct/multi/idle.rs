@@ -2,7 +2,7 @@
 //! of their slot writes them ([`RowsPlan::idle`]). They are zeros (`direct_rows_zero_gaudi2.c`), so no call
 //! reads what an earlier launch left, and the SDK takes a read only where the program wrote all of it.
 use super::*;
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 use g2cf_exec::{
     packets::PacketError,
     tpc::{
@@ -29,7 +29,7 @@ const fn values(kind: usize) -> u32 {
     ROW as u32 / [2, 1, 4][kind]
 }
 
-// TODO(rusty-bends-overhaul): every value of the rows is written once.
+// TODO(proof #1217): every value of the rows is written once.
 fn fits<const KIND: usize>(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([rows], []) = (a, s) else { return Err(PacketError::Job) };
     if rows.size[1] == 0 || *g != SPACE {
@@ -39,16 +39,16 @@ fn fits<const KIND: usize>(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::resu
 }
 
 /// Zeros in all of `rows`, whose values are of the format `dtype`.
-// TODO(rusty-bends-overhaul): in the format the readers of the rows take, and refused for one without a kernel.
-fn zeros(rows: Span, dtype: SynDataType) -> Result<Work> {
+// TODO(proof #1217): in the format the readers of the rows take, and refused for one without a kernel.
+fn zeros(rows: Span, dtype: DataType) -> Result<Work> {
     if !rows.bytes().is_multiple_of(ROW) {
         return Err("rows without a lane of a broken width".into());
     }
     type Validate = fn(&[Tensor], &[u32], &IndexSpace) -> std::result::Result<(), PacketError>;
     let (kind, validate): (usize, Validate) = match dtype {
-        SynDataType::Bf16 => (0, fits::<0>),
-        SynDataType::Fp8_143 => (1, fits::<1>),
-        SynDataType::Float => (2, fits::<2>),
+        DataType::Bf16 => (0, fits::<0>),
+        DataType::Fp8_143 => (1, fits::<1>),
+        DataType::Float => (2, fits::<2>),
         other => return Err(format!("no zeros of {other:?} for the rows without a lane").into()),
     };
     let spec = KernelSpec { text_sha384: TEXTS[kind], operands: OPS[kind], scalar_words: 0, validate };
@@ -58,7 +58,7 @@ fn zeros(rows: Span, dtype: SynDataType) -> Result<Work> {
 impl Bound<'_> {
     /// Zeros for the slots without a lane where the node `n` joins the rows of all slots in one tensor
     /// (`None`: it does not, or every slot has a lane).
-    // TODO(rusty-bends-overhaul): the rows of every slot without a lane and no other, in each tensor whose
+    // TODO(proof #1217): the rows of every slot without a lane and no other, in each tensor whose
     // rows the slots write.
     pub(super) fn idle_rows(&self, n: &NodeIoView<'_>) -> Result<Option<Work>> {
         if n.guid != "concat" || n.outputs.iter().any(|o| crate::core::lanes::slot_bound(o.name).is_some()) {

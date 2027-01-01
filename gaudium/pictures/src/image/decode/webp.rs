@@ -326,7 +326,7 @@ impl<'a> Parser<'a> {
 gaudium_both::same_bits_by_eq!(Layout<'_>);
 
 /// Reads the container: canvas, frames and the EXIF chunk, in the language that `GAUDIUM_RATTLE` names.
-// TODO(rusty-bends-overhaul): every alpha, image and EXIF range of an accepted layout lies inside `data`, and the
+// TODO(proof #1217): every alpha, image and EXIF range of an accepted layout lies inside `data`, and the
 // canvas and each frame have fewer than 2^32 pixels (`gr_webp` in gaudium/rattle/rt/src/media/webp.rt proves that
 // the Rattle text reads nothing outside the file; the ranges it returns are checked again where they are sliced).
 #[cfg_attr(feature = "rattle", track_caller)]
@@ -817,22 +817,22 @@ mod tests {
 
     struct Fixture {
         name: &'static str,
-        data: &'static [u8],
         width: usize,
         height: usize,
         /// Delay and FNV-1a 64 hash of the reference RGB bytes of every frame.
         frames: &'static [(u32, u64)],
     }
 
+    impl Fixture {
+        fn data(&self) -> Vec<u8> {
+            super::super::vision_fixture("webp", self.name)
+        }
+    }
+
     macro_rules! fixture {
         ($name:literal, $width:expr, $height:expr, [$(($delay:expr, $hash:expr)),+]) => {
             Fixture {
                 name: $name,
-                data: include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../tests/data/vision/webp/",
-                    $name
-                )),
                 width: $width,
                 height: $height,
                 frames: &[$(($delay, $hash)),+],
@@ -950,7 +950,8 @@ mod tests {
     #[test]
     fn fixtures_decode_to_the_reference_pixels() {
         for f in FIXTURES {
-            let still = decode(f.data, &LIMITS).unwrap_or_else(|e| panic!("{}: {e}", f.name));
+            let data = f.data();
+            let still = decode(&data, &LIMITS).unwrap_or_else(|e| panic!("{}: {e}", f.name));
             assert_eq!(
                 (still.width, still.height),
                 (f.width, f.height),
@@ -959,7 +960,7 @@ mod tests {
             );
             assert_eq!(still.rgb.len(), f.width * f.height * 3, "{}", f.name);
             assert_eq!(fnv1a(&still.rgb), f.frames[0].1, "{} frame 0", f.name);
-            let frames = frames_of(f.data).unwrap_or_else(|e| panic!("{}: {e}", f.name));
+            let frames = frames_of(&data).unwrap_or_else(|e| panic!("{}: {e}", f.name));
             assert_eq!(frames, f.frames, "{}", f.name);
         }
     }
@@ -967,14 +968,15 @@ mod tests {
     #[test]
     fn scan_reports_size_and_delays_without_pixels() {
         for f in FIXTURES {
-            let scan = scan(f.data).unwrap_or_else(|e| panic!("{}: {e}", f.name));
+            let data = f.data();
+            let scan = scan(&data).unwrap_or_else(|e| panic!("{}: {e}", f.name));
             assert_eq!((scan.width, scan.height), (f.width, f.height), "{}", f.name);
             let delays: Vec<u32> = f.frames.iter().map(|&(delay, _)| delay).collect();
             assert_eq!(scan.delays_ms, delays, "{}", f.name);
         }
         // a header is enough: the bitstream after it is not read
         let f = fixture("lossy_q75_33x47.webp");
-        let mut damaged = f.data.to_vec();
+        let mut damaged = f.data();
         for b in &mut damaged[40..] {
             *b = 0xa5;
         }
@@ -984,17 +986,20 @@ mod tests {
     #[test]
     fn exif_is_returned_only_when_the_header_announces_it() {
         let f = fixture("lossy_exif_20x12.webp");
-        let exif = decode(f.data, &LIMITS).unwrap().exif.expect("EXIF block");
+        let f_data = f.data();
+        let exif = decode(&f_data, &LIMITS).unwrap().exif.expect("EXIF block");
         assert_eq!(&exif[..4], b"MM\0*");
         assert_eq!((exif.len(), fnv1a(&exif)), (26, 0x22c2_4257_a026_3425));
-        assert_eq!(scan(f.data).unwrap().exif, Some(exif.clone()));
+        assert_eq!(scan(&f_data).unwrap().exif, Some(exif.clone()));
         // the same chunk in a file whose header does not announce it
         let f = fixture("still_unannounced_24x18.webp");
-        assert!(f.data.windows(4).any(|w| w == b"EXIF"));
-        assert_eq!(decode(f.data, &LIMITS).unwrap().exif, None);
-        assert_eq!(scan(f.data).unwrap().exif, None);
+        let f_data = f.data();
+        assert!(f_data.windows(4).any(|w| w == b"EXIF"));
+        assert_eq!(decode(&f_data, &LIMITS).unwrap().exif, None);
+        assert_eq!(scan(&f_data).unwrap().exif, None);
         // a prefix some writers put before the byte-order mark is cut
-        let image = &fixture("lossy_q20_17x17.webp").data[12..];
+        let q20 = fixture("lossy_q20_17x17.webp").data();
+        let image = &q20[12..];
         let mut prefixed = b"Exif\0\0".to_vec();
         prefixed.extend_from_slice(&exif);
         let mut body = header(FLAG_EXIF, 17, 17);
@@ -1014,8 +1019,9 @@ mod tests {
     #[test]
     fn keep_stops_an_animation() {
         let f = fixture("anim_mux_mixed.webp");
+        let f_data = f.data();
         let mut seen = 0;
-        let size = decode_frames(f.data, &LIMITS, &mut |index, _, rgb| {
+        let size = decode_frames(&f_data, &LIMITS, &mut |index, _, rgb| {
             assert_eq!(fnv1a(rgb), f.frames[index].1);
             seen += 1;
             index < 2
@@ -1027,23 +1033,25 @@ mod tests {
     #[test]
     fn canvas_over_the_limit_is_refused() {
         for f in FIXTURES {
+            let data = f.data();
             let pixels = (f.width * f.height) as u64;
             let exact = DecodeLimits { max_pixels: pixels };
-            assert!(decode(f.data, &exact).is_ok(), "{}", f.name);
+            assert!(decode(&data, &exact).is_ok(), "{}", f.name);
             let tight = DecodeLimits {
                 max_pixels: pixels - 1,
             };
             if pixels > 1 {
                 // the refusal is the limit's own
                 let refusal = tight.check_canvas(f.width, f.height).unwrap_err();
-                assert_eq!(decode(f.data, &tight).unwrap_err(), refusal, "{}", f.name);
-                assert!(decode_frames(f.data, &tight, &mut |_, _, _| true).is_err());
+                assert_eq!(decode(&data, &tight).unwrap_err(), refusal, "{}", f.name);
+                assert!(decode_frames(&data, &tight, &mut |_, _, _| true).is_err());
             }
             // the cheap pass has no limit to check
-            assert!(scan(f.data).is_ok());
+            assert!(scan(&data).is_ok());
         }
         // a huge canvas with one tiny frame: refused from the header, nothing allocated
-        let image = &fixture("lossy_1x1.webp").data[12..];
+        let one = fixture("lossy_1x1.webp").data();
+        let image = &one[12..];
         let mut body = header(FLAG_ANIMATION, 60_000, 60_000);
         body.extend_from_slice(&chunk(b"ANIM", &[0; 6]));
         body.extend_from_slice(&frame_chunk(0, 0, 1, 1, image));
@@ -1063,9 +1071,9 @@ mod tests {
 
     #[test]
     fn broken_containers_are_refused() {
-        let good = fixture("lossy_q20_17x17.webp").data;
+        let good = fixture("lossy_q20_17x17.webp").data();
         let image = &good[12..];
-        assert!(scan(good).is_ok());
+        assert!(scan(&good).is_ok());
         assert!(scan(b"").is_err());
         assert!(scan(&good[..19]).is_err());
         let patched = |at: usize, with: &[u8]| {
@@ -1084,7 +1092,7 @@ mod tests {
         // bytes after the RIFF chunk are ignored
         let mut longer = good.to_vec();
         longer.extend_from_slice(b"trailing bytes");
-        assert_eq!(frames_of(&longer).unwrap(), frames_of(good).unwrap());
+        assert_eq!(frames_of(&longer).unwrap(), frames_of(&good).unwrap());
         // a bitstream header that is not a shown key frame
         assert!(scan(&patched(20, &[good[20] | 1])).is_err());
         assert!(scan(&patched(23, &[0x9c])).is_err());
@@ -1145,8 +1153,8 @@ mod tests {
     #[test]
     fn damaged_alpha_fails_only_the_frame_that_uses_it() {
         let f = fixture("anim_alpha_raw_f1.webp");
-        let at = f.data.windows(4).position(|w| w == b"ALPH").unwrap();
-        let mut damaged = f.data.to_vec();
+        let mut damaged = f.data();
+        let at = damaged.windows(4).position(|w| w == b"ALPH").unwrap();
         damaged[at + 8] = 0xff;
         // frame 0 has no alpha plane and still decodes
         assert_eq!(
@@ -1165,8 +1173,9 @@ mod tests {
     #[test]
     fn truncated_fixtures_are_refused() {
         for f in FIXTURES {
-            for cut in 0..f.data.len() {
-                let part = &f.data[..cut];
+            let data = f.data();
+            for cut in 0..data.len() {
+                let part = &data[..cut];
                 assert!(scan(part).is_err(), "{} cut at {cut}", f.name);
                 assert!(decode(part, &LIMITS).is_err(), "{} cut at {cut}", f.name);
                 assert!(frames_of(part).is_err(), "{} cut at {cut}", f.name);
@@ -1197,9 +1206,10 @@ mod tests {
     #[test]
     fn truncated_bitstreams_never_panic() {
         for f in FIXTURES {
-            let last = f.data.len().min(700);
+            let raw = f.data();
+            let last = raw.len().min(700);
             for cut in 1..last {
-                let data = shorten_last_chunk(f.data, cut);
+                let data = shorten_last_chunk(&raw, cut);
                 let _ = scan(&data);
                 let _ = decode(&data, &LIMITS);
                 let _ = frames_of(&data);
@@ -1220,8 +1230,9 @@ mod tests {
             max_pixels: 1 << 16,
         };
         for f in FIXTURES {
+            let raw = f.data();
             for round in 0..400 {
-                let mut data = f.data.to_vec();
+                let mut data = raw.clone();
                 for _ in 0..1 + round % 3 {
                     let at = next() % data.len();
                     if round % 2 == 0 {

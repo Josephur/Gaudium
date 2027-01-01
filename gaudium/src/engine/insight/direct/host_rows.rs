@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 /// Backing buffer handle exposing its full resident span (real [`ResidentBuffer`] in production,
 /// [`Span`] in card-free host tests).
-pub(crate) trait BufferSpan: Copy {
+pub(crate) trait BufferSpan: Copy + Eq {
     fn buffer_span(self) -> Span;
 }
 
@@ -66,15 +66,15 @@ impl TapKey {
 
 /// Exact physical slice in HBM for intra-step download deduplication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SliceKey {
-    buf_addr: u64,
+struct SliceKey<B> {
+    buffer: B,
     offset: u64,
     bytes: u64,
 }
 
 /// Validates that `width` rows of `row_bytes` (spaced `stride` bytes apart) fit within `span`
 /// inside `buffer`, and that the packed row payload fits within `u32::MAX`.
-// TODO(rusty-bends-overhaul): the visible bytes of every bound row lie within both the tensor
+// TODO(proof #1217): the visible bytes of every bound row lie within both the tensor
 // view and its resident allocation, and fit in a GDMTAPS1 / wire record.
 pub(crate) fn checked(
     buffer: Span,
@@ -106,7 +106,7 @@ pub(crate) fn checked(
 }
 
 /// Strips HBM row-stride padding from `accepted` leading committed rows in place.
-// TODO(rusty-bends-overhaul): returns exact `accepted * row_bytes` packed bytes for `accepted > 0`.
+// TODO(proof #1217): returns exact `accepted * row_bytes` packed bytes for `accepted > 0`.
 pub(crate) fn pack_rows(
     mut bytes: Vec<u8>,
     accepted: usize,
@@ -140,7 +140,7 @@ pub(crate) struct HostRows<B: BufferSpan = ResidentBuffer> {
     keys: Vec<TapKey>,
     own: BTreeMap<(usize, u32, bool), Vec<Option<(B, Span)>>>,
     shared: BTreeMap<Shape, Vec<Option<(B, Span)>>>,
-    step_cache: Vec<(SliceKey, Vec<u8>)>,
+    step_cache: Vec<(SliceKey<B>, Vec<u8>)>,
 }
 
 impl HostRows<ResidentBuffer> {
@@ -384,7 +384,7 @@ impl<B: BufferSpan> HostRows<B> {
     }
 
     /// Reads and stride-packs `committed` rows for `(of, lane, key)`, reusing an earlier download
-    /// from the same drained step whenever `(buffer_addr, offset, bytes)` matches identically.
+    /// from the same drained step whenever `(buffer handle, offset, bytes)` matches identically.
     pub(crate) fn read_key_with<F>(
         &mut self,
         of: StepPlanes,
@@ -399,8 +399,9 @@ impl<B: BufferSpan> HostRows<B> {
         let Some((buffer, offset, bytes)) = self.resolve_slice(of, lane, committed, key)? else {
             return Ok(None);
         };
+        // TODO(proof #1217): deduplicate only a slice of the same SDK handle, including its session.
         let slice_key = SliceKey {
-            buf_addr: buffer.buffer_span().address(),
+            buffer,
             offset,
             bytes,
         };
@@ -489,6 +490,27 @@ mod tests {
         rows.begin_step();
         let _ = rows.read_key_with(of, 0, 2, k_hidden_same, &mut dl).unwrap().unwrap();
         assert_eq!(downloads.borrow().len(), 3);
+    }
+
+    #[test]
+    fn distinct_handles_at_one_address_are_checked_separately() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Handle(Span, u64);
+        impl BufferSpan for Handle {
+            fn buffer_span(self) -> Span { self.0 }
+        }
+        let buffer = Arena::hbm(0x1001_6000_0000_0000, 4096).unwrap().backing();
+        let view = buffer.subspan(128, 8).unwrap();
+        let keys = [TapKey::hidden(1), TapKey::hidden(2)];
+        let views = vec![Some((Handle(buffer, 1), view)), Some((Handle(buffer, 2), view))];
+        let own = BTreeMap::from([((0, 1, false), views)]);
+        let mut rows = HostRows::bind_with_views(1, 8, 8, keys.to_vec(), own, BTreeMap::new()).unwrap();
+        let of = StepPlanes::Own { width: 1, odd: false };
+        let download = |handle: Handle, _, bytes| {
+            if handle.1 == 1 { Ok(vec![0; bytes as usize]) } else { Err("foreign handle".into()) }
+        };
+        assert!(rows.read_key_with(of, 0, 1, keys[0], download).unwrap().is_some());
+        assert_eq!(rows.read_key_with(of, 0, 1, keys[1], download), Err("foreign handle".into()));
     }
 
     #[test]

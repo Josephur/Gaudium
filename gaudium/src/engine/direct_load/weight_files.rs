@@ -17,7 +17,7 @@ impl WeightFiles {
     }
 
     /// Asked with the card open, before the first copy: the wait for the card may have been long.
-    // TODO(rusty-bends-overhaul): no tensor is copied from a file that is not the one whose header was checked.
+    // TODO(proof #1217): no tensor is copied from a file that is not the one whose header was checked.
     pub(crate) fn unchanged(&self) -> Result<(), String> {
         std::iter::once(&self.model).chain(&self.drafters).try_for_each(SafetensorsStore::unchanged).map_err(|e| e.to_string())
     }
@@ -27,7 +27,7 @@ impl WeightFiles {
 #[cfg(test)]
 pub(crate) mod up_to_the_grant {
     use std::path::Path;
-    use std::process::Command;
+    use gaudium_base::process::Command;
 
     const DIR: &str = "GAUDIUM_TEST_UP_TO_THE_GRANT";
     /// What a [`Lease`](crate::engine::shared::lease::Lease) says without an owner in the environment.
@@ -111,7 +111,7 @@ mod tests {
 
     /// Every place in the loads of these families that opens a file of the checkpoint or parses one: all of them run
     /// ahead of the grant. A new one belongs there too, or in [`WeightFiles`]; then it is added here.
-    // TODO(rusty-bends-overhaul): no function that a load calls behind its grant is on this list.
+    // TODO(proof #1217): no function that a load calls behind its grant is on this list.
     #[test]
     fn the_places_that_read_a_checkpoint_are_known() {
         const READS: [&str; 17] = [
@@ -120,7 +120,7 @@ mod tests {
             "Checkpoint::open(", "HostPle::open(", "setup.files(",
         ];
         const GRANT: [&str; 3] = ["direct_owner::acquire(", "Owner::open(", "Lease::acquire"];
-        const KNOWN: [(&str, &str); 59] = [
+        const KNOWN: [(&str, &str); 58] = [
             ("gemma4/direct/calibrate.rs", "calibrate"), ("gemma4/direct/check.rs", "check"), ("gemma4/direct/engine.rs", "admit"),
             ("gemma4/direct/engine.rs", "files"),
             ("inkling2/direct/cli.rs", "run"), ("inkling2/direct/draft.rs", "file"), ("inkling2/direct/runtime.rs", "describe_tiled"),
@@ -145,7 +145,7 @@ mod tests {
             ("qwen4/direct/multi/live/speculate.rs", "admit_drafter"), ("direct_worker.rs", "start"), ("direct_worker/dspine.rs", "qwen4"),
             ("direct_worker/dspine.rs", "start_dspine"), ("direct_worker/owner.rs", "run"),
             // (a request of a file, a replay and a check by hand, and plans no load uses)
-            ("qwen4/direct/multi/batch/spec/cli.rs", "parse_spec_jsonl_line"), ("qwen4/direct/hot.rs", "replay"), ("qwen4/direct/v5/head.rs", "verify"),
+            ("qwen4/direct/multi/batch/spec/cli.rs", "parse_spec_jsonl_line"), ("qwen4/direct/v5/head.rs", "verify"),
             // the encoder on the host, loaded by `Early`
             ("muse_glimmer/vision.rs", "load_on"),
             // the loads of the Rapid family runner (feature `rapid-family`), which open their files before they take a card
@@ -220,7 +220,7 @@ mod tests {
 
     /// Host tests cannot run what follows a grant, so this holds the order of it: each opener of a card closes the
     /// trial parts first, and each load looks at its files again before the first one goes to the card.
-    // TODO(rusty-bends-overhaul): no card is opened ahead of `before_a_card`, and no weight file is packed ahead of `unchanged`.
+    // TODO(proof #1217): no card is opened ahead of `before_a_card`, and no weight file is packed ahead of `unchanged`.
     #[test]
     fn each_opener_and_each_load_has_its_check_in_front() {
         const CLOSE: &str = "before_a_card()";
@@ -228,7 +228,6 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         for (name, check, then) in [
             ("src/engine/shared/lease.rs", CLOSE, "GRANTED.store(true"),
-            ("card/src/synapse/device.rs", CLOSE, "(api.syn_initialize)()"),
             ("video/src/native/thunk.rs", CLOSE, "open(DEVICE_GAUDI2"),
             ("src/engine/muse_glimmer/direct/verify.rs", CLOSE, "DagSession::open"),
             ("src/engine/gemma4/direct/runtime.rs", SAME, "Card { session: &mut session, buffers"),
@@ -265,7 +264,7 @@ mod tests {
 
     /// Every place that opens a card, found in the source: Rattle is closed ahead of it in the same function, by the
     /// grant or by hand, or the function takes the `Lease` of a grant. The few whose caller holds the grant are named.
-    // TODO(rusty-bends-overhaul): no function outside this rule opens a card.
+    // TODO(proof #1217): no function outside this rule opens a card.
     #[test]
     fn every_opener_of_a_card_is_behind_the_close() {
         const OPENS: [&str; 5] = ["DagSession::open", "custom::open_", ".hlthunk_open)(", ".syn_device_acquire_by_type)(", "open(DEVICE_GAUDI2"];
@@ -278,7 +277,7 @@ mod tests {
             ("src/engine/muse_glimmer/direct/runtime.rs", "open_and_load_inner"),
         ];
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (mut dirs, mut found, mut by_caller) = (["src", "card/src", "base/src", "files/src", "both/src", "snapshot/src", "text/src", "pictures/src", "video/src"].map(|d| root.join(d)).to_vec(), 0, BTreeSet::new());
+        let (mut dirs, mut found, mut by_caller) = (["src", "card/src", "base/src", "files/src", "both/src", "decisions/src", "text/src", "pictures/src", "video/src"].map(|d| root.join(d)).to_vec(), 0, BTreeSet::new());
         while let Some(dir) = dirs.pop() {
             for e in std::fs::read_dir(&dir).unwrap() {
                 let path = e.unwrap().path();

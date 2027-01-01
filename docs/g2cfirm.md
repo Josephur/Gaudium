@@ -65,17 +65,15 @@ each scheduler and NIC combination at model scale.
 
 ### Standalone firmware self-tests
 
-Run these commands under separate exclusive leases. They open the card
-without loading a model. The firmware flags shown here select images for
-the self-tests. Direct inference takes the process-local profiles below.
+Run this command under an exclusive lease. It opens the card without loading
+a model. Direct inference takes the process-local profiles below.
 
 ```sh
-gaudium --mme-firmware "$MME" --mme-selftest
-gaudium --no-comm-layer --nic-firmware "$NIC" --nic-selftest
+gaudium --nic-selftest "$NIC"
 ```
 
 Check the authenticated roles and device health after each exit.
-Live commands refuse these firmware flags. The Wave options `--mme-buckets-v2`,
+`--mme-selftest`, `--mme-firmware` and `--nic-firmware` are retired. The Wave options `--mme-buckets-v2`,
 `--q4-step-prefill` and `--build-cache` are retired, and each is refused by name.
 The [Wave qualification results](measurements/qwen4-wave-mme/mme-v2.md#exactness-and-limits)
 document the historical bucket path.
@@ -159,6 +157,27 @@ version, which has no lock, after seven days). For a profile without the NIC
 image, put the SDK's configuration with the larger area beside it as
 `config-wide.json`. Without that file such a load prepares its programs again
 more often and is slower.
+
+NemoChonk (`--nemochonk-direct`) prefers the G2R1 `sram-b` MME profile when
+staged and falls back to `reports` otherwise. The default for V2 FP8-143
+experts is static FP32 products, including on controllers that support routing.
+The one-card Nano comparison in #1606 found that routing slowed prompt reading.
+Set `GAUDIUM_NEMO_V2_COMPACT_MME=1` to test routing on the same firmware.
+When both MME controllers
+advertise `CAP_COMPACT_SRAM_B` and `CAP_COMPACT_PITCHES` (and
+`CAP_COMPACT_ROWS_128` for 64-row slots), `16+`-row `WideMoeSchedule` passes
+route V2 FP8-143 `SRAM-B` expert slots with `CompactTrain` trains that skip
+empty slots and clip partial slot rows, staging per-chunk route words so full
+chunks of a block share one Compact run table and reclaiming only idle
+Compact-table holders when the 512 KiB (`8,192`-run) run-table pool fills across
+widths (if pinned programs exhaust the pool with no eligible idle table holders
+left, preparation fails with `CompactTableSpace`; static fallback applies at
+capability, environment, or route-arena planning time). Joined writing plans
+keep single-chunk blocks (`top_k = 10` up to `4 × 4` packed lanes/rows or 16
+unified rows, `nc_route_gaudi2.o` admits `top_k` in `1..=12`) embedded static.
+Set `GAUDIUM_NEMO_V2_COMPACT_MME=0` or remove the setting to restore the default.
+At teardown each stage logs `v2_moe_prefill`, `v2_moe_writing` and
+`v2_moe_selection` counts alongside `route_arena_bytes`.
 
 Past the first 3,072 positions a step of this model (one row, or the eight
 rows that verify a DFlash2 block) is two programs:
@@ -326,8 +345,7 @@ alone selects read-only discovery. Qwen4's token schedule can also run
 Context Radar and Mind Reader after discovery. For a single asynchronous
 collector on the token plan or Direct DSpine, see the
 [inference observatory](observatory.md). Its observer image covers all
-three features. The legacy NIC flight recorder is unavailable on Direct
-serving. Steering and weight patches follow
+three features. Steering and weight patches follow
 the model's Direct capability.
 
 Set `PROFILE` to a new absolute directory beneath a private, trusted

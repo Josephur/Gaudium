@@ -1,10 +1,13 @@
+//! Tests of what a Direct load checks and starts before the card opens.
+
 use super::*;
 use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+use crate::engine::step_opts::DraftHead;
 use crate::engine::shared::ple_tier::PleTier;
 use crate::engine::{load_engine, EngineConfig, GenEngine, GenParams, GenReport};
 use crate::model_spec::{ModelFamily, ModelSpec, PoolingType};
-use crate::verified::KvDtype;
+use crate::decisions::KvDtype;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -464,12 +467,16 @@ fn embeddings_support_dense_qwen3_and_refuse_incompatible_modes() {
     fs::create_dir_all(&q3_dir).unwrap();
     fs::write(q3_dir.join("config.json"), qwen3_dense_json(false)).unwrap();
 
-    // Dense Qwen3 with embed_mode + pooling succeeds in preflight.
+    // Dense Qwen3 with embed_mode + pooling succeeds in preflight for 1, 3, and 16 slots (#1213).
     let mut cfg = EngineConfig::new(q3_dir.clone(), root.path().join("kernels"));
     cfg.embed_mode = true;
     cfg.embed_pooling = Some(PoolingType::Mean);
-    let plan = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap();
-    assert_eq!(plan.engine(), DirectEngine::Qwen3Embed);
+    for lanes in [1u64, 3, 16] {
+        cfg.lanes = lanes;
+        let plan = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap();
+        assert_eq!(plan.engine(), DirectEngine::Qwen3Embed, "lanes={lanes}");
+    }
+    cfg.lanes = 1;
 
     // Pooling without embedding mode is refused.
     let mut non_emb = EngineConfig::new(q3_dir.clone(), root.path().join("kernels"));
@@ -479,7 +486,7 @@ fn embeddings_support_dense_qwen3_and_refuse_incompatible_modes() {
 
     // Incompatible embedding options fail closed.
     for (label, mutate, needle) in [
-        ("lanes", Box::new(|c: &mut EngineConfig| c.lanes = 2) as Box<dyn Fn(&mut EngineConfig)>, "several lanes"),
+        ("zero-lanes", Box::new(|c: &mut EngineConfig| c.lanes = 0) as Box<dyn Fn(&mut EngineConfig)>, "at least one lane"),
         (
             "drafter",
             Box::new(|c: &mut EngineConfig| {
@@ -1149,6 +1156,9 @@ fn a_load_its_owner_refuses_measures_no_scales() {
         ]
     };
     let mut q3 = both();
+    // (Qwen3 has an FP8 output layer, with scales that are powers of two)
+    q3.pop();
+    q3.push(refused("readout", |c, _| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8Amax, "powers of two"));
     q3.push(refused("context", |c, _| c.max_ctx = 5000, "4096"));
     q3.push(refused("batch context", |c, _| (c.lanes, c.max_ctx) = (2, 5000), "4096"));
     q3.push(refused("expert form", |c, _| c.precision = WeightPrecision::HybridMoeFp8, "BF16 and FP8"));
@@ -1239,7 +1249,7 @@ fn scales_are_measured_on_the_images_of_the_worker() {
     const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
     if std::env::var_os(ALONE).is_none() {
         // (what names images holds for the whole process)
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
+        let run = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .envs([(ALONE, "1"), (NAMES[0], "/server/config.json"), (NAMES[1], "/server/images"), (NAMES[2], "/server/debug")])
             .env_remove("GAUDIUM_FP8_ACT")
@@ -1370,7 +1380,7 @@ fn first_load_calibration_child_strips_parent_drafter_env() {
     use std::os::unix::fs::PermissionsExt;
     const ALONE: &str = "TEST_CALIBRATION_STRIPS_DRAFTER_ENV";
     if std::env::var_os(ALONE).is_none() {
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
+        let run = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .env(ALONE, "1")
             .env("GAUDIUM_DRAFT_FP8", "0")
@@ -1425,7 +1435,7 @@ fn first_load_calibration_child_strips_parent_drafter_env() {
         std::env::remove_var("GAUDIUM_MTP_GATE");
         let mut cfg = EngineConfig::new(q4.clone(), root.path().join("missing-kernels"));
         assert_eq!(cfg.step.draft_fp8, Some(false));
-        assert_eq!(cfg.step.draft_head_fp8, Some(false));
+        assert_eq!(cfg.step.draft_head, Some(DraftHead::Bf16));
         cfg.lanes = lanes;
         cfg.precision = WeightPrecision::Fp8All;
         cfg.spec = Some(SpecConfig {
@@ -1481,7 +1491,7 @@ fn first_load_calibration_child_strips_parent_drafter_env() {
 fn prepare_enforces_kernel_and_firmware_gates_before_calibration_under_synthetic_hbm() {
     const ALONE: &str = "TEST_PREPARE_GATES_SYNTHETIC_HBM";
     if std::env::var_os(ALONE).is_none() {
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut run = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", std::thread::current().name().unwrap()])
             .env(ALONE, "1")
             .env("HABANA_VISIBLE_DEVICES", "");
@@ -1574,7 +1584,7 @@ fn prepare_enforces_kernel_and_firmware_gates_before_calibration_under_synthetic
     for lanes in [1u64, 2] {
         let mut cfg = EngineConfig::new(q4.clone(), root.path().join("missing-kernels"));
         assert_eq!(cfg.step.draft_fp8, Some(false));
-        assert_eq!(cfg.step.draft_head_fp8, Some(false));
+        assert_eq!(cfg.step.draft_head, Some(DraftHead::Bf16));
         cfg.lanes = lanes;
         cfg.precision = WeightPrecision::Fp8All;
         cfg.spec = Some(SpecConfig {
@@ -1607,7 +1617,7 @@ fn a_load_in_this_process_is_checked_on_its_own_images() {
     const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
     if std::env::var_os(ALONE).is_none() {
         // (what names images holds for the whole process)
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut run = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", std::thread::current().name().unwrap()]).env(ALONE, "1");
         for name in NAMES.into_iter().chain(["GAUDIUM_FP8_ACT", "GAUDIUM_CARDS", "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT"]) {
             run.env_remove(name);
@@ -2305,7 +2315,7 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
         // Explicit FP8 / calibration drafter settings are refused on both 1-lane and 2-lane loads.
         for (label, mutate) in [
             ("draft_fp8=true", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
-            ("draft_head_fp8=true", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true))),
+            ("draft_head=fp8", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Fp8))),
             ("draft_fp8_act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(root.path().join("act.txt")))),
             ("draft_fp8_calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(root.path().join("out.txt")))),
         ] {
@@ -2339,15 +2349,21 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
         let mut base = EngineConfig::new(nc_dir.clone(), root.path().join("kernels"));
         base.cards = Some("01:00.0".into());
         base.spec = spec;
+        // (the options that name a part of the drafter are taken where there is one)
+        let takes = |flag: &str| matches!(flag, "--draft-head" | "--draft-fp8") && base.spec.is_some();
         for (flag, mutate) in [
             ("--draft-fp8", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
-            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true))),
-            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(false))),
+            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Fp8))),
+            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Bf16))),
             ("--draft-fp8-act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(root.path().join("draft_act.txt")))),
             ("--draft-fp8-calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(root.path().join("draft_cal.txt")))),
         ] {
             let mut bad = base.clone();
             mutate(&mut bad);
+            if takes(flag) {
+                load.preflight(&bad).unwrap_or_else(|e| panic!("nc {flag}: {e}"));
+                continue;
+            }
             let err = load.preflight(&bad).unwrap_err();
             assert!(err.contains(flag), "nc {flag}: {err}");
             let lf_err = crate::engine::load_formats::loaded(&bad).unwrap_err();
@@ -2432,6 +2448,7 @@ fn qwen3_drafter_checkpoint_is_validated_before_calibration() {
             let mut cfg = EngineConfig::new(model.clone(), root.path().join("kernels"));
             cfg.lanes = lanes;
             cfg.precision = WeightPrecision::Fp8;
+            cfg.step.draft_fp8 = matches!(method, SpecMethod::DSpine { .. }).then_some(true);
             cfg.spec = Some(SpecConfig { method, draft_k: vec![] });
             let table = crate::engine::fp8_pack::act_path_of(&cfg);
             let e1 = load.preflight(&cfg).unwrap_err();
@@ -2542,6 +2559,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
             let mut cfg = EngineConfig::new(q38.clone(), root.path().join("kernels"));
             cfg.lanes = lanes;
             cfg.precision = precision;
+            cfg.step.draft_fp8 = Some(precision == WeightPrecision::Fp8);
             cfg.spec = Some(SpecConfig {
                 method: SpecMethod::DSpine { draft_model: ds_27b.clone() },
                 draft_k: vec![],
@@ -2562,7 +2580,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
                 "dspine --draft-head fp8",
                 {
                     let mut c = base_ds(WeightPrecision::Fp8);
-                    c.step.draft_head_fp8 = Some(true);
+                    c.step.draft_head = Some(DraftHead::Fp8);
                     c
                 },
                 &["--draft-head"],
@@ -2631,8 +2649,8 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
         }
     }
 
-    // 2. Non-measured Qwen3-8B FP8 with `draft_fp8 = None` and missing `--draft-fp8-act` must
-    // refuse the missing table instead of silently falling back to BF16 drafting.
+    // 2. Qwen3-8B FP8 with an FP8 drafter and a missing `--draft-fp8-act` must refuse the missing
+    // table instead of silently falling back to BF16 drafting; a table alone names no format.
     {
         let mut c = EngineConfig::new(q3_8b.clone(), root.path().join("kernels"));
         c.precision = WeightPrecision::Fp8;
@@ -2641,6 +2659,9 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
             draft_k: vec![],
         });
         c.step.draft_fp8_act = Some(missing_act.clone());
+        let err = load.preflight(&c).unwrap_err();
+        assert!(err.contains("--draft-fp8 1"), "{err}");
+        c.step.draft_fp8 = Some(true);
         let err = load.preflight(&c).unwrap_err();
         assert!(err.contains("dspine FP8 table") && err.contains("missing-draft-act.txt"), "{err}");
 
@@ -2664,7 +2685,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
             Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(cal_out.clone()))
                 as Box<dyn Fn(&mut EngineConfig)>,
             Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(valid_draft_act.clone())),
-            Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true)),
+            Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Fp8)),
         ] {
             let mut c = EngineConfig::new(q38.clone(), root.path().join("kernels"));
             c.spec = spec.clone();
@@ -2675,8 +2696,8 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
     }
 
     // 4. Positive preservation through `EngineConfig` -> `DirectLoad::preflight` ->
-    // `qwen3::direct::descriptor`: valid `--draft-fp8-act` is preserved and selects FP8 DSpine
-    // drafting on both Qwen3.8-27B and Qwen3-8B (avoid mutating process-wide
+    // `qwen3::direct::descriptor`: valid `--draft-fp8-act` is preserved beside an FP8 DSpine
+    // on both Qwen3.8-27B and Qwen3-8B (avoid mutating process-wide
     // `GAUDIUM_DRAFT_FP8_ACT` in the parallel lib test binary; env-var parsing is covered in the
     // isolated `direct_load_entry` integration test).
     for (label, model_dir, draft_dir, target_act, lanes) in [
@@ -2685,6 +2706,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
         ("q3-8b 1-lane", &q3_8b, &ds_8b, &q3_8b_target_act, 1u64),
     ] {
         let mut cfg = EngineConfig::new(model_dir.clone(), root.path().join("kernels"));
+        cfg.step.draft_fp8 = Some(true);
         cfg.step.draft_fp8_act = Some(valid_draft_act.clone());
         cfg.lanes = lanes;
         cfg.precision = WeightPrecision::Fp8;
@@ -2706,10 +2728,11 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
         assert!(model.fp8_weights && block.fp8(), "{label}: expected FP8 target + FP8 DSpine");
     }
 
-    // 5. Weight-derived default (no `--draft-fp8-act`, no default file) still passes Qwen3.8-27B FP8.
+    // 5. Weight-derived scales (no `--draft-fp8-act`, no default file) still pass Qwen3.8-27B FP8.
     {
         let mut cfg = EngineConfig::new(q38.clone(), root.path().join("kernels"));
         cfg.precision = WeightPrecision::Fp8;
+        cfg.step.draft_fp8 = Some(true);
         cfg.fp8_act = Some(q38_target_act);
         cfg.spec = Some(SpecConfig {
             method: SpecMethod::DSpine { draft_model: ds_27b },
@@ -2729,7 +2752,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
 #[test]
 fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
     use crate::engine::{shared::drafts::dspine, step_opts::GdnVerify};
-    use crate::verified::LookupMode;
+    use crate::decisions::LookupMode;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[
         ("GAUDIUM_FP8_ACT", None),
@@ -2796,6 +2819,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
         let mut base = EngineConfig::new(q38.clone(), root.path().join("kernels"));
         base.lanes = lanes;
         base.precision = WeightPrecision::Fp8;
+        base.step.draft_fp8 = Some(true);
         base.spec = Some(SpecConfig {
             method: SpecMethod::DSpine { draft_model: ds_27b.clone() },
             draft_k: vec![],
@@ -2870,7 +2894,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
 #[test]
 fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
     use crate::engine::qwen4::direct;
-    use crate::synapse::profiler::ProfileWindow;
+    use crate::profiler::ProfileWindow;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
     let root = TempDir::new("q4-batch-profile");
@@ -3158,4 +3182,132 @@ fn gemma4_check_rejects_wrong_prompt_count_before_prepare_on_unprepared_checkpoi
     // Ordinary non-check loads accept any prompt count.
     let ordinary = DirectLoad::with_h6(&h6);
     assert!(ordinary.check_prompt_count(2).is_ok());
+}
+
+#[test]
+fn qwen3vl_embed_gguf_preflights_plans_bytes_and_refuses_other_ggufs() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None)]);
+    let root = TempDir::new("gguf-embed-8b");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+
+    // Full 36-layer 8B Qwen3-VL-Embedding GGUF (sparse file: exact 8B geometry, ~2 MiB on disk).
+    let gguf = root.path().join("Qwen3-VL-Embedding-8B-Q8_0.gguf");
+    crate::gguf::qwen3::fixture::write_gguf(
+        &gguf,
+        &crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed(),
+    );
+
+    let mut cfg = EngineConfig::new(gguf.clone(), root.path().join("kernels"));
+    cfg.max_ctx = 65_536;
+    cfg.embed_batch = 1024;
+    cfg.lanes = 1;
+
+    // Omitting --precision on a quantised GGUF (Q8_0) is refused before opening the card (#1203).
+    let err = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap_err();
+    assert!(
+        err.contains("GGUF Q8_0") && err.contains("--precision bf16") && err.contains("--precision fp8"),
+        "expected explicit precision refusal, got: {err}"
+    );
+
+    // Explicit --precision bf16 runs BF16 on the card and records GGUF Q8_0 on disk.
+    cfg.precision = WeightPrecision::Bf16;
+    let plan = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap();
+    assert_eq!(plan.engine(), DirectEngine::Qwen3Embed);
+    assert_eq!(plan.spec().disk_format.as_deref(), Some("GGUF Q8_0"));
+    assert!(!plan.spec().fp8_weights);
+    let bf16_bytes = plan.serving_bytes().unwrap();
+    let bf16_plans = crate::engine::qwen3::direct::serving_plans(plan.config(), false, None).unwrap();
+    let bf16_max = bf16_plans.iter().map(|p| p.total_bytes()).max().unwrap();
+    assert_eq!(bf16_bytes, bf16_max);
+    // 8B BF16 embedding at 65,536 context fits well within a 96 GiB card (~28-30 GiB).
+    assert!(bf16_bytes > (20u64 << 30) && bf16_bytes < (35u64 << 30), "bf16_bytes={bf16_bytes}");
+
+    // Explicit --precision fp8 with an activation-scale table also passes and uses less HBM.
+    let table = root.path().join("act_scales_lc.txt");
+    let mut table_text = String::new();
+    for l in 0..36 {
+        for site in ["h", "core", "h2", "m"] {
+            table_text.push_str(&format!("L{l}_{site} 1 16.0 1.0\n"));
+        }
+    }
+    fs::write(&table, table_text).unwrap();
+    let mut fp8_cfg = cfg.clone();
+    fp8_cfg.precision = WeightPrecision::Fp8;
+    fp8_cfg.fp8_act = Some(table);
+    let fp8_plan = DirectLoad::with_h6(&h6).preflight(&fp8_cfg).unwrap();
+    assert_eq!(fp8_plan.engine(), DirectEngine::Qwen3Embed);
+    let fp8_bytes = fp8_plan.serving_bytes().unwrap();
+    let fp8_plans = crate::engine::qwen3::direct::serving_plans(fp8_plan.config(), false, None).unwrap();
+    assert_eq!(fp8_bytes, fp8_plans.iter().map(|p| p.total_bytes()).max().unwrap());
+    assert!(fp8_bytes < bf16_bytes, "FP8 ({fp8_bytes}) should use less HBM than BF16 ({bf16_bytes})");
+
+    // Memory-planned parallel slots (1, 3, 16, 100) all preflight and plan cleanly without a fixed cap (#1213).
+    for lanes in [1u64, 3, 16, 100] {
+        let mut par = cfg.clone();
+        par.lanes = lanes;
+        let p = DirectLoad::with_h6(&h6).preflight(&par).unwrap();
+        assert_eq!(p.engine(), DirectEngine::Qwen3Embed, "lanes={lanes}");
+        assert_eq!(p.serving_bytes().unwrap(), bf16_bytes, "lanes={lanes}");
+    }
+
+    // A BF16-stored GGUF needs no conversion and works with omitted --precision (#1203).
+    let bf16_gguf = root.path().join("Qwen3-VL-Embedding-8B-BF16.gguf");
+    crate::gguf::qwen3::fixture::write_gguf(
+        &bf16_gguf,
+        &crate::gguf::qwen3::fixture::Qwen3GgufOpts {
+            bf16_weights: true,
+            ..crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed()
+        },
+    );
+    let auto_bf16 = EngineConfig::new(bf16_gguf, root.path().join("kernels"));
+    let auto_plan = DirectLoad::with_h6(&h6).preflight(&auto_bf16).unwrap();
+    assert_eq!(auto_plan.spec().disk_format.as_deref(), Some("GGUF BF16"));
+    assert!(!auto_plan.spec().fp8_weights);
+
+    // Plan cache key notices edits to a single GGUF file.
+    let key1 = crate::engine::direct_plans::made_of(&cfg, &[]);
+    let len = fs::metadata(&gguf).unwrap().len();
+    fs::OpenOptions::new().write(true).open(&gguf).unwrap().set_len(len + 32).unwrap();
+    let key2 = crate::engine::direct_plans::made_of(&cfg, &[]);
+    assert_ne!(key1, key2, "single-file GGUF edit must invalidate plan key");
+
+    // Non-embedding causal Qwen3 GGUF (including tied-head + add_eos_token=true) stays refused
+    // with #783 unless the user explicitly asks for embeddings (#1212).
+    let causal = root.path().join("qwen3-causal.gguf");
+    crate::gguf::qwen3::fixture::write_gguf(
+        &causal,
+        &crate::gguf::qwen3::fixture::Qwen3GgufOpts {
+            arch: "qwen3",
+            is_embedding: false,
+            tied_head: true,
+            add_eos: Some(true),
+            ..crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed()
+        },
+    );
+    let err = DirectLoad::with_h6(&h6)
+        .preflight(&EngineConfig::new(causal.clone(), root.path().join("kernels")))
+        .unwrap_err();
+    assert!(err.contains("#783"), "tied causal Qwen3 GGUF must stay refused: {err}");
+    let mut explicit_emb = EngineConfig::new(causal, root.path().join("kernels"));
+    explicit_emb.embed_mode = true;
+    explicit_emb.precision = WeightPrecision::Bf16;
+    assert_eq!(
+        DirectLoad::with_h6(&h6).preflight(&explicit_emb).unwrap().engine(),
+        DirectEngine::Qwen3Embed
+    );
+
+    // Missing tensor in embedding GGUF fails preflight before card open, naming the tensor.
+    let broken = root.path().join("broken-embed.gguf");
+    crate::gguf::qwen3::fixture::write_gguf(
+        &broken,
+        &crate::gguf::qwen3::fixture::Qwen3GgufOpts {
+            omit_tensor: Some("blk.12.ffn_up.weight"),
+            ..crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed()
+        },
+    );
+    let err = DirectLoad::with_h6(&h6)
+        .preflight(&EngineConfig::new(broken, root.path().join("kernels")))
+        .unwrap_err();
+    assert!(err.contains("blk.12.ffn_up.weight"), "{err}");
 }

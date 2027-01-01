@@ -149,6 +149,7 @@ fn run_with_capture_cancel(
     if let Some(rank) = cancel_rank {
         *seen.prefix_fault.lock().unwrap() = Some(cards::PrefixFault {
             rank, upload: false, cancel: Some(jobs[0].cancel.clone()),
+            short_frame: false,
         });
     }
     let mut persistence = Default::default();
@@ -182,7 +183,7 @@ fn run_with_capture_cancel(
 }
 
 /// Every user got what it gets alone, and the four cards agree on every lane at the end.
-// TODO(rusty-bends-overhaul): what enters the pipeline for a lane leaves it on every card: at the
+// TODO(proof #1217): what enters the pipeline for a lane leaves it on every card: at the
 // end all cards hold the same text for every lane.
 fn check(setup: Setup, users: &[User], out: &Outcome) {
     let (mut drafted, mut kept) = (0, 0);
@@ -442,7 +443,7 @@ fn one_user_alone_is_never_held() {
 
 /// The lanes' slots on the four cards of Flash: the bytes of the caches grow by the same amount
 /// with every lane, and a context that does not fit is refused with numbers before a card opens.
-// TODO(rusty-bends-overhaul): the cache bytes of `lanes` lanes are `lanes` times those of one, on
+// TODO(proof #1217): the cache bytes of `lanes` lanes are `lanes` times those of one, on
 // every card, and no card's plan exceeds what it can use.
 #[test]
 fn up_to_sixteen_users_on_four_stages_are_planned_or_refused_with_numbers() {
@@ -626,7 +627,7 @@ pub(crate) fn http_engine(
     mtp: bool,
 ) -> (super::engine::NemoChonkEngine, HttpTrace) {
     let kv = match spec.kv_dtype {
-        crate::verified::KvDtype::KvFp8 => CACHE_FMT_FP8,
+        crate::decisions::KvDtype::KvFp8 => CACHE_FMT_FP8,
         _ => CACHE_FMT_BF16,
     };
     let setup = Setup {

@@ -73,7 +73,7 @@ fn starts(track: &Mp4VideoTrack, i: usize, file: &[u8]) -> Result<Entry, Mp4Erro
 
 /// [`starts`] for every sample. In HEVC it comes from the bytes that the decoder gets, as odd units may
 /// hide a picture or look like one. The parameter sets, which stand in front of many samples, are read once.
-// TODO(rusty-bends-overhaul): this is the type by which the decoder starts, or leaves a picture out; the
+// TODO(proof #1217): this is the type by which the decoder starts, or leaves a picture out; the
 // bytes read are at most those of the file and of the sets, however many samples there are.
 fn entries(track: &Mp4VideoTrack, file: &[u8], stop: &dyn Fn() -> Option<String>) -> Result<Vec<Entry>, String> {
     let sets = [&track.params.vps, &track.params.sps, &track.params.pps].into_iter().flatten();
@@ -119,7 +119,7 @@ fn across(entries: &[Entry], i: usize) -> Range<usize> {
 
 /// What the decoder of part `p` does: its samples, each with whether its picture is taken, up to the
 /// last one that is. Pictures that lean on the part before are taken there, at its end.
-// TODO(rusty-bends-overhaul): over all parts every wanted picture is taken exactly once, except those
+// TODO(proof #1217): over all parts every wanted picture is taken exactly once, except those
 // that lean on what comes before the first sample.
 fn steps(entries: &[Entry], p: &Range<usize>, wanted: impl Fn(usize) -> bool) -> Vec<(usize, bool)> {
     let leads = |i: usize| entries[i] == Entry::Leading;
@@ -132,7 +132,7 @@ fn steps(entries: &[Entry], p: &Range<usize>, wanted: impl Fn(usize) -> bool) ->
 
 /// Splits the samples into parts that can be decoded on their own. `open`: whether also at sample `i`
 /// when it starts an open group; its key frame is then decoded twice.
-// TODO(rusty-bends-overhaul): the parts cover all samples in order, and every part's frames are shown
+// TODO(proof #1217): the parts cover all samples in order, and every part's frames are shown
 // after all frames of the parts before it, but for those that lean across.
 fn parts(entries: &[Entry], places: &[usize], open: impl Fn(usize) -> bool) -> Vec<Range<usize>> {
     let n = entries.len();
@@ -160,7 +160,7 @@ const REFERENCE_ROOM: u64 = 2 << 30;
 
 /// How many cores may decode pictures of this size at once: each stream can hold 17 frames of up to
 /// two bytes a pixel. One always may.
-// TODO(rusty-bends-overhaul): the streams of a track hold at most the room, or are one.
+// TODO(proof #1217): the streams of a track hold at most the room, or are one.
 fn streams((width, height): (u32, u32)) -> usize {
     let one = (u64::from(width) * u64::from(height)).saturating_mul(2 * 17);
     (REFERENCE_ROOM / one.max(1)).clamp(1, 32) as usize
@@ -325,7 +325,7 @@ fn decode_entries<T: Clone + Send>(
 /// [`decode_parts`], and once more with one worker when several could not decode a file with open groups:
 /// a parameter set may stand before such a group and not again at its key frame. Not for the cores
 /// of a card, which get no file again that was refused.
-// TODO(rusty-bends-overhaul): at most two runs under one `stop`; the second has one worker, and starts
+// TODO(proof #1217): at most two runs under one `stop`; the second has one worker, and starts
 // when those of the first are gone.
 pub(crate) fn decode_parts_or_in_order<T: Clone + Send>(
     workers: usize,
@@ -347,7 +347,7 @@ pub(crate) fn decode_parts_or_in_order<T: Clone + Send>(
 
 /// What stands at each of the places `kept`. A stream may hide a frame, or start with some that lean
 /// on a part that was cut off: the nearest one that was decoded stands in. (`None`: there is none.)
-// TODO(rusty-bends-overhaul): a frame is copied only when more than one place shows it.
+// TODO(proof #1217): a frame is copied only when more than one place shows it.
 fn shown<T: Clone>(mut taken: BTreeMap<usize, T>, kept: &[usize]) -> Option<Vec<T>> {
     let nearest = |k: usize| {
         let (before, after) = (taken.range(..=k).next_back(), taken.range(k..).next());
@@ -409,7 +409,7 @@ mod tests {
         assert_eq!(taken(&p[0], &[2, 4]), [(0, false), (1, false), (2, true)]);
         assert_eq!(taken(&p[1], &[2, 4]), [(4, true)]);
         assert_eq!(taken(&p[0], &[5]).len(), 6);
-        assert_eq!([taken(&p[1], &[5]), taken(&p[2], &[5])], [[], []]);
+        assert!(taken(&p[1], &[5]).is_empty() && taken(&p[2], &[5]).is_empty());
     }
 
     /// Stands in for a decoder: starts at a key frame, leaves out what leans on the part before it, and

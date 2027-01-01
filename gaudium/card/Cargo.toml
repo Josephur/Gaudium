@@ -4,22 +4,18 @@ version = "0.0.3"
 edition = "2021"
 license = "MIT"
 
-# The native driver selects the assembly leaf. Cargo uses its intrinsics.
+# The native driver sets this feature. Cargo never does.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native"))'] }
 
 [features]
 default = []
-rusty-bends = ["gaudium-base/rusty-bends"]
 rattle = ["gaudium-base/rattle"]
 rattle-trial = ["rattle", "gaudium-base/rattle-trial"]
 test-support = ["gaudium-base/test-support"]
 
 [dependencies]
 gaudium-base = { path = "../base" }
-g2cf-proto.workspace = true
-g2cf-mme-desc.workspace = true
-g2cf-exec.workspace = true
 
 [dev-dependencies]
 gaudium-base = { path = "../base", features = ["test-support"] }

@@ -184,6 +184,7 @@ pub(super) mod inner {
                 .replace("{carried}", &format!("{:?}", params.pen_carried))
                 .replace("{plain}", &params.non_speculative.to_string())
                 .replace("{spec_k}", &format!("{:?}", params.spec_k))
+                .replace("{draft_tokens}", &params.draft_tokens.to_string())
                 .replace(
                     "{sampler}",
                     &format!(
@@ -427,6 +428,7 @@ pub(super) mod inner {
             tier: Arc::clone(&tier),
         };
         let state = Arc::new(AppState {
+            ui_page: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             images: None,
             refused: Refusals::new(),
@@ -457,6 +459,7 @@ pub(super) mod inner {
                 xray: false,
                 per_model: Vec::new(),
                 draft_k: Vec::new(),
+                draft_tokens: None,
                 draft_step: crate::engine::step_opts::StepOpts::default(),
                 vision: true,
                 vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
@@ -693,6 +696,7 @@ pub(super) mod inner {
         edit(&mut model);
         let engine = h.state.slot.lock().unwrap().engine.take();
         let state = Arc::new(AppState {
+            ui_page: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             images: None,
             refused: Refusals::new(),
@@ -859,6 +863,7 @@ pub(super) mod inner {
         };
         let engine = h.state.slot.lock().unwrap().engine.take();
         let state = Arc::new(AppState {
+            ui_page: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             images: None,
             refused: Refusals::new(),
@@ -1411,6 +1416,7 @@ pub(super) mod inner {
         let mut cfg = h.state.cfg.clone();
         cfg.parallel = n as u64;
         let state = Arc::new(AppState {
+            ui_page: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             images: None,
             refused: Refusals::new(),

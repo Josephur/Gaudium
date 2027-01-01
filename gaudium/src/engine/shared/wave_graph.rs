@@ -1,6 +1,6 @@
-//! Graph sections of the Synapse (Wave) recipes that more than one family appends.
+//! Dense products in the step graphs of more than one family.
 
-use crate::graph::{DataType as SynDataType, GraphBuilder, TensorId};
+use crate::graph::{DataType, GraphBuilder, TensorId};
 
 /// Helper: BF16 linear projection `y {N, T} = W {K, N}^T . x {K, T}`.
 pub(crate) fn add_linear_bf16(
@@ -47,11 +47,11 @@ pub(crate) fn add_linear_bf16_as(
             crate::engine::fp8_graph::add_linear_fp8_interm(gb, x, w_name, k, n, t, y_name)
         };
     }
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[k, n]);
+    let w = gb.get_or_add_persistent_tensor(w_name, DataType::Bf16, &[k, n]);
     let y = if y_persistent {
-        gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t])
+        gb.add_persistent_tensor(y_name, DataType::Bf16, &[n, t])
     } else {
-        gb.add_intermediate(y_name, SynDataType::Bf16, &[n, t])
+        gb.add_intermediate(y_name, DataType::Bf16, &[n, t])
     };
     gb.op_gemm(format!("{y_name}_gemm"), x, w, y, false, true);
     y

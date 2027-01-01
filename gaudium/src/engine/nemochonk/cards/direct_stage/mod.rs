@@ -49,7 +49,7 @@ use wire::*;
 
 use super::decode_cache::{
     batch_chunk_sizes, compile_cached_mtp_batch_program, compile_cached_mtp_program, ctx_bucket_for,
-    mtp_prime_max_rows_for_scratch, mtp_prime_only_bytes_needed, open_wide_moe_schedule,
+    mtp_prime_max_rows_for_scratch, mtp_prime_only_bytes_needed, open_wide_moe_schedule_with_caps,
     pinned_row_cat, plan_mtp_prime_only_dag, prepare_wide_moe_program, probe_mtp_prime_only_dag,
     step_ctx_bucket, CachedMtpProgram, DecodeProgramKey, ExpertClass, MtpBatchCtrlLayout,
     MtpBatchDraftInput, MtpBatchKey, MtpBatchLaneKey, MtpCtrlLayout, MtpDraftHeadMode,
@@ -65,8 +65,8 @@ use super::decode_stage_join::{
         PACKED_MAX_LANES, PACKED_MAX_ROWS, PACKED_MIN_LANES,
     },
     require_bf16_join,
-    CachedUnifiedWritingProgram, HeadLogitsLayout, HeadPick, HeadPickKind, StageOrder, BF16_JOIN_ENV, STAGE_ORDER_ENV,
-    UNIFIED_WRITING_MAX_ROWS,
+    CachedUnifiedWritingProgram, HeadLogitsLayout, HeadPick, HeadPickKind, StageOrder,
+    V2MoeBlockCounts, BF16_JOIN_ENV, STAGE_ORDER_ENV, UNIFIED_WRITING_MAX_ROWS,
 };
 use super::prefill_cache::{
     can_use_cached_prefill, CachedPrefillProgram,
@@ -74,7 +74,10 @@ use super::prefill_cache::{
     SHORT_TILE_ROWS,
 };
 use super::live_bench::spawn_scoped_card_process;
-use super::window_fit::{inserted, settled, try_single_or_flush, undone, Admission, PrepareError, ReclaimMode, Released};
+use super::window_fit::{
+    inserted, settled, try_single_or_flush, try_single_or_flush_with_tables, undone, Admission,
+    PrepareError, ReclaimMode, ReclaimTarget, Released,
+};
 use crate::engine::multi_card::telemetry::cluster_reporter;
 use super::pci::{parse_pci_list, resolve_pci_cards};
 use super::stage_loader::compact;
@@ -127,8 +130,9 @@ use crate::engine::nemochonk::experts::weights::{
     V2Fp8WeightsPlan,
 };
 use crate::engine::nemochonk::experts::wide::{
-    check_v2_overlap, prefill_chain_from_env, BankStorage, WideMoeOptions,
-    WideMtpSchedule, MAX_WIDE_MOE_ROWS, SRAM_BANK_BUDGET_BYTES, V2_MAX_WIDE_MOE_ROWS, V2_SRAM_BANK_MAX_BYTES,
+    check_v2_overlap, prefill_chain_from_env, BankStorage, WideMoeOptions, WideMtpSchedule,
+    MAX_WIDE_MOE_ROWS, SRAM_BANK_BUDGET_BYTES, V2_COMPACT_MIN_ROWS, V2_MAX_WIDE_MOE_ROWS,
+    V2_SRAM_BANK_MAX_BYTES,
 };
 use crate::engine::nemochonk::recurrent::{
     gdp_dag_predecessors, lower_gate_strided, lower_grid, lower_post, lower_prep,
@@ -221,10 +225,108 @@ fn format_cache_close_line(
     )
 }
 
+/// Classification of one compiled or executed V2 FP8-143 MoE block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum V2MoeProgramKind {
+    /// `rows >= 16` V2 FP8-143 SRAM-B block compiled with routed `CompactTrain::fp32_with_layout`.
+    Routed,
+    /// `rows >= 16` V2 FP8-143 block compiled with static `Operation::Fp32` (capability gate,
+    /// `GAUDIUM_NEMO_V2_COMPACT_MME=0`, paired `D_exp_live <= 640`, or route-arena fallback).
+    StaticWide,
+    /// `rows < 16` single-chunk V2 FP8-143 block compiled with static `Operation::Fp32`.
+    StaticShort,
+}
+
+impl V2MoeProgramKind {
+    pub(crate) fn of(rows: u32, routed: bool) -> Self {
+        if routed {
+            Self::Routed
+        } else if rows >= V2_COMPACT_MIN_ROWS {
+            Self::StaticWide
+        } else {
+            Self::StaticShort
+        }
+    }
+}
+
+/// Cumulative runtime compilation and execution evidence for V2 FP8-143 MoE program selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct V2MoeSelectionStats {
+    pub compiled_routed: u64,
+    pub compiled_static_wide: u64,
+    pub compiled_static_short: u64,
+    pub executed_routed: u64,
+    pub executed_static_wide: u64,
+    pub executed_static_short: u64,
+}
+
+impl V2MoeSelectionStats {
+    pub(crate) fn note_compiled(&mut self, kind: V2MoeProgramKind, blocks: u64) {
+        match kind {
+            V2MoeProgramKind::Routed => self.compiled_routed += blocks,
+            V2MoeProgramKind::StaticWide => self.compiled_static_wide += blocks,
+            V2MoeProgramKind::StaticShort => self.compiled_static_short += blocks,
+        }
+    }
+
+    pub(crate) fn note_executed(&mut self, kind: V2MoeProgramKind, blocks: u64) {
+        match kind {
+            V2MoeProgramKind::Routed => self.executed_routed += blocks,
+            V2MoeProgramKind::StaticWide => self.executed_static_wide += blocks,
+            V2MoeProgramKind::StaticShort => self.executed_static_short += blocks,
+        }
+    }
+
+    pub(crate) fn note_compiled_counts(&mut self, counts: V2MoeBlockCounts) {
+        self.compiled_routed += u64::from(counts.routed);
+        self.compiled_static_wide += u64::from(counts.static_wide);
+        self.compiled_static_short += u64::from(counts.static_short);
+    }
+
+    pub(crate) fn note_executed_counts(&mut self, counts: V2MoeBlockCounts) {
+        self.executed_routed += u64::from(counts.routed);
+        self.executed_static_wide += u64::from(counts.static_wide);
+        self.executed_static_short += u64::from(counts.static_short);
+    }
+
+    pub(crate) fn plus(self, other: Self) -> Self {
+        Self {
+            compiled_routed: self.compiled_routed + other.compiled_routed,
+            compiled_static_wide: self.compiled_static_wide + other.compiled_static_wide,
+            compiled_static_short: self.compiled_static_short + other.compiled_static_short,
+            executed_routed: self.executed_routed + other.executed_routed,
+            executed_static_wide: self.executed_static_wide + other.executed_static_wide,
+            executed_static_short: self.executed_static_short + other.executed_static_short,
+        }
+    }
+
+    pub(crate) fn format_named_close_line(
+        &self,
+        rank: usize,
+        label: &str,
+        route_arena_bytes: u64,
+    ) -> String {
+        format!(
+            "[stage {rank}] {label}: compiled_routed={} compiled_static_wide={} compiled_static_short={} executed_routed={} executed_static_wide={} executed_static_short={} route_arena_bytes={route_arena_bytes}\n",
+            self.compiled_routed,
+            self.compiled_static_wide,
+            self.compiled_static_short,
+            self.executed_routed,
+            self.executed_static_wide,
+            self.executed_static_short,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn format_close_line(&self, rank: usize, route_arena_bytes: u64) -> String {
+        self.format_named_close_line(rank, "v2_moe_selection", route_arena_bytes)
+    }
+}
+
 /// Emits one complete newline-terminated diagnostic record in a single `write_all` call so
 /// concurrent multi-card worker processes sharing one open file description (`>"$log" 2>&1`) or
 /// pipe (`<= PIPE_BUF`) never interleave format fragments mid-line.
-// TODO(rusty-bends-overhaul): every stage stderr record ends in `'\n'`, contains no interior
+// TODO(proof #1217): every stage stderr record ends in `'\n'`, contains no interior
 // newline, and is emitted via one `write_all` call (`<= PIPE_BUF` bytes).
 fn write_single_line(dst: &mut impl Write, line: &str) {
     debug_assert!(line.ends_with('\n'));
@@ -246,13 +348,13 @@ const HEAD_F32_COLS_BLOCK: u32 = 16_384;
 /// in ONE single segment across all trunk blocks (`run_gdp_mixer` sub-tiles the recurrence core
 /// internally into `<= 256`-row `GdpTile` / padded `GdpTileEnd` / `< 16`-row `gdp_grid` sub-chunks
 /// with bit-exact state handoff).
-// TODO(rusty-bends-overhaul): segments partition `[start_pos, start_pos + rows)` contiguously with
+// TODO(proof #1217): segments partition `[start_pos, start_pos + rows)` contiguously with
 // `1 <= sub_rows <= max_wide` and `use_wide == (sub_rows >= GDP_CHUNK_TOKENS)`.
 /// Splits `rows` tokens starting at `start_pos` into stage segments `(cur_pos, sub_rows, use_wide)`.
 /// When `snapshot_for_rollback` is true and `rows <= GDP_CHUNK_TOKENS`, keeps the entire verify
 /// block as ONE unsplit `gdp_preps + gdp_grid(SLOTS=2)` segment so a 16-token boundary crossing
 /// never overwrites `S[par]` or `prev_conv_slot` before rollback.
-// TODO(rusty-bends-overhaul): speculative verify (`snapshot_for_rollback && rows <= 16`)
+// TODO(proof #1217): speculative verify (`snapshot_for_rollback && rows <= 16`)
 // always emits exactly one non-wide segment covering `[start_pos, start_pos + rows)`.
 pub(crate) fn plan_stage_segments_for(
     start_pos: u64,
@@ -266,7 +368,7 @@ pub(crate) fn plan_stage_segments_for(
     plan_stage_segments(start_pos, rows, max_wide_sub_rows)
 }
 
-// TODO(rusty-bends-overhaul): the segments cover the rows once, in order, each of `max_wide`, a
+// TODO(proof #1217): the segments cover the rows once, in order, each of `max_wide`, a
 // supported tile width, or at most 1,024 rows.
 pub(crate) fn plan_stage_segments(
     start_pos: u64,
@@ -309,7 +411,7 @@ pub(crate) enum GdpSubChunk {
 }
 
 /// Plans bit-exact GDP recurrence sub-chunks partitioning `[cur_pos, cur_pos + sub_rows)`.
-// TODO(rusty-bends-overhaul): sub-chunks partition `0..sub_rows` contiguously; `WideFull` has
+// TODO(proof #1217): sub-chunks partition `0..sub_rows` contiguously; `WideFull` has
 // `pos % 16 == 0 && rows % 16 == 0 && rows <= 256`; `WidePadded` has `pos % 32 == 0 && can_pad_tile`
 // so `gdp_last`'s local `par = (valid >> 4) & 1` equals global `((pos + valid) >> 4) & 1`.
 pub(crate) fn plan_gdp_subchunks(
@@ -391,7 +493,7 @@ pub(crate) fn hbm_scan_chunk_rows(active_keys: u32, sub_rows: u32, raw_bf16: boo
 
 /// Carves [`DsaIndexerWork`] and appends any reused spans matching [`lower_indexer_scan`]'s exact
 /// single-stage vs two-stage boundary ([`DsaGeometry::uses_two_stage_scan`]).
-// TODO(rusty-bends-overhaul): prove `raw_alt` is allocated only when `geom.decode_idx_fastpath`,
+// TODO(proof #1217): prove `raw_alt` is allocated only when `geom.decode_idx_fastpath`,
 // `n_batches >= 2`, and `scan_sc.remaining_bytes() >= raw_bytes` so tight scratch degrades
 // cleanly to single-bank `raw_alt: None` without OOM, and every allocated `raw_alt` is pushed to
 // `scan_reuse`.
@@ -581,6 +683,7 @@ pub struct DirectStageBackend {
     bank: KernelBank,
     routes: Option<Routes>,
     has_compact_mme: bool,
+    mme_pair_caps: [u32; 2],
     moe_scales_normal: BTreeMap<usize, [bool; 2]>,
     moe_v2_plans: BTreeMap<usize, V2Fp8WeightsPlan>,
     mtp_scales_normal: Vec<[bool; 2]>,
@@ -606,6 +709,8 @@ pub struct DirectStageBackend {
     decode_packed_cache: DecodePackedCache,
     prefill_cache: PreparedProgramCache<PrefillProgramKey, CachedPrefillProgram>,
     wide_moe_cache: PreparedProgramCache<WideMoeCacheKey, Vec<PreparedDag>>,
+    wide_moe_v2_kinds: BTreeMap<WideMoeCacheKey, V2MoeProgramKind>,
+    v2_moe_selection: V2MoeStageSelection,
     mtp_cache: PreparedProgramCache<MtpProgramKey, CachedMtpProgram>,
     bypass_decode_cache: bool,
     packed_step_enabled: bool,
@@ -644,6 +749,26 @@ fn tile_outputs(last_stage: bool, has_mtp: bool) -> (bool, bool) {
     (last_stage, last_stage && has_mtp)
 }
 
+/// Per-stage V2 FP8-143 MoE selection split between reading/prefill and writing/decode passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct V2MoeStageSelection {
+    pub prefill: V2MoeSelectionStats,
+    pub writing: V2MoeSelectionStats,
+}
+
+impl V2MoeStageSelection {
+    pub(crate) fn of_mut(&mut self, class: ExpertClass) -> &mut V2MoeSelectionStats {
+        match class {
+            ExpertClass::Reading => &mut self.prefill,
+            ExpertClass::Writing => &mut self.writing,
+        }
+    }
+
+    pub(crate) fn total(&self) -> V2MoeSelectionStats {
+        self.prefill.plus(self.writing)
+    }
+}
+
 fn wide_moe_key(
     block_idx: usize,
     sub_rows: u32,
@@ -665,7 +790,7 @@ fn wide_moe_key(
 /// A caller without coverage spares those of its own row count, so an uncached tile can keep a
 /// full pass too.
 /// Page pressure still uses the shared age order. No extra pins survive insertion.
-// TODO(rusty-bends-overhaul): coverage requires the exact block, class, row count and four
+// TODO(proof #1217): coverage requires the exact block, class, row count and four
 // addresses, and can only change the choice among idle, unprotected eviction candidates.
 fn cache_wide_moe<V>(
     wide: &mut PreparedProgramCache<WideMoeCacheKey, V>,
@@ -691,7 +816,7 @@ fn cache_wide_moe<V>(
     let incoming_covered = prefer && covered(&key);
     // The rest of a prompt runs in widths without a prompt program. Two such widths together would
     // push out the experts of full tiles, and the next prompt would build those again.
-    // TODO(rusty-bends-overhaul): without coverage of its own, an incoming expert replaces a covered one only
+    // TODO(proof #1217): without coverage of its own, an incoming expert replaces a covered one only
     // when every idle, unprotected Reading expert is covered or of the incoming row count.
     wide.try_insert_preferring_if_idle(
         flight, key, value, &[],
@@ -715,7 +840,7 @@ pub(super) struct PrefillPoolPinCheck {
 /// Computes required free command pages before compiling a `prefill_cache` entry of size
 /// `need_prefill_pages` while strictly preserving `all_moe_pages` (`wide_moe_cache`) and
 /// `decode_reserve` (`decode_cache` / `mtp_cache`).
-// TODO(rusty-bends-overhaul): target_free >= need_prefill_pages + missing_moe + missing_decode,
+// TODO(proof #1217): target_free >= need_prefill_pages + missing_moe + missing_decode,
 // so whenever free_pages >= target_free, compiling the prefill entry cannot displace wide_moe_cache
 // or decode_cache entries from the 32,766-page SCAL command pool.
 pub(super) fn prefill_pool_pin_target_free(
@@ -739,7 +864,7 @@ pub(super) fn prefill_pool_pin_target_free(
 ///
 /// The `optional` programs go first, whatever their age: a tile runs without them, in the program
 /// they stand beside.
-// TODO(rusty-bends-overhaul): only idle, unpinned, unspared `prefill_cache` entries are released
+// TODO(proof #1217): only idle, unpinned, unspared `prefill_cache` entries are released
 // (exactly once each); `wide_moe_cache` and `decode_cache` eviction counts remain strictly unchanged;
 // no other program is released while an idle, unspared optional one is left.
 #[allow(clippy::too_many_arguments)]
@@ -766,7 +891,7 @@ pub(super) fn reclaim_prefill_only_for_pool_pin<K: Ord + Copy, V, S>(
 }
 
 /// Makes `room` by releasing `optional` prompt programs alone, oldest first.
-// TODO(rusty-bends-overhaul): releases idle, unpinned, unspared optional programs and nothing else.
+// TODO(proof #1217): releases idle, unpinned, unspared optional programs and nothing else.
 pub(super) fn optional_prefill_room<K: Ord + Copy, V, S>(
     prefill_cache: &mut PreparedProgramCache<K, V>,
     flight: &SramFlightGuard,
@@ -784,7 +909,7 @@ pub(super) fn optional_prefill_room<K: Ord + Copy, V, S>(
 /// `prefill_cache`, `mtp_cache`, `decode_cache`) as far as `mode` goes ([`reclaim::idle`]),
 /// failing closed if `live.sram_guard` reports any in-flight program and strictly sparing pinned
 /// and caller-spared entries.
-// TODO(rusty-bends-overhaul): no eviction occurs while `!live.sram_guard.is_idle()`, every
+// TODO(proof #1217): no eviction occurs while `!live.sram_guard.is_idle()`, every
 // evicted PreparedDag is released exactly once on `live.session`, and no pinned or spared key is
 // evicted while actively executing.
 #[allow(clippy::too_many_arguments)]
@@ -867,7 +992,7 @@ fn reclaim_step_pages(
     packed: &mut DecodePackedCache, beside: &[MtpProgramKey], prefill_before_wide: bool,
 ) -> Result<bool, String> {
     let gone = Released::default();
-    // TODO(rusty-bends-overhaul): only idle, unpinned packed programs participate in a refusal retry.
+    // TODO(proof #1217): only idle, unpinned packed programs participate in a refusal retry.
     match mode {
         ReclaimMode::Incremental(target) => {
             if make_all_caches_room(
@@ -892,9 +1017,79 @@ fn reclaim_step_pages(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reclaim_step_compact_tables(
+    live: &mut LiveCardSession,
+    mode: ReclaimMode,
+    before: (usize, usize),
+    rank: usize,
+    reason: &str,
+    profile_enabled: bool,
+    wide: &mut PreparedProgramCache<WideMoeCacheKey, Vec<PreparedDag>>,
+    prefill: &mut PreparedProgramCache<PrefillProgramKey, CachedPrefillProgram>,
+    decode: &mut PreparedProgramCache<DecodeProgramKey, CachedUnifiedWritingProgram>,
+    mtp: &mut PreparedProgramCache<MtpProgramKey, CachedMtpProgram>,
+    packed: &mut DecodePackedCache,
+    beside: &[MtpProgramKey],
+) -> Result<bool, String> {
+    let ev_before = wide.stats().evictions
+        + prefill.stats().evictions
+        + decode.stats().evictions
+        + mtp.stats().evictions
+        + packed.stats().evictions;
+    let flight = &live.sram_guard;
+    let session = &mut live.session;
+    let ok = reclaim::compact_tables_across_caches(
+        mode,
+        before,
+        flight,
+        session,
+        |s| (s.free_compact_table_runs(), s.largest_compact_table_runs()),
+        wide,
+        prefill,
+        decode,
+        mtp,
+        &[],
+        beside,
+        |dags| dags.iter().any(|d| d.compact_records().is_some()),
+        CachedPrefillProgram::holds_compact_tables,
+        |p: &CachedUnifiedWritingProgram| {
+            p.dags.iter().any(|d| d.compact_records().is_some())
+        },
+        |m| m.dags.iter().any(|d| d.compact_records().is_some()),
+        |s, old| release(s, old),
+        |s, old| old.release(s),
+        |s, old| release(s, old.dags),
+        |s, old| release(s, old.dags),
+        |p: &super::decode_stage_join::packed::CachedPackedWritingProgram| {
+            p.dags.iter().any(|d| d.compact_records().is_some())
+        },
+        |f, m, s, r, rel| packed.make_room_matching_if_idle(f, m, s, r, rel),
+        |s, old| old.release(s),
+    )?;
+    let ev_after = wide.stats().evictions
+        + prefill.stats().evictions
+        + decode.stats().evictions
+        + mtp.stats().evictions
+        + packed.stats().evictions;
+    let freed = ev_after.saturating_sub(ev_before);
+    if profile_enabled && freed > 0 {
+        write_stage_stderr_line(&format!(
+            "[PROFILE evict_tables stage {rank} reason={reason}] freed={freed} free_runs={} largest_runs={} wide={} prefill={} decode={} mtp={} tier={mode:?}\n",
+            session.free_compact_table_runs(),
+            session.largest_compact_table_runs(),
+            wide.stats().entries,
+            prefill.stats().entries,
+            decode.stats().entries,
+            mtp.stats().entries,
+        ));
+    }
+    Ok(ok)
+}
+
 /// Single plain windows use the actual owner allocation. Discovery can decline before staging
 /// anything. Split programs keep their own lowering and release all partial DAGs on failure.
-// TODO(rusty-bends-overhaul): only a pure discovery refusal can enter the conservative path after a probe.
+// TODO(proof #1217): only a pure discovery refusal can enter the conservative path after a probe.
 #[allow(clippy::too_many_arguments)]
 fn prepare_stage_program<T>(
     live: &mut LiveCardSession,
@@ -911,23 +1106,56 @@ fn prepare_stage_program<T>(
     mut compile: impl FnMut(&mut DagSession, Admission) -> Result<T, PrepareError>,
 ) -> Result<T, String> {
     // (ahead of a prompt, prompt programs stay and the wide ones go; the pool pin gives up prompts first)
-    let mut reclaim = |live: &mut LiveCardSession, request: ReclaimMode| {
-        let gone = Released::default();
-        if matches!((&request, &mode), (ReclaimMode::Reading(_), PrepareMode::PinnedPrompt { all: true }))
-            && gone.behind(prefill.release_unpinned_if_idle(&live.sram_guard, &[], |old| gone.note(old.release(&mut live.session))))? > 0
-        {
-            return Ok(true);
+    let mut reclaim = |live: &mut LiveCardSession, target: ReclaimTarget| match target {
+        ReclaimTarget::CommandPages(request) => {
+            let gone = Released::default();
+            if matches!(
+                (&request, &mode),
+                (ReclaimMode::Reading(_), PrepareMode::PinnedPrompt { all: true })
+            ) && gone.behind(prefill.release_unpinned_if_idle(
+                &live.sram_guard,
+                &[],
+                |old| gone.note(old.release(&mut live.session)),
+            ))? > 0
+            {
+                return Ok(true);
+            }
+            reclaim_step_pages(
+                live,
+                request,
+                rank,
+                reason,
+                profile_enabled,
+                wide,
+                prefill,
+                decode,
+                mtp,
+                packed,
+                beside,
+                !matches!(mode, PrepareMode::Prompt),
+            )
         }
-        reclaim_step_pages(
-            live, request, rank, reason, profile_enabled, wide, prefill, decode, mtp, packed, beside,
-            !matches!(mode, PrepareMode::Prompt),
-        )
+        ReclaimTarget::CompactTables { mode: request, before } => reclaim_step_compact_tables(
+            live,
+            request,
+            before,
+            rank,
+            reason,
+            profile_enabled,
+            wide,
+            prefill,
+            decode,
+            mtp,
+            packed,
+            beside,
+        ),
     };
     if matches!(mode, PrepareMode::Step { demand: true }) {
-        if let Some(program) = try_single_or_flush(
+        if let Some(program) = try_single_or_flush_with_tables(
             live,
             |s| &s.sram_guard,
             |s| s.session.free_command_pages(),
+            |s| (s.session.free_compact_table_runs(), s.session.largest_compact_table_runs()),
             |s| compile(&mut s.session, Admission::Single),
             &mut reclaim,
         )? {
@@ -935,14 +1163,16 @@ fn prepare_stage_program<T>(
         }
     }
     // Split compilers stage before preparing DAGs and release partial programs on failure.
-    // TODO(rusty-bends-overhaul): retry a released sequence only on a room refusal, keeping the same pinned and spared keys.
-    try_single_or_flush(
+    // TODO(proof #1217): retry a released sequence only on a room refusal, keeping the same pinned and spared keys.
+    try_single_or_flush_with_tables(
         live,
         |s| &s.sram_guard,
         |s| s.session.free_command_pages(),
+        |s| (s.session.free_compact_table_runs(), s.session.largest_compact_table_runs()),
         |s| compile(&mut s.session, Admission::Conservative),
         reclaim,
-    )?.ok_or_else(|| "unexpected split during conservative preparation".into())
+    )?
+    .ok_or_else(|| "unexpected split during conservative preparation".into())
 }
 
 /// Releases every unpinned, non-spared entry across all four stage caches as a last-resort retry
@@ -987,3 +1217,8 @@ fn release_all_caches_sparing(
 #[cfg(feature = "rapid-stage")]
 #[path = "../../../rapid/mod.rs"]
 pub mod rapid;
+
+#[cfg(test)]
+pub(in crate::engine::nemochonk) mod reclaim_for_tests {
+    pub(in crate::engine::nemochonk) use super::reclaim::compact_tables_across_caches;
+}

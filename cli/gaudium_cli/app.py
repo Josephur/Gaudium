@@ -67,6 +67,8 @@ def parser():
                    help="enable or disable thinking in the model's chat template")
     p.add_argument("--show-reasoning", action="store_true", help="display streamed reasoning in the terminal")
     p.add_argument("--method", help="require the server's active decoding method, e.g. ds-ap")
+    p.add_argument("--draft-tokens", metavar="N",
+                   help="draft tokens a step may use: auto, off, a number such as 3, or max:3 (default: the server's)")
     p.add_argument("--seed", type=int, help="sampling seed")
     p.add_argument("--temperature", type=float, help="sampling temperature")
     p.add_argument("--max-tokens", type=int, help="response token limit")
@@ -280,7 +282,7 @@ class Chat:
         a = self.args
         options = {
             "model": a.model,
-            "method": a.method,
+            "method": a.method, "draft_tokens": a.draft_tokens,
             "thinking": a.thinking,
             "seed": a.seed,
             "temperature": a.temperature,

@@ -413,17 +413,13 @@ pub(super) fn compare(
     let modes = [
         MixerSplit::Off,
         MixerSplit::Loop,
-        MixerSplit::Hoisted(ZeroEdma::Off),
-        MixerSplit::Hoisted(ZeroEdma::Gdp),
-        MixerSplit::Hoisted(ZeroEdma::All),
-        MixerSplit::Hoisted(ZeroEdma::Auto),
     ];
     for (ctx_bucket, pingpong) in [(8_192u32, false), (32_768, true), (262_144, false)] {
         let mut reference: Option<Vec<(String, Vec<Part>)>> = None;
         let mut sources = HashMap::new();
         for split in modes {
             // (one program for each piece needs more pages than a card has above 4,096 rows)
-            if (split == MixerSplit::Off && rows > 4_096) || (fp8 && matches!(split, MixerSplit::Hoisted(_))) {
+            if split == MixerSplit::Off && rows > 4_096 {
                 continue;
             }
             let what = format!("rank {} T={rows} ctx={ctx_bucket} {split:?} fp8={fp8}", arena.rank);
@@ -458,7 +454,6 @@ pub(super) fn compare(
                 heads: planned.all_hidden.into_iter().chain(planned.last_head.into_iter().flat_map(|(h, l)| [h, l])).collect(),
             };
             let ctrl = planned.ctrl.clone();
-            let direct = planned.zero_edma_tiers;
             let mut calls = std::mem::take(&mut host.trace).into_calls().into_iter();
             let mut pages = 0;
             let count = planned.dags.len();
@@ -485,7 +480,7 @@ pub(super) fn compare(
             let cursor = m.memory.read(ctrl.s_cur_4.address(), 4);
             assert_eq!(m.cursors[&cursor[0].value], 0, "{what}: the position is not back at the start of the tile");
             let got = left(&m, &ends, lane, sent, rows);
-            eprintln!("PIECES {what} {direct:?} programs={count} pages={pages} steps by row group and in all={:?} left={:x}", m.steps, hash(&got));
+            eprintln!("PIECES {what} programs={count} pages={pages} steps by row group and in all={:?} left={:x}", m.steps, hash(&got));
             let estimate = super::super::stage_pages(spec, arena.blocks[0].block_idx..arena.blocks.last().unwrap().block_idx + 1, rows, u64::from(ctx_bucket), options).unwrap();
             assert!(pages as u64 <= estimate.prefill, "{what}: {pages} pages, {estimate:?} expected");
             match &reference {

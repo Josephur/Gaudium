@@ -7,7 +7,7 @@ pub(crate) mod lanes;
 pub(crate) use frame::Reports;
 use crate::threads::{self, JoinHandle};
 use frame::{Sample, Step};
-use gather::{prepare_gather, reduce_cells, run_dags, FlightGuard};
+use gather::{prepare_gather, reduce_cells, run_dags, FlightGuard, Owned};
 
 use super::{fw, options, wire, DagSession, DirectLink, ResidentBuffer, Span};
 use crate::engine::direct_close::both;
@@ -146,7 +146,7 @@ impl Model {
     // The firmware steps the rows of a dense plane by the constant
     // `NICFW_OBS_STRIDE` (`obs_config`, `obs_step` in firmware/nic-core/fw/main.c).
     // Only row 0 of a plane with another stride is at an address it can form.
-    // TODO(rusty-bends-overhaul): a reader never asks for a row whose address
+    // TODO(proof #1217): a reader never asks for a row whose address
     // the firmware would compute with a stride other than the plane's own.
     fn bound_rows(&self, max_rows: u32) -> u32 {
         if self.reads_nic_routes() {
@@ -177,7 +177,7 @@ pub(crate) struct Source {
     pub route_planes: Option<Vec<Span>>,
 }
 
-// TODO(rusty-bends-overhaul): Every sample is aligned, disjoint, has one
+// TODO(proof #1217): Every sample is aligned, disjoint, has one
 // owner and stays inside one valid HBM window, including after a low-word carry.
 fn addresses(
     model: &Model,
@@ -247,22 +247,18 @@ impl SingleGather {
     fn prepare(
         session: &mut DagSession,
         model: &Model,
-        allocation: ResidentBuffer,
-        planes: &[Span],
-        route_planes: Option<&[Span]>,
+        planes: &Owned,
+        route_planes: Option<&Owned>,
         bound_rows: u32,
         staging_limit: u64,
     ) -> Result<Option<Self>, String> {
-        let (row_bytes, bank_sources): (u64, Vec<Vec<(ResidentBuffer, Span)>>) =
+        let (row_bytes, bank_sources): (u64, Vec<Owned>) =
             if let Some(rplanes) = route_planes {
-                if rplanes.len() != model.layers || model.top_k == 0 {
+                if rplanes.planes().len() != model.layers || model.top_k == 0 {
                     return Err("invalid Direct observer route planes".into());
                 }
                 let width = ((model.top_k as u64) * 4).next_multiple_of(CACHE_LINE);
-                let sources = rplanes
-                    .iter()
-                    .map(|&s| gather::align_copy_span(allocation, s, width).map(|aligned| (allocation, aligned)))
-                    .collect::<Result<Vec<_>, String>>()?;
+                let sources = rplanes.cut(|(buf, span)| gather::align_copy_span(buf, span, width))?;
                 (width, vec![sources])
             } else if model.kind == Kind::Dense && model.hidden > 0 {
                 let width = ((model.hidden as u64) * 2).next_multiple_of(CACHE_LINE);
@@ -273,11 +269,7 @@ impl SingleGather {
                 let mut banks = Vec::with_capacity(bank_count);
                 for bank in 0..bank_count {
                     let off = bank as u64 * model.stride;
-                    let sources = planes
-                        .iter()
-                        .map(|&s| Ok((allocation, s.subspan(off, width).map_err(|e| e.to_string())?)))
-                        .collect::<Result<Vec<_>, String>>()?;
-                    banks.push(sources);
+                    banks.push(planes.cut(|(_, span)| span.subspan(off, width).map_err(|e| e.to_string()))?);
                 }
                 (width, banks)
             } else {
@@ -325,7 +317,7 @@ impl SingleGather {
         }))
     }
 
-    // TODO(rusty-bends-overhaul): the generation ticket is checked before and after the
+    // TODO(proof #1217): the generation ticket is checked before and after the
     // gather + download; if the row was overwritten, the copy is dropped and never mixed.
     fn capture(
         &self,
@@ -379,33 +371,32 @@ enum Gathered {
 }
 
 impl Source {
+    /// Its rows and its routes, once `session` took their handle for its own.
+    fn owned(&self, session: &mut DagSession) -> Result<(Owned, Option<Owned>), String> {
+        let mut own = |spans: &[Span]| Owned::of(session, spans.iter().map(|&s| (self.allocation, s)).collect());
+        Ok((own(&self.planes)?, self.route_planes.as_deref().map(own).transpose()?))
+    }
+
     pub(super) fn open(
         self,
         session: &mut DagSession,
         fd: i32,
         staging_limit: u64,
     ) -> Result<Observer, String> {
-        let mut model = self.model;
-        let params = addresses(&model, self.allocation.span(), &self.planes, self.max_rows)?;
-        let rows = model.bound_rows(self.max_rows);
+        let params = addresses(&self.model, self.allocation.span(), &self.planes, self.max_rows)?;
+        let rows = self.model.bound_rows(self.max_rows);
         if self.allocation.memory() != Memory::Hbm {
             return Err("observer needs retained HBM rows".into());
         }
         // The Compact arena is separate from general HBM. Authenticate the
-        // actual SDK owner ID for either allocation once, before configuration.
-        session
-            .download_range(
-                self.allocation,
-                self.planes[0].address() - self.allocation.address(),
-                4,
-            )
-            .map_err(|e| e.to_string())?;
+        // actual SDK owner ID for either allocation, before configuration.
+        let (planes, routes) = self.owned(session)?;
+        let mut model = self.model;
         let gather = SingleGather::prepare(
             session,
             &model,
-            self.allocation,
-            &self.planes,
-            self.route_planes.as_deref(),
+            &planes,
+            routes.as_ref(),
             rows,
             staging_limit,
         )?;
@@ -463,7 +454,7 @@ struct Ticket {
     value: u64,
 }
 impl Ticket {
-    // TODO(rusty-bends-overhaul): the firmware is never asked for a row outside those it was
+    // TODO(proof #1217): the firmware is never asked for a row outside those it was
     // configured with: it refuses the request, which takes the core out of use.
     fn bound_to(&self, rows: u32) -> bool {
         self.bank < rows as usize
@@ -653,7 +644,7 @@ impl Run {
     }
 
     /// The next record, `elapsed` after the request began.
-    // TODO(rusty-bends-overhaul): the records of a request are numbered without a gap, and a number no
+    // TODO(proof #1217): the records of a request are numbered without a gap, and a number no
     // record was sent for is counted as dropped by the next one.
     fn next(&mut self, elapsed: Duration, did: Did) -> Step {
         if self.step == 0 {
@@ -723,7 +714,7 @@ impl Observer {
         self.run = Run::of(prompt, None);
     }
 
-    // TODO(rusty-bends-overhaul): The owner advances the generation before
+    // TODO(proof #1217): The owner advances the generation before
     // each rewrite. An ARC read is published only under an unchanged ticket.
     pub(crate) fn invalidate(&self, bank: Option<bool>) {
         self.generation.overwrite(bank);

@@ -1,6 +1,7 @@
 //! Core request execution pipeline (`PreparedPrompt` and `run_prompt`).
 
 use super::*;
+use crate::engine::shared::spec::DraftTokens;
 
 /// A request's prompt, ready for the card: what [`run_prompt`] takes from the endpoint.
 pub(super) struct PreparedPrompt {
@@ -133,7 +134,7 @@ pub(super) fn run_prompt(
     // the ids a request may name and emit: the logits row's, but never a padding id past the
     // tokenizer's tokens
     let emit_vocab =
-        crate::verified::pen_emit_vocab(m.spec.vocab, m.tokenizer.vocab_size() as u64);
+        crate::decisions::pen_emit_vocab(m.spec.vocab, m.tokenizer.vocab_size() as u64);
     let penalties = penalty_fields::parse(val, emit_vocab).and_then(|mut p| p.ban(state.host_bans(idx)).map(|()| p));
     let penalties = match penalties {
         Ok(p) => p,
@@ -177,7 +178,7 @@ pub(super) fn run_prompt(
     // Resolve once, before admission. All choices, lanes and thinking continuations
     // inherit the same worker settings. A grammar needs its end token to finish,
     // and continuing a tool turn could generate a second call or a tool result.
-    // TODO(rusty-bends-overhaul): only an explicit true on unconstrained text disables model stops.
+    // TODO(proof #1217): only an explicit true on unconstrained text disables model stops.
     let stop_on_eos = match val.get("ignore_eos") {
         None | Some(JsonValue::Null) | Some(JsonValue::Bool(false)) => true,
         Some(JsonValue::Bool(true)) => {
@@ -202,8 +203,8 @@ pub(super) fn run_prompt(
     // A benchmark may contain several turns. Keep the active drafter but
     // never teach it any part of this request, including a resumed answer.
     let fusion_request = fusion_request.for_turn(stop_on_eos);
-    let penalised = crate::verified::gram_host_pick(penalties.active(), structured_req.is_some());
-    if !crate::verified::pen_path_allowed(
+    let penalised = crate::decisions::gram_host_pick(penalties.active(), structured_req.is_some());
+    if !crate::decisions::pen_path_allowed(
         penalised,
         state.host_readout(idx) && crate::engine::applies_penalties(m.spec.family, m.card_lanes()),
     ) {
@@ -288,14 +289,30 @@ pub(super) fn run_prompt(
         .get("gaudium_method")
         .and_then(|v| v.as_str())
         .filter(|w| !w.is_empty() && *w != "default");
-    let spec_off = want_method == Some(readout::METHOD_OFF);
+    // How many drafts a step may use: the request's number, else the model's default.
+    let named_drafts = match draft_tokens::asked(val) {
+        Ok(n) => n,
+        Err(e) => {
+            refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
+            return;
+        }
+    };
+    let default_drafts = draft_tokens::default_of(&state.cfg, &m.id, drafter);
+    let mut drafts = match draft_tokens::settle(named_drafts, want_method, default_drafts, drafter, draft_tokens::lookup_of(m.spec.family, drafter)) {
+        Ok(n) => n,
+        Err(e) => {
+            refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);
+            return;
+        }
+    };
+    let spec_off = drafts == DraftTokens::Off;
     // A drafting Direct lane verifies the host's choice against the proposed ID, and scores it.
     // Preserve explicit K=0 and the mock engine's host-pick fallback.
     let host_verified = state.comparison.as_ref().is_some_and(|c| c.verifies_host_picks(&m.id));
     let host_requires_plain = penalised && !host_verified;
     let fusion_ready = dfusion.map_or_else(
         || drafter.is_none_or(|d| d.kind != "dfusion"),
-        |runtime| runtime.uses_drafter(&prompt_ids, fusion_request),
+        |runtime| runtime.uses_drafter(&prompt_ids, fusion_request, matches!(drafts, DraftTokens::Fixed(_))),
     );
     let uses_spec = crate::core::lanes::slot_uses_spec_req(
         spec_off,
@@ -307,6 +324,18 @@ pub(super) fn run_prompt(
         (host_verified || (m.card_lanes() <= 1 && crate::engine::spec_logprobs(m.spec.family)))
             && drafter.is_some_and(|d| d.tree.is_none()),
     );
+    // A number asked for by name is never dropped in silence. A default or a maximum allows none.
+    if let (Some(n @ DraftTokens::Fixed(_)), false) = (named_drafts, uses_spec) {
+        let why = draft_tokens::cannot_draft(n, !is_greedy, fusion_ready);
+        refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &why);
+        return;
+    }
+    // A number as the method of a NemoChonk request (`"3"`) is that many drafts, unpaced.
+    if let (None, ModelFamily::NemoChonk, Some(n)) = (named_drafts, m.spec.family, want_method.and_then(|w| w.parse().ok())) {
+        if n > 0 {
+            drafts = DraftTokens::Fixed(n);
+        }
+    }
     let method = if !uses_spec {
         readout::method_label(None, !is_greedy)
     } else if is_greedy {
@@ -393,11 +422,11 @@ pub(super) fn run_prompt(
     // to it (it counts the kept reasoning and the marker as its own), but a grammar's reasoning
     // phase would not: a constrained reply is picked on the host as a penalised one is, and is
     // refused with a budget.
-    let carried_refused = !crate::verified::think_penalties_ok(
+    let carried_refused = !crate::decisions::think_penalties_ok(
         think_budget.is_some(),
         penalties.active(),
         THINK_RESUME_CARRIES_PENALTIES,
-    ) || !crate::verified::think_penalties_ok(
+    ) || !crate::decisions::think_penalties_ok(
         think_budget.is_some(),
         structured_req.is_some(),
         THINK_RESUME_CARRIES_GRAMMAR,
@@ -433,7 +462,7 @@ pub(super) fn run_prompt(
     }
     // A budgeted reply is cut and resumed as one second generation: with more than one choice,
     // each would need a think gate and a resume of its own.
-    if !crate::verified::ch_think_ok(n_choices, think_budget.is_some(), THINK_RESUME_PER_CHOICE) {
+    if !crate::decisions::ch_think_ok(n_choices, think_budget.is_some(), THINK_RESUME_PER_CHOICE) {
         api.error(
             stream,
             400,
@@ -446,7 +475,7 @@ pub(super) fn run_prompt(
     }
     // The request's generations (`ch_runs`: one per sampled choice, one for all the choices of a
     // greedy request), each with a stop flag of its own; a cancel of the request stops them all.
-    let runs = crate::verified::ch_runs(n_choices, is_greedy) as usize;
+    let runs = crate::decisions::ch_runs(n_choices, is_greedy) as usize;
     let group = Arc::new(choices::ChoiceGroup::new(runs));
     // The request can be cancelled from now on (`/v1/chat/completions/control`, a DELETE or a
     // cancel of a response), while it waits for the card too: a cancelled request leaves the
@@ -814,14 +843,9 @@ pub(super) fn run_prompt(
             .unwrap_or(true),
         penalties,
         grammar,
-        // `gaudium_method: "0"`: the plain K=0 decode, the drafter left out of this request.
-        // An explicit numeric `gaudium_method` on NemoChonk (e.g. `"3"`) pins that draft depth
-        // for unpaced measurement, while omitted / `"default"` leaves `spec_k = None` so shared
-        // `LanePace` decides from measured step times.
+        // no drafts: the plain K=0 decode, the drafter left out of this request
         non_speculative: spec_off,
-        spec_k: (m.spec.family == ModelFamily::NemoChonk)
-            .then(|| want_method.and_then(|w| w.parse::<u64>().ok()).filter(|&k| k > 0))
-            .flatten(),
+        draft_tokens: drafts,
         ..Qwen3GenParams::default()
     };
     // Each generation's own log-probability tap (the engine pushes one entry per token it
@@ -839,20 +863,22 @@ pub(super) fn run_prompt(
     // The readouts of the features on the NIC cores (`server/insight.rs`): for a streamed
     // request that asks, on a server that offers them. They follow the reply's first generation.
     let insight_off = state.insight_off(idx);
-    let insight_tap = (stream_mode && insight::asked(val, insight_off.as_deref(), &m.id, m.spec.family))
-        .then(crate::nic::insight::InsightTap::new);
+    let disabled_taps = setup::disabled(state, idx);
+    let insight_tap = (stream_mode
+        && insight::asked_for(val, insight_off.as_deref(), &m.id, m.spec.family, disabled_taps))
+    .then(crate::nic::insight::InsightTap::new);
     // Steering: every generation runs with the request's own control, and the runs of one
     // generation (a reply resumed after its thinking budget) share its prompt's verdict.
     let turn_steer = turn_prefill::Steer::new(insight::steering_of(insight_off.as_deref(), &state.models[idx].id), steer_ask);
     let steer: Vec<crate::steer::Request> = (0..runs).map(|_| crate::steer::Request::new(steer_ask)).collect();
-    let insight_tokens = insight::wants_tokens(insight_off.as_deref(), &state.models[idx].id);
+    let insight_tokens = insight::wants_tokens_for(insight_off.as_deref(), &state.models[idx].id, disabled_taps);
     if insight_tap.is_some() {
         state.insight_ctx.lock().unwrap().begin(insight::Context { job: req_num, model: idx, ids: prompt_ids.clone() });
     }
     // Ghost drafts (`ghost.rs`): on a server that offers them, for a request that asks, when the
     // reply is one streamed chat choice the engine reports its launches for.
     let shows_ghosts = |reported: bool| {
-        crate::verified::ghost_on(
+        crate::decisions::ghost_on(
             state.offers_ghosts(idx),
             ghost::asked(val),
             stream_mode && matches!(api, Api::Chat) && n_choices == 1 && reported,
@@ -1305,7 +1331,7 @@ pub(super) fn run_prompt(
                 }
             }
             for &tok_id in toks {
-                // TODO(rusty-bends-overhaul): keep through the token completing a stop or
+                // TODO(proof #1217): keep through the token completing a stop or
                 // tool call, then discard the rest of this launch, including forced pieces.
                 // The logprobs tap above still consumes one entry per engine token.
                 if g.parser.stopped() {
@@ -1721,9 +1747,6 @@ pub(super) fn run_prompt(
         }
     } else {
         let mut s = state.slot.lock().unwrap();
-        if prefix_stats.is_some() {
-            s.prefix = prefix_stats;
-        }
         s.last_activity = Instant::now();
     }
     drop(turn);
@@ -1745,7 +1768,7 @@ pub(super) fn run_prompt(
 
     // How the request ends: a generation that failed fails the request (`ch_end`).
     let failed: Vec<&String> = reports.iter().filter_map(|r| r.as_ref().err()).collect();
-    if !crate::verified::ch_end_ok(crate::verified::ch_end(failed.len() as u64)) {
+    if !crate::decisions::ch_end_ok(crate::decisions::ch_end(failed.len() as u64)) {
         use crate::engine::direct_close;
         let e = direct_close::telling(&failed).cloned().unwrap_or_default();
         if direct_close::tells_broken_scores(&e) && !direct_close::tells_of_another(&e) {
@@ -1953,6 +1976,10 @@ pub(super) fn run_prompt(
             ",\"ttft_ms\":{t:.2},\"reset_ms\":{:.2}",
             (t - rep.ttft_ms).max(0.0)
         ));
+    }
+    // the number of drafts the reply was made with, in the words of the request field
+    if drafter.is_some() {
+        details.push_str(&format!(",\"draft_tokens\":{}", jq(&(if uses_spec { drafts } else { DraftTokens::Off }).to_string())));
     }
     if let Some(l) = launches {
         details.push_str(&format!(",\"steps\":{l}"));
@@ -2323,7 +2350,7 @@ pub(super) fn run_prompt(
     }
     if turn_offer {
         // a reply cut by its token limit still goes back in the next turn; a cancelled one may not
-        let ended = !crate::verified::ge_is_cancelled(end);
+        let ended = !crate::decisions::ge_is_cancelled(end);
         let last = given.into_inner().unwrap_or_else(|| prompt_ids.clone());
         turn_prefill::offer(state, idx, val, &gens[0].parser, ended, last, turn_media, params.cache_prompt, turn_steer, turn_ran);
     }

@@ -108,7 +108,7 @@ pub(super) fn retain_for(readers: Option<&DirectPlan>, capture: Option<&decode_c
     }))
 }
 
-// TODO(rusty-bends-overhaul): every view is a kept plane of the step
+// TODO(proof #1217): every view is a kept plane of the step
 // program of that width, or the leading chunks of one full-attention
 // layer's key cache up to the served context rounded to a chunk.
 pub(super) fn hidden_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, String> {
@@ -360,7 +360,7 @@ mod tests {
             kept_planes(fp8);
         }
         let base = 0x1001_6000_8000_0000;
-        let drafter = super::super::layout::Drafter::resolve(false, false, None);
+        let drafter = super::super::layout::Drafter::resolve(false, false);
         let max_ctx = super::super::MAX_CTX;
         let bf16 = ModelLayout::build_for_ctx(
             base, 256 << 30, drafter, super::super::layout::WeightMode::Bf16, None, max_ctx,
@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(kept.block.final_residual(), block.output(N_LAYERS - 1).unwrap());
         // a steered layer leaves its rows before steering in its plane too, and the next one reads the others
         for sl in [0, 26, 48, N_LAYERS - 1] {
-            let drafter = Drafter::resolve(false, fp8, None);
+            let drafter = Drafter::resolve(false, fp8);
             let mode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
             let l = ModelLayout::build_for_ctx_steer(base, 256 << 30, drafter, mode, Some(retain), MAX_CTX, Some(sl)).unwrap();
             let (t1, block, st) = (l.scratch.kept.unwrap(), l.block.kept.unwrap(), l.steer.unwrap());

@@ -9,17 +9,13 @@
 //! one when parking is turned on.
 
 use super::{MAX_GB, MAX_ROWS};
-use crate::verified as v;
-// The grant in Rust alone. A build that generates `verified` (`rusty-bends`) has no twins: there the functions are
-// in Rust alone themselves.
-#[cfg(feature = "rusty-bends")]
-use v::{hbm_grant_prefix_slots as grant_in_rust, pc_grant_checked as grant_checked_in_rust};
-#[cfg(not(feature = "rusty-bends"))]
+use crate::decisions as v;
+// The grant in Rust alone.
 use v::{hbm_grant_prefix_slots_in_rust as grant_in_rust, pc_grant_checked_in_rust as grant_checked_in_rust};
 
 /// The bytes of `gb` GiB, for more than 0 and at most [`MAX_GB`]: none for any other size.
 pub fn admit_gib(gb: f64) -> Option<u64> {
-    // TODO(rusty-bends-overhaul): a size that is admitted is more than 0 GiB and at most 64 GiB, in bytes.
+    // TODO(proof #1217): a size that is admitted is more than 0 GiB and at most 64 GiB, in bytes.
     #[cfg(feature = "rattle")]
     return in_rattle::admit_gib(gb);
     #[cfg(not(feature = "rattle"))]
@@ -34,7 +30,7 @@ pub fn admit_gib_in_rust(gb: f64) -> Option<u64> {
 
 /// Whether a slot may hold `rows` rows of a prompt: from 1 to [`MAX_ROWS`].
 pub fn admit_rows(rows: u64) -> bool {
-    // TODO(rusty-bends-overhaul): a slot is asked for at least one row and at most 2^20.
+    // TODO(proof #1217): a slot is asked for at least one row and at most 2^20.
     #[cfg(feature = "rattle")]
     return in_rattle::admit_rows(rows);
     #[cfg(not(feature = "rattle"))]
@@ -98,7 +94,7 @@ pub enum NoSlots {
 /// The slots of a load: as many of `ask.rows` rows as `ask.most` bytes hold, and of those as many as fit beside
 /// `ask.planned` bytes in what is usable.
 pub fn slot_plan(ask: &SlotAsk) -> Result<SlotPlan, NoSlots> {
-    // TODO(rusty-bends-overhaul): the bytes of a plan are its slots times a slot, at most `most`, and with `planned`
+    // TODO(proof #1217): the bytes of a plan are its slots times a slot, at most `most`, and with `planned`
     // at most `usable`; a slot is its whole tiles of every run, its state and its rings; a refusal plans no byte.
     #[cfg(feature = "rattle")]
     return in_rattle::slot_plan(ask);
@@ -188,7 +184,7 @@ mod in_rattle {
     }
 
     /// Compares the life of a slot that the engine steps in Rust with the proved one, in every life and every event.
-    // TODO(rusty-bends-overhaul): the Rust that steps a slot while a card is held is the function that is proved: a
+    // TODO(proof #1217): the Rust that steps a slot while a card is held is the function that is proved: a
     // slot is read only when it is ready, and a slot that is read is not written.
     pub fn proved() -> Result<(), String> {
         // what Rattle says is looked at here, and not only by `both`: in every mode but `rust` a difference is an error

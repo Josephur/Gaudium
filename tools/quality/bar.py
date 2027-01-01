@@ -2,19 +2,24 @@
 """Does a weight format get the same work done as BF16? Paired task scores of two loads of one model.
 
     tools/quality/bar.py run   --base <url> --model <id> --data <dir> --out <replies.jsonl> [--clients 16] [--sets gsm8k,...]
+                               [--fields '{"gaudium_method":"0"}'] [--seconds 600]
     tools/quality/bar.py grade <replies.jsonl> --data <dir> --out <grades.json>
     tools/quality/bar.py compare <BF16 grades.json> <other grades.json> ...
     tools/quality/bar.py same  <replies.jsonl> <other replies.jsonl>
 
 `run` asks a server (temperature 0, thinking off unless --thinking, no prompt reuse) and appends every reply to the file; a
-second start goes on where the first one stopped. `grade` needs no server and no card. `compare` gives the share of the BF16
+second start goes on where the first one stopped. `--fields` adds to every request, say to ask one load with a drafter for
+undrafted replies too; with {"gaudium_return_tokens": true} the file keeps the token ids, and `same` compares them. `--seconds`
+asks nothing new after that time and exits with 3 when questions are left, so that a long set can be split over short card
+jobs. `grade` needs no server and no card. `compare` gives the share of the BF16
 score that a format keeps, with the 95 % interval of the paired difference. The bar is 99 % of the BF16 score, and a set
 decides it only where the whole interval lies on one side. The sets made here repeat a few templates, so that one borderline
 template counts several times: "published sets" (gsm8k, humaneval, mbpp: independent questions) is the row that decides.
 
 Sets: gsm8k (the 1,319 test questions), humaneval (164), mbpp (427, the hand-checked ones): files of the publishers in
---data, not kept here: gsm8k.jsonl, humaneval.jsonl, mbpp.json. Made here from fixed seeds: math, json, tool (tasks.py,
---draws of each) and needle (a passkey in a long record, 48 depths).
+--data, not kept here: gsm8k.jsonl, humaneval.jsonl, mbpp.json. gsm8kmore (asked only when named): questions of the training
+part of GSM8K in the same form, in gsm8kmore.jsonl, for a comparison that the 1,910 others leave open. Made here from
+fixed seeds: math, json, tool (tasks.py, --draws of each) and needle (a passkey in a long record, 48 depths).
 --every 10 asks a tenth of all, enough to compare replies (`same`) but not scores.
 
 Generated programs run in a sandbox: own user, process, mount and network name spaces, an empty root with /usr read-only,
@@ -37,7 +42,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tasks  # noqa: E402
 from quality import needle_prompt, needle_text  # noqa: E402
 
-SETS = ("gsm8k", "humaneval", "mbpp", "math", "json", "tool", "needle")
+SETS = ("gsm8k", "gsm8kmore", "humaneval", "mbpp", "math", "json", "tool", "needle")
 CODE = " Return only the code in one Markdown code block, without tests or examples."
 
 
@@ -45,11 +50,13 @@ def questions(data, sets, draws, needle_chars, needles=48, every=1):
     """[(name, prompt, tools, how to grade it)], the same for every run of the same arguments."""
     out = []
     read = lambda name: open(os.path.join(data, name), encoding="utf-8")
-    if "gsm8k" in sets:
-        with read("gsm8k.jsonl") as f:
+    for name in ("gsm8k", "gsm8kmore"):
+        if name not in sets:
+            continue
+        with read(f"{name}.jsonl") as f:
             for i, line in enumerate(f):
                 q = json.loads(line)
-                out.append((f"gsm8k-{i}", q["question"] + "\n\nWork step by step and be brief. End with a last line of the form ANSWER=<number>.", None,
+                out.append((f"{name}-{i}", q["question"] + "\n\nWork step by step and be brief. End with a last line of the form ANSWER=<number>.", None,
                             ("number", q["answer"].rsplit("####", 1)[1].strip())))
     if "humaneval" in sets:
         with read("humaneval.jsonl") as f:
@@ -84,12 +91,12 @@ def post_chat(base, body, timeout=1800):
 def ask(a, q):
     name, prompt, tools, _ = q
     body = {"model": a.model, "messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": a.max_tokens, "cache_prompt": False,
-            "chat_template_kwargs": {"enable_thinking": a.thinking, "current_date": a.date}} | ({"tools": tools} if tools else {})
+            "chat_template_kwargs": {"enable_thinking": a.thinking, "current_date": a.date}} | ({"tools": tools} if tools else {}) | a.fields
     got = post_chat(a.base, body)
     c = got["choices"][0]
-    m = c["message"]
+    m, ids = c["message"], (got.get("gaudium") or {}).get("tokens")
     return {"name": name, "content": m.get("content") or "", "calls": [x["function"] for x in m.get("tool_calls") or []], "finish": c.get("finish_reason"),
-            "tokens": got["usage"]["completion_tokens"], "prompt_tokens": got["usage"]["prompt_tokens"]}
+            "tokens": got["usage"]["completion_tokens"], "prompt_tokens": got["usage"]["prompt_tokens"]} | ({"ids": ids} if ids else {})
 
 
 def run(a):
@@ -99,10 +106,14 @@ def run(a):
         with open(a.out, encoding="utf-8") as f:
             done = {json.loads(line)["name"] for line in f}
     todo = [q for q in todo if q[0] not in done]
-    lock, t0, n, tokens, failed = threading.Lock(), time.monotonic(), 0, 0, 0
+    lock, t0, n, tokens, failed, left = threading.Lock(), time.monotonic(), 0, 0, 0, 0
     with open(a.out, "a", encoding="utf-8") as f, ThreadPoolExecutor(a.clients) as pool:
         def one(q):
-            nonlocal n, tokens, failed
+            nonlocal n, tokens, failed, left
+            if a.seconds and time.monotonic() - t0 > a.seconds:
+                with lock:
+                    left += 1
+                return
             try:
                 got = ask(a, q)
             except Exception as e:   # noqa: BLE001 - left out of the file, so the next start asks again
@@ -120,6 +131,9 @@ def run(a):
         list(pool.map(one, todo))
     if failed:
         raise SystemExit(f"bar: {failed} requests without a reply")
+    if left:
+        print(f"bar: {left} questions left, start again with the same --out", flush=True)
+        raise SystemExit(3)
 
 
 # ------------------------------------------------------------------------------------------ grading
@@ -244,7 +258,7 @@ def verdict(score, d, spread, keep=0.99):
     return "passed" if d - spread >= -room else "below the bar" if d + spread < -room else "no difference shown" if abs(d) <= spread else "worse, the bar not decided"
 
 
-PUBLISHED = ("gsm8k", "humaneval", "mbpp")
+PUBLISHED = ("gsm8k", "gsm8kmore", "humaneval", "mbpp")
 
 
 def compare(a):
@@ -273,10 +287,17 @@ def same(a):
     both = []
     for path in (a.base, a.other):
         with open(path, encoding="utf-8") as f:
-            both.append({r["name"]: (r["content"], r["calls"], r["finish"], r["tokens"]) for r in map(json.loads, f)})
+            both.append({r["name"]: r for r in map(json.loads, f)})
     names = [n for n in both[0] if n in both[1]]
-    other = [n for n in names if both[0][n] != both[1][n]]
+    # (token ids, where both files have them, also hold the thinking)
+    seen = lambda r, ids: [r["content"], r["calls"], r["finish"], r["tokens"], r["ids"] if ids else None]
+    other = [n for n in names if len({json.dumps(seen(b[n], all("ids" in c[n] for c in both))) for b in both}) > 1]
     print(f"{len(names) - len(other)} of {len(names)} replies are the same" + (f", others: {' '.join(other[:20])}" if other else ""))
+    if other:
+        x, y = (r[other[0]] for r in both)
+        kind = "ids" if "ids" in x and "ids" in y and x["ids"] != y["ids"] else "content"
+        at = next((i for i, (p, q) in enumerate(zip(x[kind], y[kind])) if p != q), min(len(x[kind]), len(y[kind])))
+        print(f"{other[0]}: {'token' if kind == 'ids' else 'character'} {at} is the first that differs\n  {x[kind][max(0, at - 8):at + 24]!r}\n  {y[kind][max(0, at - 8):at + 24]!r}")
     if other or not names:
         raise SystemExit(1)
 
@@ -288,7 +309,7 @@ def main():
         c = s.add_parser(name)
         c.add_argument("--data", required=True)
         c.add_argument("--out", required=True)
-        c.add_argument("--sets", type=lambda x: x.split(","), default=list(SETS))
+        c.add_argument("--sets", type=lambda x: x.split(","), default=[x for x in SETS if x != "gsm8kmore"])
         c.add_argument("--draws", type=int, default=8)
         c.add_argument("--needle-chars", type=int, default=30000)
         c.add_argument("--needles", type=int, default=48, help="passkeys, at as many depths")
@@ -301,6 +322,8 @@ def main():
             c.add_argument("--clients", type=int, default=16)
             c.add_argument("--max-tokens", type=int, default=1024)
             c.add_argument("--thinking", action="store_true")
+            c.add_argument("--fields", type=json.loads, default={}, help="a JSON object that goes into every request")
+            c.add_argument("--seconds", type=float, default=0, help="ask nothing new after this time; exit 3 when questions are left")
             c.add_argument("--date", default="2026-12-24", help="the day a template may write into its prompt: the same one for every format")
     c = s.add_parser("compare")
     c.add_argument("base")

@@ -1,3 +1,5 @@
+//! What the parts of a writing program cost in nodes and scratch, and small steps they share.
+
 use crate::engine::direct_abi::Pinned;
 use crate::engine::nemochonk::cards::decode_cache::{MixerFormats, PinnedLauncher, StageDecodeUnit};
 use crate::engine::nemochonk::cards::fp8_linear::{fanout_scratch_bytes, linear_scratch_bytes};
@@ -300,7 +302,7 @@ pub(super) enum WritingPart<'a> {
 }
 
 impl WritingPart<'_> {
-    // TODO(rusty-bends-overhaul): each program consumes its bound nodes once, with exactly the scratch spans discovered by the probe.
+    // TODO(proof #1217): each program consumes its bound nodes once, with exactly the scratch spans discovered by the probe.
     pub(super) fn take(
         self,
         units: &mut [StageDecodeUnit],

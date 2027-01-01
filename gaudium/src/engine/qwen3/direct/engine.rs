@@ -1,3 +1,5 @@
+//! The one-lane engine of the Qwen3 family on its card: load, requests, drafting and teardown.
+//!
 //! Own the SCAL session on a single thread for the entire lifetime of the
 //! model. A disconnect cancels at a drained boundary. A device or teardown
 //! failure retires the engine, including its optional NIC workers.
@@ -7,8 +9,8 @@ use super::{
     Drafter, ModelSpec,
 };
 use crate::engine::shared::drafts::{dflash2::DFlash2, dspine::DSpine};
+use crate::engine::shared::spec::DraftTokens;
 use crate::{
-    core::kv_cache::fp8_values_unasked,
     engine::direct_calibrate::Calibration,
     engine::direct_close::{keep_closed, owner_ended, Teardown},
     engine::direct_image::ImageLimits,
@@ -22,8 +24,8 @@ use crate::{
     },
     live_report::{LaunchEvent, LaunchSink, LiveReporter, ProfileHandle},
     model_spec::ModelFamily,
-    graph::DataType as SynDataType,
-    verified::KvDtype,
+    graph::DataType,
+    decisions::KvDtype,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
 use std::{
@@ -66,7 +68,7 @@ impl Proposals {
         !matches!(self, Self::Drafter { .. })
     }
     /// Whether the load runs the verify step of `rows` rows (the anchor and its proposals).
-    // TODO(rusty-bends-overhaul): every width a request is admitted with has its programs.
+    // TODO(proof #1217): every width a request is admitted with has its programs.
     pub fn verifies(&self, rows: u32) -> bool {
         match self {
             Self::Drafter { block, .. } => rows > 1 && block.widths().contains(&u64::from(rows - 1)),
@@ -125,7 +127,7 @@ impl Proposals {
     /// The layout with or without the observatory, and with the steering of a layer. Where the
     /// observatory's reader can take either of two rows, the one-row steps write them in turn, so the
     /// programs of the two parities differ.
-    // TODO(rusty-bends-overhaul): the parity of the load is set before its programs are counted,
+    // TODO(proof #1217): the parity of the load is set before its programs are counted,
     // and no step writes a row its reader cannot reach.
     pub(super) fn layout_observed_steered(
         &self,
@@ -176,7 +178,7 @@ impl Proposals {
                 Self::Plain => "plain".into(),
                 Self::Embed { deep } => format!("embed {deep}"),
             };
-            // TODO(rusty-bends-overhaul): the key holds everything the graphs and the layout are made of.
+            // TODO(proof #1217): the key holds everything the graphs and the layout are made of.
             let key = format!("{source} {cache} {ctx} {tall} {} {watch:?} {steer_layer:?} {model:?}", layout.split_k0);
             layout.bill = Some(BILLS.get(key, || super::step::bill(&gs, &layout, |t| self.verifies(t)))?);
         }
@@ -296,7 +298,7 @@ struct Engine {
     // A DFusion seed verifier: `widths` is its one loaded width (none without a drafter).
     seed: bool,
     /// What proposes, and the format of the drafter's weights.
-    proposed: (&'static str, Option<SynDataType>),
+    proposed: (&'static str, Option<DataType>),
     ready: Prepared,
     tx: Option<SyncSender<Ask>>,
     owner: Option<JoinHandle<Reply<()>>>,
@@ -307,14 +309,19 @@ struct Engine {
     steer_plan: Option<crate::engine::direct_steer::SteerPlan>,
 }
 
-// TODO(rusty-bends-overhaul): only the qualified dense model and matching
+// TODO(proof #1217): only the qualified dense model and matching
 // draft block can select a replay program. Refuse unrepresented options.
 fn admit<'a>(cfg: &'a EngineConfig, setup: &'a SpecConfig) -> Reply<(&'a Path, Vec<u64>)> {
     admit_owner(cfg)?;
     let (draft_model, name, of_block): (_, _, &[u64]) = match &setup.method {
         SpecMethod::DSpine { draft_model } => (draft_model, "DSpine", &[15, 7]),
         SpecMethod::DFlash2 { draft_model } => (draft_model, "DFlash2", &[7]),
-        _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
+        _ => {
+            return Err(format!(
+                "Direct Qwen3 does not support --spec {} (requires a DSpine or DFlash2 drafter or a DFusion seed)",
+                setup.method_name()
+            ));
+        }
     };
     // (several lanes verify the drafts of all in one step of one width)
     let of_block = if cfg.lanes > 1 { &[crate::engine::qwen3::DIRECT_LANE_WIDTH] } else { of_block };
@@ -336,31 +343,52 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
     cfg.step.check_direct_step_flags("Direct Qwen3")?;
     if !super::supported_context(cfg.max_ctx) {
         return Err(format!(
-            "Direct Qwen3.8 serves a context of a multiple of {KV_CHUNK} positions up to {}; --max-ctx {} is not one",
+            "Direct Qwen3 serves a context of a multiple of {KV_CHUNK} positions up to {}; --max-ctx {} is not one",
             super::REACH,
             cfg.max_ctx
         ));
     }
-    // TODO(rusty-bends-overhaul): lanes with a drafter are as many as a step verifies the drafts of.
+    // TODO(proof #1217): lanes with a drafter are as many as a step verifies the drafts of;
+    // embeddings accept any memory-planned parallel slot count >= 1 (#1213), checked in `qualify`.
     let most = match &cfg.spec {
-        None => 64,
-        Some(_) if seeded(cfg) => 1,
-        Some(_) => super::batch::MOST_DRAFTING,
+        None => None,
+        Some(_) if seeded(cfg) => Some(1),
+        Some(_) => Some(super::batch::MOST_DRAFTING),
     };
-    if !(1..=most).contains(&cfg.lanes) {
-        return Err(format!("Direct Qwen3 runs up to 64 lanes, up to {} with a drafter and one with a DFusion seed, not {}", super::batch::MOST_DRAFTING, cfg.lanes));
+    if cfg.lanes == 0 || most.is_some_and(|m| cfg.lanes > m) {
+        return Err(format!(
+            "Direct Qwen3 runs up to 64 lanes, up to {} with a drafter and one with a DFusion seed, not {}",
+            super::batch::MOST_DRAFTING,
+            cfg.lanes
+        ));
     }
-    if !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8)
-        || !matches!(cfg.lm_head, LmHeadPrecision::Bf16)
-        || cfg.kv_calibrate
-        || cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto")
-        || cfg.lanes <= 1 && cfg.prefix_slots > 1
-        || cfg.weight_patch.is_some()
-        || !cfg.live_patches.is_empty()
-        || cfg.q4_save_prefill.is_some()
-        || cfg.q4_resume_prefill.is_some()
-    {
-        return Err("Direct Qwen3.8 needs BF16 or FP8 K/V and a BF16 readout, with at most one resident prefix and without a K/V calibration, a K/V scale table or patches".into());
+    if !matches!(cfg.kv_dtype, KvDtype::KvBf16 | KvDtype::KvFp8) {
+        let asked = match cfg.kv_dtype {
+            KvDtype::KvK8v4 => "k8v4",
+            _ => "this K/V format",
+        };
+        return Err(format!("Direct Qwen3 does not support --kv-cache {asked}: needs BF16 or FP8 K/V (#447)"));
+    }
+    if cfg.lm_head == LmHeadPrecision::Fp8Amax {
+        return Err("Direct Qwen3 does not support --lm-head fp8-amax: it scales by powers of two only (--lm-head fp8)".into());
+    }
+    if cfg.kv_calibrate {
+        return Err("Direct Qwen3 does not support --kv-calibrate: Direct K/V scale calibration and reload are pending (#785)".into());
+    }
+    if cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto") {
+        return Err("Direct Qwen3 does not support --kv-scales: Direct computes FP8 K/V scales analytically and reads no K/V scale table (#785)".into());
+    }
+    if cfg.lanes <= 1 && cfg.prefix_slots > 1 {
+        return Err(format!(
+            "Direct Qwen3 keeps at most one resident prefix on one lane (got {} slots; pass --prefix-cache 1 or use multiple lanes)",
+            cfg.prefix_slots
+        ));
+    }
+    if cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() {
+        return Err("Direct Qwen3 does not support weight patches here".into());
+    }
+    if cfg.q4_save_prefill.is_some() || cfg.q4_resume_prefill.is_some() {
+        return Err("Direct Qwen3 does not support --q4-save-prefill or --q4-resume-prefill".into());
     }
     Ok(())
 }
@@ -378,7 +406,7 @@ fn seeded(cfg: &EngineConfig) -> bool {
     )
 }
 
-// TODO(rusty-bends-overhaul): a seed verifies one fixed width, 7 or 15, on
+// TODO(proof #1217): a seed verifies one fixed width, 7 or 15, on
 // the qualified dense target, and names no drafter checkpoint or option.
 fn seed(cfg: &EngineConfig) -> Reply<(u64, ModelSpec)> {
     let width = seed_shape(cfg)?;
@@ -397,7 +425,7 @@ pub(super) fn seed_shape(cfg: &EngineConfig) -> Reply<u64> {
         _ => return Err("a Direct Qwen3.8 DFusion seed verifies one width, 7 or 15".into()),
     };
     if cfg.step.draft_fp8.is_some()
-        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_head.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
@@ -422,7 +450,7 @@ pub fn seed_width(cfg: &EngineConfig) -> Reply<u64> {
 fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     let mut model = qualify(crate::engine::model_spec(&cfg.model_dir)?, cfg, what)?;
     // A missing or foreign activation table fails here, before the card is opened.
-    // TODO(rusty-bends-overhaul): every layer of an FP8 load has the scales of its four sites, and
+    // TODO(proof #1217): every layer of an FP8 load has the scales of its four sites, and
     // the plan, the programs and the weights keep the same blocks in BF16.
     if model.fp8_weights {
         let path = crate::engine::fp8_pack::act_path_of(cfg);
@@ -430,22 +458,21 @@ fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
             .map_err(|e| format!("{e} (on the Direct engine: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --q3-direct <h6>`)"))?
             .1;
     }
-    // TODO(rusty-bends-overhaul): no load is planned past the positions its `--rope-scaling` gives.
+    // TODO(proof #1217): no load is planned past the positions its `--rope-scaling` gives.
     RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.check_ctx(cfg.max_ctx, KV_CHUNK)?;
     // Validate any configured steering patch before acquiring the card.
     let _ = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?;
     Ok(model)
 }
 
-/// `model` with the values its caches hold beside BF16 keys: those `asked` for, and without a word
-/// [`fp8_values_unasked`] with FP8 weights.
-// TODO(rusty-bends-overhaul): a load has FP8 values exactly where `fp8_values` of its model says so, and
-// never where BF16 ones were asked for; with FP8 K/V `bf16_values` is never set.
+/// `model` with the values its caches hold beside BF16 keys: FP8 ones where they are `asked` for, else BF16.
+// TODO(proof #1217): a load has FP8 values exactly where `fp8_values` of its model says so, and
+// only where they were asked for; with FP8 K/V `bf16_values` is never set.
 pub(crate) fn with_values(model: ModelSpec, asked: Option<bool>) -> Reply<ModelSpec> {
-    let bf16 = model.fp8_weights && model.kv_dtype == KvDtype::KvBf16 && !asked.unwrap_or(fp8_values_unasked(model.is_embedding, model.is_moe()));
+    let bf16 = model.fp8_weights && model.kv_dtype == KvDtype::KvBf16 && asked != Some(true);
     let model = ModelSpec { bf16_values: bf16, ..model };
     if asked == Some(true) && !super::fp8_values(&model) {
-        return Err("--kv-cache bf16-fp8 needs FP8 weights, and a model whose heads have kernels for FP8 values".into());
+        return Err("--kv-cache bf16-fp8 needs FP8 weights, and a model whose heads have kernels for FP8 values. Add --precision fp8, or take --kv-cache bf16".into());
     }
     Ok(model)
 }
@@ -463,10 +490,11 @@ pub(crate) fn label(family: ModelFamily) -> &'static str {
 /// the card take every format, context and lane count of this engine. A model of the other sizes
 /// kernels are built for runs BF16 or FP8 weights over BF16 or FP8 K/V, on one lane or several, at any context:
 /// its programs are counted from the checkpoint.
-// TODO(rusty-bends-overhaul): a model of unmeasured sizes passes with K/V its attention reads
+// TODO(proof #1217): a model of unmeasured sizes passes with K/V its attention reads
 // (`takes_kv8`), and one no kernel is built for never.
 pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     crate::engine::direct_target::check_weights(&model)?;
+    crate::engine::fp8_graph::check_gguf_precision(cfg.precision, &model)?;
     let fp8 = cfg
         .precision
         .dense_fp8(model.fp8_quantized)
@@ -484,7 +512,7 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         let missing = [
             (embeds, "embeddings"),
             (cfg.spec.as_ref().is_some_and(|s| !matches!(s.method, SpecMethod::DFlash2 { .. })), "a drafter but DFlash2"),
-            (cfg.moe_form == crate::verified::IkMoeForm::IkMoeDense, "the dense form of the experts (--moe-form dense)"),
+            (cfg.moe_form == crate::decisions::IkMoeForm::IkMoeDense, "the dense form of the experts (--moe-form dense)"),
             (cfg.moe_cache_mb + cfg.moe_cache_host_mb > 0, "an expert cache"),
         ];
         if let Some((_, what)) = missing.iter().find(|(on, _)| *on) {
@@ -493,9 +521,11 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         super::batch::passes(cfg.lanes)?;
     }
     if embeds {
+        if cfg.lanes == 0 {
+            return Err("Direct embeddings require at least one parallel slot".into());
+        }
         let missing = [
             (kv8(cfg.kv_dtype), "FP8 K/V"),
-            (cfg.lanes != 1, "several lanes"),
             (cfg.steer_file.is_some(), "activation steering"),
             (super::commands::measured(&model), "this model"),
         ];
@@ -505,10 +535,19 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         if cfg.spec.is_some() {
             return Err("an embedding model generates nothing, so it takes no drafter".into());
         }
+    } else if cfg.lanes > 64 {
+        return Err(format!(
+            "Direct Qwen3 runs up to 64 lanes, up to {} with a drafter and one with a DFusion seed, not {}",
+            super::batch::MOST_DRAFTING,
+            cfg.lanes
+        ));
     }
     let own = cfg.spec.as_ref().is_some_and(|s| matches!(s.method, SpecMethod::DFlash2 { .. }));
-    if !own && cfg.step.draft_fp8.is_some_and(|v| v != fp8) && (!fp8 || super::commands::measured(&model)) {
-        return Err(format!("Direct {what} needs the drafter in the precision of the target"));
+    let dspine = !own && cfg.spec.as_ref().is_some_and(|s| matches!(s.method, SpecMethod::DSpine { .. }));
+    // TODO(proof #1217): a DSpine drafter runs the format that was named, and BF16 without a name.
+    if dspine && (cfg.step.draft_fp8 == Some(true)) != fp8 && (!fp8 || super::commands::measured(&model)) {
+        let (has, only) = if fp8 { ("FP8", "--draft-fp8 1") } else { ("BF16", "--draft-fp8 0, or none") };
+        return Err(format!("Direct {what} runs its drafter beside {has} weights in {has} only so far: name it with {only}"));
     }
     if !super::commands::measured(&model) {
         if !super::catalog::made::built(&model) {
@@ -534,6 +573,12 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
     }
     model.fp8_weights = fp8;
     model.is_embedding = embeds;
+    // An FP8 output layer has FP8 layers below it and power-of-two
+    // row scales, the only ones the channel table holds.
+    if cfg.lm_head.is_fp8() && (embeds || cfg.lm_head == LmHeadPrecision::Fp8Amax) {
+        return Err(format!("Direct {what} runs --lm-head fp8 when it generates text, not --lm-head {}{}", cfg.lm_head.name(), if embeds { " for embeddings" } else { "" }));
+    }
+    crate::engine::lm_head::resolve(cfg.lm_head, &mut model, false)?;
     with_values(ModelSpec { kv_dtype: cfg.kv_dtype, ..model }, cfg.kv_fp8_values)
 }
 
@@ -551,7 +596,7 @@ pub(crate) fn admit_load(cfg: &EngineConfig, nic: bool) -> Reply<()> {
     vision(cfg)?;
     let rope = RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?;
     rope.check_ctx(cfg.max_ctx, KV_CHUNK)?;
-    if cfg.lanes <= 1 {
+    if cfg.lanes <= 1 || model.is_embedding {
         calibration(cfg, &model)?;
         group_of(cfg, &model, nic)?;
     }
@@ -609,11 +654,11 @@ pub(super) fn vision(cfg: &EngineConfig) -> Reply<Option<VisionSpec>> {
 }
 
 /// The target of a load without a drafter.
-// TODO(rusty-bends-overhaul): a load without a drafter names no drafter option.
+// TODO(proof #1217): a load without a drafter names no drafter option.
 pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     admit_owner(cfg)?;
     if cfg.step.draft_fp8.is_some()
-        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_head.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
@@ -633,19 +678,7 @@ pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     Ok(model)
 }
 
-/// Whether the drafter of an FP8 target runs FP8 weights: as `--draft-fp8` says, else when
-/// `--draft-fp8-act` is requested or its default activation table is there. The programs of the
-/// sizes measured on the card have an FP8 drafter.
-fn drafter_fp8(cfg: &EngineConfig, draft: &Path, model: &ModelSpec) -> bool {
-    let table = crate::engine::shared::drafts::dspine::act_table_path(draft, &cfg.step);
-    super::commands::measured(model)
-        || cfg
-            .step
-            .draft_fp8
-            .unwrap_or_else(|| cfg.step.draft_fp8_act.is_some() || table.is_file())
-}
-
-// TODO(rusty-bends-overhaul): no explicit drafter precision, activation-scale, or calibration flag
+// TODO(proof #1217): no explicit drafter precision, activation-scale, or calibration flag
 // is silently dropped on Direct Qwen3; unsupported flags and invalid/missing DSpine FP8 tables are
 // refused before target calibration or card acquisition.
 pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpec, Drafter)> {
@@ -657,7 +690,7 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
                 .into(),
         );
     }
-    if cfg.step.draft_head_fp8.is_some() {
+    if cfg.step.draft_head.is_some() {
         return Err(
             "Direct Qwen3 ties the drafter readout precision to the drafter and does not support --draft-head"
                 .into(),
@@ -687,11 +720,11 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
         (model, Drafter::DFlash2(dc))
     } else {
         let model = target(cfg, "DSpine")?;
-        let fp8 = model.fp8_weights && drafter_fp8(cfg, draft, &model);
+        let fp8 = cfg.step.draft_fp8 == Some(true);
         if !fp8 {
             if cfg.step.draft_fp8_act.is_some() {
                 return Err(
-                    "--draft-fp8-act requires an FP8 DSpine drafter (this load runs the drafter in BF16)"
+                    "--draft-fp8-act holds the scales of an FP8 drafter, and this one runs BF16: add --draft-fp8 1, or leave the table out"
                         .into(),
                 );
             }
@@ -721,7 +754,7 @@ pub(crate) fn admitted_formats(cfg: &EngineConfig) -> Reply<(ModelSpec, bool)> {
     }
 }
 
-// TODO(rusty-bends-overhaul): classify each physical field once, independent
+// TODO(proof #1217): classify each physical field once, independent
 // of the number of logical views. The full plan includes page and line gaps.
 pub(super) fn report(
     l: &super::layout::Layout,
@@ -729,7 +762,7 @@ pub(super) fn report(
     ledger: [u64; 5],
     plan: g2cf_exec::runtime::dag::StockCommandPlan,
 ) -> super::Result<MemReport> {
-    use crate::verified::HbmCat::*;
+    use crate::decisions::HbmCat::*;
     let mut r = MemReport::new();
     let mut fields = l.fields.iter().collect::<Vec<_>>();
     fields.sort_unstable_by_key(|(_, f)| f.offset);
@@ -743,7 +776,7 @@ pub(super) fn report(
             .checked_add(field.bytes)
             .ok_or("Direct memory span overflow")?;
         let draft = super::layout::drafter_field(name);
-        // TODO(rusty-bends-overhaul): a seed plan reports no drafter byte.
+        // TODO(proof #1217): a seed plan reports no drafter byte.
         if l.seed && draft {
             return Err("drafter storage in a DFusion seed plan".into());
         }
@@ -891,7 +924,7 @@ fn planned_sessions(cfg: &EngineConfig, nic: bool, images: Option<bool>) -> Repl
 }
 /// The prefix parking a load of `cfg` plans (`--prefix-park-gb`), as `(slots, rows per slot)`
 /// for its worker (`(0, 0)`: nothing is parked).
-// TODO(rusty-bends-overhaul): the worker of several lanes is told the shelves its parent admitted.
+// TODO(proof #1217): the worker of several lanes is told the shelves its parent admitted.
 pub(crate) fn park_told(cfg: &EngineConfig, nic: bool) -> Reply<(u64, u64)> {
     if cfg.lanes > 1 {
         // (their shelves are settled: `direct_lanes::lanes_config`)
@@ -907,7 +940,7 @@ fn block_spec_info(method: &'static str, draft_k: Vec<u64>, fp8: bool) -> SpecIn
         draft_k,
         samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
         tree: None,
-        drafter_matrix: Some(if fp8 { SynDataType::Fp8_143 } else { SynDataType::Bf16 }),
+        drafter_matrix: Some(if fp8 { DataType::Fp8_143 } else { DataType::Bf16 }),
     }
 }
 
@@ -924,7 +957,12 @@ pub(crate) fn loaded_spec_info_for_test(cfg: &EngineConfig) -> Reply<Option<Spec
     let method = match &setup.method {
         SpecMethod::DSpine { .. } => "dspine",
         SpecMethod::DFlash2 { .. } => "dflash2",
-        _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
+        _ => {
+            return Err(format!(
+                "Direct Qwen3 does not support --spec {} (requires a DSpine or DFlash2 drafter or a DFusion seed)",
+                setup.method_name()
+            ));
+        }
     };
     Ok(Some(block_spec_info(method, draft_k, false)))
 }
@@ -1017,7 +1055,7 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
     use crate::engine::direct_prefix::quietly;
     // A plan takes seconds, and settling asks for some of them again. The configurations it asks for
     // differ in these four alone.
-    // TODO(rusty-bends-overhaul): the bytes given for a configuration are those of its own plan.
+    // TODO(proof #1217): the bytes given for a configuration are those of its own plan.
     let made = std::cell::RefCell::new(std::collections::BTreeMap::<_, Reply<u64>>::new());
     let plan = |c: &EngineConfig| {
         let key = (c.direct_tall, c.prefix_slots, c.park.is_some(), c.park_told);
@@ -1035,7 +1073,13 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
 pub(super) fn lanes_config(cfg: &EngineConfig, card: u64, plan: impl Fn(&EngineConfig) -> Reply<u64>) -> Reply<EngineConfig> {
     // (a prompt on disk is a kept position)
     let cfg = &EngineConfig { prefix_slots: cfg.prefix_slots.max(cfg.prompt_store.is_some().into()), ..cfg.clone() };
-    let asked = if cfg.prefix_slots > 0 { super::batch::KEPT } else { 0 };
+    let asked = if cfg.prefix_cache_asked {
+        cfg.prefix_slots.min(super::batch::KEPT)
+    } else if cfg.prefix_slots > 0 {
+        super::batch::KEPT
+    } else {
+        0
+    };
     crate::engine::direct_lanes::lanes_config(cfg, card, asked, runtime::may_be_tall(cfg.max_ctx), plan)
 }
 
@@ -1046,7 +1090,7 @@ pub(super) fn lanes_config(cfg: &EngineConfig, card: u64, plan: impl Fn(&EngineC
 /// does not fit beside it is left out, and the log says so. FP8 weights always have the tiles, and
 /// an unknown card gets none with BF16. `plan`: the largest plan of a configuration, HBM bytes,
 /// or why its programs do not fit the command arena. `parked`: the parking slots it gets.
-// TODO(rusty-bends-overhaul): a load that fits without the 512-row tiles is never refused with
+// TODO(proof #1217): a load that fits without the 512-row tiles is never refused with
 // them, they never take a parking slot, and they are never left out for kept positions nobody
 // asked for. A context that fits without kept positions and parking is never refused with them.
 pub(super) fn settle(
@@ -1119,14 +1163,14 @@ pub(crate) fn load_with_transport(
     remote: Option<Arc<crate::engine::shared::worker_remote::Remote>>,
 ) -> Reply<Box<dyn GenEngine>> {
     crate::engine::direct_hbm::check_in_process_placement(cfg)?;
-    if cfg.lanes != 1 {
+    let (source, widths, model) = proposals(cfg)?;
+    if cfg.lanes != 1 && !model.is_embedding {
         return Err("this Direct Qwen3 owner runs one lane".into());
     }
-    let (source, widths, model) = proposals(cfg)?;
     let embed_batch = model.is_embedding.then(|| crate::engine::embed::normalize_embed_batch(cfg.embed_batch)).transpose()?;
     let seed = source.seed().is_some();
     let proposed = match &source {
-        Proposals::Drafter { block, .. } => (block.method(), Some(if block.fp8() { SynDataType::Fp8_143 } else { SynDataType::Bf16 })),
+        Proposals::Drafter { block, .. } => (block.method(), Some(if block.fp8() { DataType::Fp8_143 } else { DataType::Bf16 })),
         // (a seed has no drafter checkpoint of its own)
         _ => ("dfusion", None),
     };
@@ -1145,7 +1189,7 @@ pub(crate) fn load_with_transport(
     }
     let group = group_of(cfg, &model, nic.is_some())?;
     // (a wrong option is told first: it needs no card)
-    // TODO(rusty-bends-overhaul): no load reaches the device open before its card has told its size.
+    // TODO(proof #1217): no load reaches the device open before its card has told its size.
     let mut cfg = kept_config(cfg, nic.is_some())?;
     crate::engine::direct_hbm::limit_for(&cfg)?;
     cfg.embed_batch = embed_batch.unwrap_or(cfg.embed_batch);
@@ -1250,7 +1294,7 @@ impl Drop for Engine {
     }
 }
 
-// TODO(rusty-bends-overhaul): a padded verify window and its rejected
+// TODO(proof #1217): a padded verify window and its rejected
 // suffix stay inside the linear KV allocation, including at the last step.
 pub(crate) fn request_widths(
     max_ctx: u64,
@@ -1269,7 +1313,13 @@ pub(crate) fn request_widths(
     }
     let pin = p.force_draft_k.or(p.spec_k);
     // (a load without a drafter has no width to choose)
-    let plain = p.non_speculative || p.k0_plain || pin == Some(0) || choices.is_empty();
+    if choices.is_empty() {
+        p.draft_tokens.check(0)?;
+    }
+    if pin.is_some() && p.draft_tokens != DraftTokens::Auto {
+        return Err("a pinned Direct draft width beside a number of draft tokens".into());
+    }
+    let plain = p.non_speculative || p.k0_plain || pin == Some(0) || choices.is_empty() || p.draft_tokens == DraftTokens::Off;
     if pin.is_some_and(|k| k != 0 && (plain || !choices.contains(&k))) {
         return Err("request needs a loaded Direct draft width".into());
     }
@@ -1278,17 +1328,22 @@ pub(crate) fn request_widths(
     } else if let Some(k) = pin {
         vec![k]
     } else {
-        choices.to_vec()
+        p.draft_tokens.widths(choices)?
     };
     let used = budget.prompt_len() + budget.max_new();
-    allowed.retain(|&k| used.saturating_add(k) <= max_ctx);
+    let fits = |k: &u64| used.saturating_add(*k) <= max_ctx;
+    allowed.retain(fits);
+    if allowed.is_empty() && !plain && matches!(p.draft_tokens, DraftTokens::Fixed(_) | DraftTokens::UpTo(_)) {
+        // (near the end of the context only a narrower step has room: it has fewer drafts than were named)
+        allowed.extend(choices.iter().copied().filter(fits).max());
+    }
     if !plain && allowed.is_empty() {
         return Err("no Direct verify window fits the requested context, select K=0 or reserve the draft suffix".into());
     }
     Ok((allowed, budget.max_new() as usize))
 }
 
-// TODO(rusty-bends-overhaul): a seed step runs only with an active learned
+// TODO(proof #1217): a seed step runs only with an active learned
 // head and its one loaded width inside the context. Every other admitted
 // request is the target's own K=0, never a narrower or drafter-backed step.
 /// The verify widths of a request to a DFusion seed verifier loaded at
@@ -1312,8 +1367,9 @@ pub(crate) fn seed_request_widths(
     if !matches!(width, 7 | 15) {
         return Err("invalid Direct DFusion seed width".into());
     }
+    p.draft_tokens.check(width)?;
     let pin = p.force_draft_k.or(p.spec_k).filter(|&k| k != 0);
-    let plain = p.non_speculative || p.k0_plain || p.force_draft_k.or(p.spec_k) == Some(0);
+    let plain = p.non_speculative || p.k0_plain || p.force_draft_k.or(p.spec_k) == Some(0) || p.draft_tokens == DraftTokens::Off;
     let max_new = budget.max_new() as usize;
     if pin.is_some_and(|k| plain || k != width) {
         return Err("request needs the loaded Direct DFusion seed width".into());

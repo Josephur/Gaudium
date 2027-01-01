@@ -47,8 +47,7 @@
 use crate::engine::fp8_graph::is_fp8_aux_suffix;
 use crate::engine::qwen3::{add_fused_add_norm, add_linear_bf16, add_linear_bf16_interm};
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::{ops::u32_params, DataType, GraphBuilder, TensorId};
 
 /// The MoE shape the built kernels cover: the hybrid attention shape above, at most 512 experts
 /// (the router kernel reads a row's logits as up to 8 vectors of 64), at most 12 experts per row,
@@ -73,7 +72,7 @@ pub(crate) fn supported_shape(spec: &ModelSpec) -> bool {
 }
 
 /// Width of a layer's wide MLP: every routed expert block plus the shared expert's block
-/// (`verified/qwen4.bend`: `q4_moe_wide_inter`).
+/// (`gaudium/decisions/src/qwen4.rs`: `q4_moe_wide_inter`).
 ///
 /// Panics when the width overflows `u64`: `ModelSpec::validate` bounds the checkpoint's sizes
 /// long before that.
@@ -87,7 +86,7 @@ pub fn wide_inter(spec: &ModelSpec) -> u64 {
 }
 
 /// Width of the MLP a layer's dense GEMMs run on the device: the wide MLP (dense-masked form) or
-/// the shared expert's block alone (routed form) (`verified/qwen4.bend`: `q4_moe_device_inter`).
+/// the shared expert's block alone (routed form) (`gaudium/decisions/src/qwen4.rs`: `q4_moe_device_inter`).
 pub fn device_inter(spec: &ModelSpec) -> u64 {
     crate::core::qwen4::moe_device_inter_checked(
         spec.moe_routed,
@@ -145,7 +144,7 @@ const MOE_FLAGS_CALC_AMAX: u32 = 1 << 2;
 /// Most rows one expert-select node carries in a decode-step pass (see the module docs).
 pub const MOE_GROUP_ROWS: u64 = 8;
 /// Preferred chunk size for Qwen4-MoE prefill `moe_bf16` / `moe_hf8` passes (validated through
-/// `verified::q4_moe_chunk_size` so `chunk <= rows` and `ceil(rows / chunk) <= max_ratio`).
+/// `decisions::q4_moe_chunk_size` so `chunk <= rows` and `ceil(rows / chunk) <= max_ratio`).
 pub const Q4_MOE_PREFILL_CHUNK: u64 = 64;
 /// Upper bound on `ceil(rows / chunk_size)` per expert for Qwen4-MoE vendor MoE chunking.
 pub const Q4_MOE_MAX_CHUNKS_PER_EXPERT: u64 = 32;
@@ -155,22 +154,22 @@ pub const Q4_MOE_MAX_CHUNKS_PER_EXPERT: u64 = 32;
 /// graph compiler resolves to views of the stacked tensor: a launch binds one tensor per layer
 /// and kind, not one per expert). The views are created once per graph and stacked tensor.
 fn stacked_views(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     lpfx: &str,
     key: &str,
     d0: u64,
     d1: u64,
     ne: u64,
 ) -> Vec<TensorId> {
-    stacked_views_typed(gb, lpfx, key, SynDataType::Bf16, d0, d1, ne)
+    stacked_views_typed(gb, lpfx, key, DataType::Bf16, d0, d1, ne)
 }
 
 /// Typed version of [`stacked_views`] for persistent 3-D stacked expert tensors `{d0, d1, ne}`.
 fn stacked_views_typed(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     lpfx: &str,
     key: &str,
-    dt: SynDataType,
+    dt: DataType,
     d0: u64,
     d1: u64,
     ne: u64,
@@ -194,10 +193,10 @@ fn stacked_views_typed(
 
 /// Per-expert 1-D views `{d0}` of a persistent 2-D stacked scale tensor `{d0, ne}`.
 fn stacked_views_1d_typed(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     lpfx: &str,
     key: &str,
-    dt: SynDataType,
+    dt: DataType,
     d0: u64,
     ne: u64,
 ) -> Vec<TensorId> {
@@ -232,16 +231,16 @@ fn stacked_views_1d_typed(
 
 /// The `ne` matrices `{d0, d1}` of the stacked tensor `st {d0, d1, ne}`, as views (names start
 /// with `<lpfx><key>`).
-fn views_of(gb: &mut NeutralGraph, st: TensorId, lpfx: &str, key: &str, d0: u64, d1: u64, ne: u64) -> Vec<TensorId> {
-    views_of_typed(gb, st, lpfx, key, SynDataType::Bf16, d0, d1, ne)
+fn views_of(gb: &mut GraphBuilder, st: TensorId, lpfx: &str, key: &str, d0: u64, d1: u64, ne: u64) -> Vec<TensorId> {
+    views_of_typed(gb, st, lpfx, key, DataType::Bf16, d0, d1, ne)
 }
 
 fn views_of_typed(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     st: TensorId,
     lpfx: &str,
     key: &str,
-    dt: SynDataType,
+    dt: DataType,
     d0: u64,
     d1: u64,
     ne: u64,
@@ -286,7 +285,7 @@ pub fn trunk_layer(wpfx: &str) -> Option<usize> {
 /// expert ids `rid` in, the slot of every assignment out (and the layer's gate block `<wpfx>EGATE`
 /// written for the host). The layer's table `<wpfx>ESLOT` names each expert's slot.
 fn append_slot_gate(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     rid: TensorId,
     wpfx: &str,
@@ -299,22 +298,22 @@ fn append_slot_gate(
     // the pass's ids fit the gate block and its experts the slots (`ms_pass_fits_block`,
     // `ms_need_covers_pass`, `ms_plan_slots_cover_need`)
     assert!(
-        crate::verified::ms_pass_ok(t, ms.rows),
+        crate::decisions::ms_pass_ok(t, ms.rows),
         "slot gate of {t} rows: the slot plan holds passes of at most {} rows",
         ms.rows
     );
     let table =
-        gb.get_or_add_persistent_tensor(format!("{wpfx}ESLOT"), SynDataType::Int32, &[spec.n_experts]);
-    let ctl = gb.get_or_add_persistent_tensor(GATE_CTL, SynDataType::Int32, &[GATE_FLAG_LANES]);
+        gb.get_or_add_persistent_tensor(format!("{wpfx}ESLOT"), DataType::Int32, &[spec.n_experts]);
+    let ctl = gb.get_or_add_persistent_tensor(GATE_CTL, DataType::Int32, &[GATE_FLAG_LANES]);
     let blk = gb.add_persistent_tensor(
         format!("{wpfx}EGATE"),
-        SynDataType::Int32,
+        DataType::Int32,
         &[gate_block_elems(spec)],
     );
     // the host reads the gate block while the step runs: the graph compiler must not lend its
     // memory to intermediates of earlier nodes (persistent-output reuse) before the gate writes it
     gb.set_noreuse(true);
-    let sid = gb.add_intermediate(format!("{apfx}sid"), SynDataType::Int32, &[ek, t]);
+    let sid = gb.add_intermediate(format!("{apfx}sid"), DataType::Int32, &[ek, t]);
     gb.add_node(
         "gaudium_moe_slot_gate",
         format!("{apfx}sgate"),
@@ -331,7 +330,7 @@ fn append_slot_gate(
 /// scales into BF16 scratch matrices. Returns the rows' entry numbers and the scratch matrices
 /// (all `EW12` entries, then all `EW3` entries).
 fn append_expand(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     (rid, cid): (TensorId, TensorId),
     wpfx: &str,
@@ -343,18 +342,18 @@ fn append_expand(
     let (hid, ef, ek) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok);
     // the numbering kernel's table holds the pass's assignments (`mp_pass_within_table`)
     assert!(
-        crate::verified::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
+        crate::decisions::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
         "a packed pass of {t} rows of {ek} experts: the numbering kernel takes {MAX_PASS_IDS} assignments"
     );
-    let u = crate::verified::mp_entries(ek, t).expect("checked above");
-    let sid = gb.add_intermediate(format!("{apfx}xsid"), SynDataType::Int32, &[ek, t]);
-    let src = gb.add_intermediate(format!("{apfx}xsrc"), SynDataType::Int32, &[u]);
-    let who = gb.add_intermediate(format!("{apfx}xwho"), SynDataType::Int32, &[u]);
+    let u = crate::decisions::mp_entries(ek, t).expect("checked above");
+    let sid = gb.add_intermediate(format!("{apfx}xsid"), DataType::Int32, &[ek, t]);
+    let src = gb.add_intermediate(format!("{apfx}xsrc"), DataType::Int32, &[u]);
+    let who = gb.add_intermediate(format!("{apfx}xwho"), DataType::Int32, &[u]);
     gb.add_node("gaudium_moe_pack_ids", format!("{apfx}xids"), &[rid, cid], &[sid, src, who], &[]);
     let mut experts = Vec::new();
     for ((key, codes, scales), (d0, d1)) in PACKED_KEYS.into_iter().zip([(hid, 2 * ef), (ef, hid)]) {
         let (c, s) = packed_pair(gb, spec, wpfx, codes, scales, d0, d1, slots);
-        let w = gb.add_intermediate(format!("{apfx}x{key}"), SynDataType::Bf16, &[d0, d1, u]);
+        let w = gb.add_intermediate(format!("{apfx}x{key}"), DataType::Bf16, &[d0, d1, u]);
         gb.add_node("gaudium_moe_expand", format!("{apfx}x{key}_exp"), &[c, s, src, who], &[w], &[]);
         experts.extend(views_of(gb, w, apfx, &format!("x{key}"), d0, d1, u));
     }
@@ -365,26 +364,26 @@ fn append_expand(
 /// router's ids `rid {K, t}` become slots of the layer's `hot` BF16 experts, and the experts of
 /// the pass in no slot are expanded into slots it gives up. Returns the slot of every assignment
 /// and the slots as matrices (all `EW12` entries, then all `EW3` entries).
-fn append_hot(gb: &mut NeutralGraph, spec: &ModelSpec, rid: TensorId, wpfx: &str, apfx: &str, t: u64) -> (TensorId, Vec<TensorId>) {
+fn append_hot(gb: &mut GraphBuilder, spec: &ModelSpec, rid: TensorId, wpfx: &str, apfx: &str, t: u64) -> (TensorId, Vec<TensorId>) {
     use crate::engine::moe_pack::{HOT_STATE_ELEMS, MAX_PASS_IDS, PACKED_KEYS};
     let (hid, ef, ek, s) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok, spec.moe_slots.hot);
     // the slots hold the experts of one pass (`mp_hot_holds_pass`) and the kernel's table its
     // assignments (`mp_pass_within_table`)
     assert!(
-        crate::verified::ms_pass_ok(t, spec.moe_slots.hot_rows),
+        crate::decisions::ms_pass_ok(t, spec.moe_slots.hot_rows),
         "hot experts of {t} rows: the slots hold passes of at most {} rows",
         spec.moe_slots.hot_rows
     );
     assert!(
-        crate::verified::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
+        crate::decisions::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
         "a hot pass of {t} rows of {ek} experts: the kernel takes {MAX_PASS_IDS} assignments"
     );
-    let u = crate::verified::mp_entries(ek, t).expect("checked above");
-    let state = gb.get_or_add_persistent_tensor(format!("{wpfx}HSTATE"), SynDataType::Int32, &[HOT_STATE_ELEMS]);
+    let u = crate::decisions::mp_entries(ek, t).expect("checked above");
+    let state = gb.get_or_add_persistent_tensor(format!("{wpfx}HSTATE"), DataType::Int32, &[HOT_STATE_ELEMS]);
     gb.mark_kept(state);
-    let sid = gb.add_intermediate(format!("{apfx}hsid"), SynDataType::Int32, &[ek, t]);
-    let src = gb.add_intermediate(format!("{apfx}hsrc"), SynDataType::Int32, &[u]);
-    let dst = gb.add_intermediate(format!("{apfx}hdst"), SynDataType::Int32, &[u]);
+    let sid = gb.add_intermediate(format!("{apfx}hsid"), DataType::Int32, &[ek, t]);
+    let src = gb.add_intermediate(format!("{apfx}hsrc"), DataType::Int32, &[u]);
+    let dst = gb.add_intermediate(format!("{apfx}hdst"), DataType::Int32, &[u]);
     gb.add_node(
         "gaudium_moe_hot",
         format!("{apfx}hot"),
@@ -396,7 +395,7 @@ fn append_hot(gb: &mut NeutralGraph, spec: &ModelSpec, rid: TensorId, wpfx: &str
     for ((key, codes, scales), (d0, d1)) in PACKED_KEYS.into_iter().zip([(hid, 2 * ef), (ef, hid)]) {
         let (c, sc) = packed_pair(gb, spec, wpfx, codes, scales, d0, d1, spec.n_experts);
         let hkey = key.replace("EW", "HW");
-        let w = gb.get_or_add_persistent_tensor(format!("{wpfx}{hkey}"), SynDataType::Bf16, &[d0, d1, s]);
+        let w = gb.get_or_add_persistent_tensor(format!("{wpfx}{hkey}"), DataType::Bf16, &[d0, d1, s]);
         gb.mark_kept(w);
         gb.add_node("gaudium_moe_expandd", format!("{apfx}h{key}_exp"), &[c, sc, src, dst], &[w], &[]);
         experts.extend(views_of(gb, w, apfx, &format!("h{key}"), d0, d1, s));
@@ -407,13 +406,13 @@ fn append_hot(gb: &mut NeutralGraph, spec: &ModelSpec, rid: TensorId, wpfx: &str
 /// The persistent codes (`{d0, d1, slots}`) and scales (every expert's) of one packed stacked
 /// matrix.
 #[allow(clippy::too_many_arguments)]
-fn packed_pair(gb: &mut NeutralGraph, spec: &ModelSpec, wpfx: &str, codes: &str, scales: &str, d0: u64, d1: u64, slots: u64) -> (TensorId, TensorId) {
-    use crate::verified::mp_blocks;
+fn packed_pair(gb: &mut GraphBuilder, spec: &ModelSpec, wpfx: &str, codes: &str, scales: &str, d0: u64, d1: u64, slots: u64) -> (TensorId, TensorId) {
+    use crate::decisions::mp_blocks;
     let ne = spec.n_experts;
-    let c = gb.get_or_add_persistent_tensor(format!("{wpfx}{codes}"), SynDataType::Uint8, &[d0, d1, slots]);
+    let c = gb.get_or_add_persistent_tensor(format!("{wpfx}{codes}"), DataType::Uint8, &[d0, d1, slots]);
     let s = gb.get_or_add_persistent_tensor(
         format!("{wpfx}{scales}"),
-        SynDataType::Bf16,
+        DataType::Bf16,
         &[mp_blocks(d0), mp_blocks(d1), ne],
     );
     (c, s)
@@ -423,7 +422,7 @@ fn packed_pair(gb: &mut NeutralGraph, spec: &ModelSpec, wpfx: &str, codes: &str,
 /// AutoRound stacked expert matrix (`engine/moe_autoround.rs`).
 #[allow(clippy::too_many_arguments)]
 fn ar_packed_triplet(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     wpfx: &str,
     codes: &str,
@@ -434,22 +433,22 @@ fn ar_packed_triplet(
     mat: crate::engine::moe_autoround::ArMatSpec,
 ) -> (TensorId, TensorId, TensorId) {
     let ne = spec.n_experts;
-    let packed_d0 = crate::verified::ar_packed_row_bytes(d0, mat.bits)
+    let packed_d0 = crate::decisions::ar_packed_row_bytes(d0, mat.bits)
         .expect("autoround packed row bytes checked by ArPlan");
-    let ng = crate::verified::ar_groups_per_row(d0, mat.group_size);
+    let ng = crate::decisions::ar_groups_per_row(d0, mat.group_size);
     let c = gb.get_or_add_persistent_tensor(
         format!("{wpfx}{codes}"),
-        SynDataType::Uint8,
+        DataType::Uint8,
         &[packed_d0, d1, ne],
     );
     let s = gb.get_or_add_persistent_tensor(
         format!("{wpfx}{scales}"),
-        SynDataType::Bf16,
+        DataType::Bf16,
         &[ng, d1, ne],
     );
     let z = gb.get_or_add_persistent_tensor(
         format!("{wpfx}{zeros}"),
-        SynDataType::Uint8,
+        DataType::Uint8,
         &[ng, d1, ne],
     );
     (c, s, z)
@@ -461,7 +460,7 @@ fn ar_packed_triplet(
 /// matrices via `gaudium_moe_ar_expand`.
 #[allow(clippy::too_many_arguments)]
 fn append_ar_expand(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     (rid, cid): (TensorId, TensorId),
     wpfx: &str,
@@ -473,13 +472,13 @@ fn append_ar_expand(
     use crate::engine::moe_pack::MAX_PASS_IDS;
     let (hid, ef, ek) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok);
     assert!(
-        crate::verified::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
+        crate::decisions::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
         "an AutoRound pass of {t} rows of {ek} experts: the numbering kernel takes {MAX_PASS_IDS} assignments"
     );
-    let u = crate::verified::mp_entries(ek, t).expect("checked above");
-    let sid = gb.add_intermediate(format!("{apfx}xsid"), SynDataType::Int32, &[ek, t]);
-    let src = gb.add_intermediate(format!("{apfx}xsrc"), SynDataType::Int32, &[u]);
-    let who = gb.add_intermediate(format!("{apfx}xwho"), SynDataType::Int32, &[u]);
+    let u = crate::decisions::mp_entries(ek, t).expect("checked above");
+    let sid = gb.add_intermediate(format!("{apfx}xsid"), DataType::Int32, &[ek, t]);
+    let src = gb.add_intermediate(format!("{apfx}xsrc"), DataType::Int32, &[u]);
+    let who = gb.add_intermediate(format!("{apfx}xwho"), DataType::Int32, &[u]);
     gb.add_node("gaudium_moe_pack_ids", format!("{apfx}xids"), &[rid, cid], &[sid, src, who], &[]);
     let mut experts = Vec::new();
     for (((key, codes, scales, zeros), (d0, d1)), mat) in AR_KEYS
@@ -488,7 +487,7 @@ fn append_ar_expand(
         .zip([mats.0, mats.1])
     {
         let (c, s, z) = ar_packed_triplet(gb, spec, wpfx, codes, scales, zeros, d0, d1, mat);
-        let w = gb.add_intermediate(format!("{apfx}x{key}"), SynDataType::Bf16, &[d0, d1, u]);
+        let w = gb.add_intermediate(format!("{apfx}x{key}"), DataType::Bf16, &[d0, d1, u]);
         gb.add_node(
             "gaudium_moe_ar_expand",
             format!("{apfx}x{key}_arexp"),
@@ -505,7 +504,7 @@ fn append_ar_expand(
 /// (`gaudium_moe_hot` -> `gaudium_moe_ar_expandd`).
 #[allow(clippy::too_many_arguments)]
 fn append_ar_hot(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     rid: TensorId,
     wpfx: &str,
@@ -519,20 +518,20 @@ fn append_ar_hot(
     use crate::engine::moe_pack::{HOT_STATE_ELEMS, MAX_PASS_IDS};
     let (hid, ef, ek) = (spec.hidden, spec.moe_intermediate, spec.experts_per_tok);
     assert!(
-        crate::verified::ms_pass_ok(t, hot_rows),
+        crate::decisions::ms_pass_ok(t, hot_rows),
         "AutoRound hot experts of {t} rows: the slots hold passes of at most {hot_rows} rows"
     );
     assert!(
-        crate::verified::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
+        crate::decisions::mp_pass_ok(ek, t, MAX_PASS_IDS) == Some(true),
         "an AutoRound hot pass of {t} rows of {ek} experts: the kernel takes {MAX_PASS_IDS} assignments"
     );
-    let u = crate::verified::mp_entries(ek, t).expect("checked above");
+    let u = crate::decisions::mp_entries(ek, t).expect("checked above");
     let state =
-        gb.get_or_add_persistent_tensor(format!("{wpfx}HSTATE"), SynDataType::Int32, &[HOT_STATE_ELEMS]);
+        gb.get_or_add_persistent_tensor(format!("{wpfx}HSTATE"), DataType::Int32, &[HOT_STATE_ELEMS]);
     gb.mark_kept(state);
-    let sid = gb.add_intermediate(format!("{apfx}hsid"), SynDataType::Int32, &[ek, t]);
-    let src = gb.add_intermediate(format!("{apfx}hsrc"), SynDataType::Int32, &[u]);
-    let dst = gb.add_intermediate(format!("{apfx}hdst"), SynDataType::Int32, &[u]);
+    let sid = gb.add_intermediate(format!("{apfx}hsid"), DataType::Int32, &[ek, t]);
+    let src = gb.add_intermediate(format!("{apfx}hsrc"), DataType::Int32, &[u]);
+    let dst = gb.add_intermediate(format!("{apfx}hdst"), DataType::Int32, &[u]);
     gb.add_node(
         "gaudium_moe_hot",
         format!("{apfx}hot"),
@@ -548,7 +547,7 @@ fn append_ar_hot(
     {
         let (c, sc, z) = ar_packed_triplet(gb, spec, wpfx, codes, scales, zeros, d0, d1, mat);
         let hkey = key.replace("EW", "HW");
-        let w = gb.get_or_add_persistent_tensor(format!("{wpfx}{hkey}"), SynDataType::Bf16, &[d0, d1, s]);
+        let w = gb.get_or_add_persistent_tensor(format!("{wpfx}{hkey}"), DataType::Bf16, &[d0, d1, s]);
         gb.mark_kept(w);
         gb.add_node(
             "gaudium_moe_ar_expandd",
@@ -582,14 +581,14 @@ pub fn build_expand_all_ar_graph(
         gb.record_kernel_elf_hash(k, h);
     }
     let (hid, ef) = (spec.hidden, spec.moe_intermediate);
-    let who = gb.add_persistent_tensor(SRC_ALL, SynDataType::Int32, &[ne]);
+    let who = gb.add_persistent_tensor(SRC_ALL, DataType::Int32, &[ne]);
     for (((key, codes, scales, zeros), (d0, d1)), mat) in AR_KEYS
         .into_iter()
         .zip([(hid, 2 * ef), (ef, hid)])
         .zip([m12, m3])
     {
         let (c, s, z) = ar_packed_triplet(&mut gb, spec, "L_", codes, scales, zeros, d0, d1, mat);
-        let w = gb.add_persistent_tensor(format!("{STAGE_PFX}{key}"), SynDataType::Bf16, &[d0, d1, ne]);
+        let w = gb.add_persistent_tensor(format!("{STAGE_PFX}{key}"), DataType::Bf16, &[d0, d1, ne]);
         gb.add_node(
             "gaudium_moe_ar_expand",
             format!("x{key}_arexp"),
@@ -616,17 +615,17 @@ pub fn build_expand_all_graph(spec: &ModelSpec, slots: Option<(u64, u64)>, elf_h
         gb.record_kernel_elf_hash(k, h);
     }
     let (hid, ef, ne) = (spec.hidden, spec.moe_intermediate, spec.n_experts);
-    let who = gb.add_persistent_tensor(SRC_ALL, SynDataType::Int32, &[ne]);
+    let who = gb.add_persistent_tensor(SRC_ALL, DataType::Int32, &[ne]);
     let src = match slots {
         None => who,
-        Some(_) => gb.add_persistent_tensor("rx_ptab", SynDataType::Int32, &[ne]),
+        Some(_) => gb.add_persistent_tensor("rx_ptab", DataType::Int32, &[ne]),
     };
     for ((key, codes, scales), (d0, d1)) in PACKED_KEYS.into_iter().zip([(hid, 2 * ef), (ef, hid)]) {
         let (c, s) = packed_pair(&mut gb, spec, "L_", codes, scales, d0, d1, slots.map_or(ne, |(s, _)| s));
-        let w = gb.add_persistent_tensor(format!("{STAGE_PFX}{key}"), SynDataType::Bf16, &[d0, d1, stage_count(spec)]);
+        let w = gb.add_persistent_tensor(format!("{STAGE_PFX}{key}"), DataType::Bf16, &[d0, d1, stage_count(spec)]);
         let mut inputs = vec![c, s, src, who];
         if let Some((_, x)) = slots {
-            inputs.push(gb.add_persistent_tensor(format!("{STAGE_PFX}{codes}"), SynDataType::Uint8, &[d0, d1, x]));
+            inputs.push(gb.add_persistent_tensor(format!("{STAGE_PFX}{codes}"), DataType::Uint8, &[d0, d1, x]));
         }
         let guid = if slots.is_some() { "gaudium_moe_expand2" } else { "gaudium_moe_expand" };
         gb.add_node(guid, format!("x{key}_exp"), &inputs, &[w], &[]);
@@ -646,7 +645,7 @@ pub fn build_expand_all_graph(spec: &ModelSpec, slots: Option<(u64, u64)>, elf_h
 /// the host wrote into `rid` (`engine/moe_slots.rs`).
 #[allow(clippy::too_many_arguments)]
 fn append_routed_experts(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -701,7 +700,7 @@ fn append_routed_experts(
         experts.extend(stacked_views(gb, STAGE_PFX, "EW3", ef, hid, staged));
     }
     // one expert-select node over `rows` rows
-    let node = |gb: &mut NeutralGraph, pfx: &str, (h, ids, who, w, out): (TensorId, TensorId, TensorId, TensorId, TensorId), rows: u64| {
+    let node = |gb: &mut GraphBuilder, pfx: &str, (h, ids, who, w, out): (TensorId, TensorId, TensorId, TensorId, TensorId), rows: u64| {
         let (ids, own) = if per_group_expand {
             if let Some(mats) = ar_mats {
                 append_ar_expand(gb, spec, (who, ids), wpfx, pfx, rows, mats)
@@ -714,7 +713,7 @@ fn append_routed_experts(
         let ex = if per_group_expand { &own } else { &experts };
         let n_exp = (ex.len() / 2) as u64;
         let chunk_size = if spec.family == ModelFamily::Qwen4Moe && !per_group_expand && !stage {
-            crate::verified::q4_moe_chunk_size(
+            crate::decisions::q4_moe_chunk_size(
                 rows,
                 n_exp,
                 Q4_MOE_PREFILL_CHUNK,
@@ -734,7 +733,7 @@ fn append_routed_experts(
         };
         let mut inputs = vec![h, ids, w];
         inputs.extend_from_slice(ex);
-        gb.add_node("moe_bf16", format!("{pfx}moe"), &inputs, &[out], crate::synapse::ops::as_param_bytes(&mp));
+        gb.add_node("moe_bf16", format!("{pfx}moe"), &inputs, &[out], crate::graph::ops::as_param_bytes(&mp));
     };
     if group_rows == 0 || t <= group_rows {
         node(gb, apfx, (h2, rid, who, rwb, r), t);
@@ -742,23 +741,23 @@ fn append_routed_experts(
     }
     let ng = t.div_ceil(group_rows);
     let rows_of = |g: u64| group_rows.min(t - g * group_rows);
-    let part = |gb: &mut NeutralGraph, what: &str, dt: SynDataType, d0: u64| -> Vec<TensorId> {
+    let part = |gb: &mut GraphBuilder, what: &str, dt: DataType, d0: u64| -> Vec<TensorId> {
         (0..ng)
             .map(|g| gb.add_intermediate(format!("{apfx}mg{g}_{what}"), dt, &[d0, rows_of(g)]))
             .collect()
     };
-    let hp = part(gb, "h", SynDataType::Bf16, hid);
-    let ip = part(gb, "i", SynDataType::Int32, ek);
+    let hp = part(gb, "h", DataType::Bf16, hid);
+    let ip = part(gb, "i", DataType::Int32, ek);
     // the expert ids beside the slot indices, where they differ
     let ep = if per_group_expand && who != rid {
-        let ep = part(gb, "e", SynDataType::Int32, ek);
+        let ep = part(gb, "e", DataType::Int32, ek);
         gb.op_split(format!("{apfx}mg_es"), who, &ep, 1);
         ep
     } else {
         ip.clone()
     };
-    let wp = part(gb, "w", SynDataType::Bf16, ek);
-    let rp = part(gb, "r", SynDataType::Bf16, hid);
+    let wp = part(gb, "w", DataType::Bf16, ek);
+    let rp = part(gb, "r", DataType::Bf16, hid);
     gb.op_split(format!("{apfx}mg_hs"), h2, &hp, 1);
     gb.op_split(format!("{apfx}mg_is"), rid, &ip, 1);
     gb.op_split(format!("{apfx}mg_ws"), rwb, &wp, 1);
@@ -793,16 +792,16 @@ pub fn build_prefill_routed_graph(spec: &ModelSpec, t: u64, stage: bool) -> Grap
     });
     let hid = spec.hidden;
     let ek = spec.experts_per_tok;
-    let h2 = gb.add_persistent_tensor("rx_h2", SynDataType::Bf16, &[hid, t]);
-    let rid = gb.add_persistent_tensor("rx_rid", SynDataType::Int32, &[ek, t]);
-    let rwb = gb.add_persistent_tensor("rx_rwb", SynDataType::Bf16, &[ek, t]);
-    let x2 = gb.add_persistent_tensor("rx_x2", SynDataType::Bf16, &[hid, t]);
-    let mo = gb.add_persistent_tensor("rx_mo", SynDataType::Bf16, &[hid, t]);
-    let r = gb.add_intermediate("rx_r", SynDataType::Bf16, &[hid, t]);
+    let h2 = gb.add_persistent_tensor("rx_h2", DataType::Bf16, &[hid, t]);
+    let rid = gb.add_persistent_tensor("rx_rid", DataType::Int32, &[ek, t]);
+    let rwb = gb.add_persistent_tensor("rx_rwb", DataType::Bf16, &[ek, t]);
+    let x2 = gb.add_persistent_tensor("rx_x2", DataType::Bf16, &[hid, t]);
+    let mo = gb.add_persistent_tensor("rx_mo", DataType::Bf16, &[hid, t]);
+    let r = gb.add_intermediate("rx_r", DataType::Bf16, &[hid, t]);
     append_routed_experts(&mut gb, spec, h2, rid, rwb, r, "L_", "rx_", t, 0, stage);
-    let sr = gb.add_intermediate("rx_sr", SynDataType::Bf16, &[hid, t]);
+    let sr = gb.add_intermediate("rx_sr", DataType::Bf16, &[hid, t]);
     gb.op_add_bf16("rx_sr_add", mo, r, sr);
-    let out = gb.add_persistent_tensor("L_out", SynDataType::Bf16, &[hid, t]);
+    let out = gb.add_persistent_tensor("L_out", DataType::Bf16, &[hid, t]);
     gb.op_add_bf16("rx_out_add", x2, sr, out);
     gb
 }
@@ -812,7 +811,7 @@ pub fn build_prefill_routed_graph(spec: &ModelSpec, t: u64, stage: bool) -> Grap
 /// when the caller asks for it. Returns `(layer output, next layer's normed input)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_mlp(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x2: TensorId,
     h2: TensorId,
@@ -846,7 +845,7 @@ pub(crate) fn append_moe_mlp(
 /// Gaudi 2 SynapseAI 1.24).
 #[allow(clippy::too_many_arguments)]
 fn append_routed_experts_fp8(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -863,46 +862,46 @@ fn append_routed_experts_fp8(
     let ef = spec.moe_intermediate;
 
     let (h2_xq, h2_sa) = crate::engine::fp8_graph::resolve_fp8_input(gb, h2, hid, t);
-    let w12 = stacked_views_typed(gb, wpfx, "EW12", SynDataType::Fp8_143, hid, 2 * ef, ne);
-    let w3 = stacked_views_typed(gb, wpfx, "EW3", SynDataType::Fp8_143, ef, hid, ne);
-    let s_int = stacked_views_1d_typed(gb, wpfx, "EW_int_sa", SynDataType::Float, 1, ne);
-    let s12 = stacked_views_1d_typed(gb, wpfx, "EW12_scale", SynDataType::Float, 2 * ef, ne);
-    let s3 = stacked_views_1d_typed(gb, wpfx, "EW3_scale", SynDataType::Float, hid, ne);
+    let w12 = stacked_views_typed(gb, wpfx, "EW12", DataType::Fp8_143, hid, 2 * ef, ne);
+    let w3 = stacked_views_typed(gb, wpfx, "EW3", DataType::Fp8_143, ef, hid, ne);
+    let s_int = stacked_views_1d_typed(gb, wpfx, "EW_int_sa", DataType::Float, 1, ne);
+    let s12 = stacked_views_1d_typed(gb, wpfx, "EW12_scale", DataType::Float, 2 * ef, ne);
+    let s3 = stacked_views_1d_typed(gb, wpfx, "EW3_scale", DataType::Float, hid, ne);
 
-    let _cap = crate::verified::q4_moe_group_cap(t, group_rows);
-    let n_groups = crate::verified::q4_moe_group_count(t, group_rows)
+    let _cap = crate::decisions::q4_moe_group_cap(t, group_rows);
+    let n_groups = crate::decisions::q4_moe_group_count(t, group_rows)
         .expect("q4_moe_group_count overflow");
     debug_assert_eq!(
-        crate::verified::q4_moe_group_start(n_groups, t, group_rows),
+        crate::decisions::q4_moe_group_start(n_groups, t, group_rows),
         Some(t)
     );
     let sizes: Vec<u64> = (0..n_groups)
         .map(|i| {
-            crate::verified::q4_moe_group_len(i, t, group_rows)
+            crate::decisions::q4_moe_group_len(i, t, group_rows)
                 .expect("q4_moe_group_len overflow")
         })
         .collect();
     let (xs, rids, rwbs, outs) = if n_groups == 1 {
         (vec![h2_xq], vec![rid], vec![rwb], vec![r_out])
     } else {
-        let mk = |gb: &mut NeutralGraph, tag: &str, dt: SynDataType, d0: u64| -> Vec<TensorId> {
+        let mk = |gb: &mut GraphBuilder, tag: &str, dt: DataType, d0: u64| -> Vec<TensorId> {
             sizes
                 .iter()
                 .enumerate()
                 .map(|(i, &len)| gb.add_intermediate(format!("{lpfx}{tag}_g{i}"), dt, &[d0, len]))
                 .collect()
         };
-        let xs = mk(gb, "rx_xq", SynDataType::Fp8_143, hid);
-        let rids = mk(gb, "rx_rid", SynDataType::Int32, ek);
-        let rwbs = mk(gb, "rx_rwb", SynDataType::Bf16, ek);
-        let outs = mk(gb, "rx_o", SynDataType::Bf16, hid);
+        let xs = mk(gb, "rx_xq", DataType::Fp8_143, hid);
+        let rids = mk(gb, "rx_rid", DataType::Int32, ek);
+        let rwbs = mk(gb, "rx_rwb", DataType::Bf16, ek);
+        let outs = mk(gb, "rx_o", DataType::Bf16, hid);
         gb.op_split(format!("{lpfx}rx_xq_sp"), h2_xq, &xs, 1);
         gb.op_split(format!("{lpfx}rx_rid_sp"), rid, &rids, 1);
         gb.op_split(format!("{lpfx}rx_rwb_sp"), rwb, &rwbs, 1);
         (xs, rids, rwbs, outs)
     };
     let chunk_size = if spec.family == ModelFamily::Qwen4Moe {
-        crate::verified::q4_moe_chunk_size(
+        crate::decisions::q4_moe_chunk_size(
             t,
             ne,
             Q4_MOE_PREFILL_CHUNK,
@@ -941,7 +940,7 @@ fn append_routed_experts_fp8(
             format!("{pfx}moe"),
             &inputs,
             &[outs[i]],
-            crate::synapse::ops::as_param_bytes(&mp),
+            crate::graph::ops::as_param_bytes(&mp),
         );
     }
     if n_groups > 1 {
@@ -954,7 +953,7 @@ fn append_routed_experts_fp8(
 /// intermediate activation absolute maxima `max(|silu(W1 x) * W2 x|)`.
 #[allow(clippy::too_many_arguments)]
 fn append_routed_experts_amax(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -973,7 +972,7 @@ fn append_routed_experts_amax(
     inputs.push(rid);
     inputs.push(rwb);
     inputs.extend_from_slice(&experts);
-    let amax = gb.add_persistent_tensor(format!("{lpfx}eamax"), SynDataType::Float, &[ne]);
+    let amax = gb.add_persistent_tensor(format!("{lpfx}eamax"), DataType::Float, &[ne]);
     let mp = MoeParamsV4 {
         activation: MOE_ACTIVATION_MODE_SILU,
         experts_min: 0,
@@ -986,7 +985,7 @@ fn append_routed_experts_amax(
         format!("{lpfx}moe"),
         &inputs,
         &[r_out, amax],
-        crate::synapse::ops::as_param_bytes(&mp),
+        crate::graph::ops::as_param_bytes(&mp),
     );
 }
 
@@ -1003,7 +1002,7 @@ pub const Q4_TPC_MOE_MAX_K: u64 = 12;
 /// tensors in place and fusing the shared-expert residual add `mo + r -> sr`.
 #[allow(clippy::too_many_arguments)]
 fn append_tpc_indexed_experts(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     h2: TensorId,
     rid: TensorId,
@@ -1019,27 +1018,27 @@ fn append_tpc_indexed_experts(
     let ne = spec.n_experts;
     let ek = spec.experts_per_tok;
     let ef = spec.moe_intermediate;
-    let act = gb.add_intermediate(format!("{lpfx}idx_act"), SynDataType::Float, &[ef, ek, t]);
-    let yp = gb.add_intermediate(format!("{lpfx}idx_yp"), SynDataType::Float, &[hid, ek, t]);
+    let act = gb.add_intermediate(format!("{lpfx}idx_act"), DataType::Float, &[ef, ek, t]);
+    let yp = gb.add_intermediate(format!("{lpfx}idx_yp"), DataType::Float, &[hid, ek, t]);
     if fp8 {
         let ew12 = gb.get_or_add_persistent_tensor(
             format!("{wpfx}EW12"),
-            SynDataType::Fp8_143,
+            DataType::Fp8_143,
             &[hid, 2 * ef, ne],
         );
         let s12 = gb.get_or_add_persistent_tensor(
             format!("{wpfx}EW12_scale"),
-            SynDataType::Float,
+            DataType::Float,
             &[2 * ef, ne],
         );
         let ew3 = gb.get_or_add_persistent_tensor(
             format!("{wpfx}EW3"),
-            SynDataType::Fp8_143,
+            DataType::Fp8_143,
             &[ef, hid, ne],
         );
         let s3 = gb.get_or_add_persistent_tensor(
             format!("{wpfx}EW3_scale"),
-            SynDataType::Float,
+            DataType::Float,
             &[hid, ne],
         );
         gb.add_node(
@@ -1059,12 +1058,12 @@ fn append_tpc_indexed_experts(
     } else {
         let ew12 = gb.get_or_add_persistent_tensor(
             format!("{wpfx}EW12"),
-            SynDataType::Bf16,
+            DataType::Bf16,
             &[hid, 2 * ef, ne],
         );
         let ew3 = gb.get_or_add_persistent_tensor(
             format!("{wpfx}EW3"),
-            SynDataType::Bf16,
+            DataType::Bf16,
             &[ef, hid, ne],
         );
         gb.add_node(
@@ -1093,7 +1092,7 @@ fn append_tpc_indexed_experts(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
@@ -1113,7 +1112,7 @@ pub(crate) fn append_moe_sublayer(
         include_routed,
         routed_group,
         intermediates,
-        crate::verified::Q4MoeMode::Q4MoeBf16,
+        crate::decisions::Q4MoeMode::Q4MoeBf16,
         false,
         None,
     )
@@ -1125,7 +1124,7 @@ pub(crate) fn append_moe_sublayer(
 /// MME ordering barriers when `gb.mme_wave()` is active).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer_with(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
@@ -1134,7 +1133,7 @@ pub(crate) fn append_moe_sublayer_with(
     include_routed: bool,
     routed_group: u64,
     intermediates: bool,
-    moe_mode: crate::verified::Q4MoeMode,
+    moe_mode: crate::decisions::Q4MoeMode,
     keep_cal: bool,
     layer_node_start: Option<usize>,
 ) -> TensorId {
@@ -1160,14 +1159,14 @@ pub(crate) fn append_moe_sublayer_with(
 /// (`WAVE_BF16_MAX_T = 64`) stays as it is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_sublayer_direct_grouped(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
     lpfx: &str,
     grouped: crate::engine::mme_moe::DirectGrouped,
     routed_group: u64,
-    moe_mode: crate::verified::Q4MoeMode,
+    moe_mode: crate::decisions::Q4MoeMode,
     layer_node_start: Option<usize>,
 ) -> TensorId {
     append_moe_sublayer_inner(
@@ -1189,7 +1188,7 @@ pub(crate) fn append_moe_sublayer_direct_grouped(
 
 #[allow(clippy::too_many_arguments)]
 fn append_moe_sublayer_inner(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     h2: TensorId,
     wpfx: &str,
@@ -1198,7 +1197,7 @@ fn append_moe_sublayer_inner(
     include_routed: bool,
     routed_group: u64,
     intermediates: bool,
-    moe_mode: crate::verified::Q4MoeMode,
+    moe_mode: crate::decisions::Q4MoeMode,
     keep_cal: bool,
     layer_node_start: Option<usize>,
     direct_grouped: Option<crate::engine::mme_moe::DirectGrouped>,
@@ -1210,14 +1209,14 @@ fn append_moe_sublayer_inner(
     let routed = spec.moe_routed;
     let inter = device_inter(spec);
     let use_interm = intermediates && include_routed;
-    let lin = |gb: &mut NeutralGraph, x: TensorId, w: &str, k: u64, n: u64, name: &str| {
+    let lin = |gb: &mut GraphBuilder, x: TensorId, w: &str, k: u64, n: u64, name: &str| {
         if use_interm {
             add_linear_bf16_interm(gb, x, w, k, n, t, name)
         } else {
             add_linear_bf16(gb, x, w, k, n, t, name)
         }
     };
-    let buf = |gb: &mut NeutralGraph, name: String, dt: SynDataType, dims: &[u64]| {
+    let buf = |gb: &mut GraphBuilder, name: String, dt: DataType, dims: &[u64]| {
         if use_interm {
             gb.add_intermediate(name, dt, dims)
         } else {
@@ -1269,19 +1268,19 @@ fn append_moe_sublayer_inner(
     // Router and shared-expert gate logits from the unquantised rows. The router's stay in f32 until
     // the experts are picked: rounded to the model dtype, scores that differ become equal, and the
     // choice between them falls to the lower number.
-    // TODO(rusty-bends-overhaul): no rounding stands between the router's sums and the choice.
+    // TODO(proof #1217): no rounding stands between the router's sums and the choice.
     let rl = {
-        let w = gb.get_or_add_persistent_tensor(format!("{wpfx}W_router"), SynDataType::Bf16, &[hid, ne]);
-        let y = buf(gb, format!("{lpfx}rlogit"), SynDataType::Float, &[ne, t]);
+        let w = gb.get_or_add_persistent_tensor(format!("{wpfx}W_router"), DataType::Bf16, &[hid, ne]);
+        let y = buf(gb, format!("{lpfx}rlogit"), DataType::Float, &[ne, t]);
         gb.op_gemm(format!("{lpfx}rlogit_gemm"), h2, w, y, false, true);
         y
     };
     let sgl = lin(gb, h2, &format!("{wpfx}W_sgate"), hid, 1, &format!("{lpfx}sgl"));
-    let rid = buf(gb, format!("{lpfx}rid"), SynDataType::Int32, &[ek, t]);
-    let rw = buf(gb, format!("{lpfx}rw"), SynDataType::Float, &[ek, t]);
-    let rwd = buf(gb, format!("{lpfx}rwd"), SynDataType::Bf16, &[ne, t]);
-    let rw2 = buf(gb, format!("{lpfx}rw2"), SynDataType::Float, &[ne / 2 + 64, 2, t]);
-    let rwb = buf(gb, format!("{lpfx}rwb"), SynDataType::Bf16, &[ek, t]);
+    let rid = buf(gb, format!("{lpfx}rid"), DataType::Int32, &[ek, t]);
+    let rw = buf(gb, format!("{lpfx}rw"), DataType::Float, &[ek, t]);
+    let rwd = buf(gb, format!("{lpfx}rwd"), DataType::Bf16, &[ne, t]);
+    let rw2 = buf(gb, format!("{lpfx}rw2"), DataType::Float, &[ne / 2 + 64, 2, t]);
+    let rwb = buf(gb, format!("{lpfx}rwb"), DataType::Bf16, &[ek, t]);
     let route_flags = u32_params(&[if routed { 1u32 } else { 0u32 }]);
     gb.add_node(
         "gaudium_moe_route",
@@ -1299,22 +1298,22 @@ fn append_moe_sublayer_inner(
     let m = if fuse_moe_act_fp8 {
         let sg = gb.get_or_add_persistent_tensor(
             format!("{wpfx}W_gate_eff"),
-            SynDataType::Float,
+            DataType::Float,
             &[inter],
         );
         let su = gb.get_or_add_persistent_tensor(
             format!("{wpfx}W_up_eff"),
-            SynDataType::Float,
+            DataType::Float,
             &[inter],
         );
         let ms_cs = gb.get_or_add_persistent_tensor(
             format!("{lpfx}{}_cs", down_site(spec)),
-            SynDataType::Float,
+            DataType::Float,
             &[1],
         );
         let ms_xq = gb.add_intermediate(
             format!("{lpfx}{}_xq", down_site(spec)),
-            SynDataType::Fp8_143,
+            DataType::Fp8_143,
             &[inter, t],
         );
         gb.add_node(
@@ -1329,14 +1328,14 @@ fn append_moe_sublayer_inner(
         let m = if keep_cal {
             gb.add_persistent_tensor(
                 format!("{lpfx}{}", down_site(spec)),
-                SynDataType::Bf16,
+                DataType::Bf16,
                 &[inter, t],
             )
         } else {
             buf(
                 gb,
                 format!("{lpfx}{}", down_site(spec)),
-                SynDataType::Bf16,
+                DataType::Bf16,
                 &[inter, t],
             )
         };
@@ -1351,7 +1350,7 @@ fn append_moe_sublayer_inner(
     };
 
     if routed && include_routed {
-        let fp8_routed = crate::verified::q4_moe_is_hf8(moe_mode);
+        let fp8_routed = crate::decisions::q4_moe_is_hf8(moe_mode);
         let align = if fp8_routed { 256 } else { 128 };
         let all_resident = spec.moe_slots.spill(ne).is_none()
             && !trunk_layer(wpfx).is_some_and(|l| {
@@ -1362,7 +1361,7 @@ fn append_moe_sublayer_inner(
                         .is_some_and(|p| p.layer(l).is_some())
             });
         let use_tpc_idx = spec.family == ModelFamily::Qwen4Moe
-            && crate::verified::q4_use_tpc_indexed_moe(
+            && crate::decisions::q4_use_tpc_indexed_moe(
                 routed,
                 all_resident,
                 keep_cal,
@@ -1398,13 +1397,13 @@ fn append_moe_sublayer_inner(
             // 0.21-0.36 ms/step across K=0..7 by unblocking Wave 0 `W12` behind `moe_act_fp8`,
             // whereas BF16 `W_down` in `hybrid-moe-fp8` / BF16 already overlaps `mw_plan` +
             // `mw_gather` and regresses +0.01-0.09 ms when deferred.
-            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+            let sr = buf(gb, format!("{lpfx}mlp_sr"), DataType::Bf16, &[hid, t]);
             let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;
             let dense_mme_before = layer_node_start
                 .map(|start| gb.mme_nodes_since(start))
                 .unwrap_or_default();
             let emit_w_down =
-                |gb: &mut NeutralGraph, last_w3: &[crate::synapse::graph::NodeId]| -> TensorId {
+                |gb: &mut GraphBuilder, last_w3: &[crate::graph::NodeId]| -> TensorId {
                     let wd_start = gb.node_count();
                     let mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
                     let wd_mme = gb.mme_nodes_since(wd_start);
@@ -1433,7 +1432,7 @@ fn append_moe_sublayer_inner(
             return crate::engine::direct_experts::append(gb, spec, h2, rid, rw, mo, wpfx, lpfx, t);
         }
         if let Some(grouped) = direct_grouped.filter(|_| !fp8_routed) {
-            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+            let sr = buf(gb, format!("{lpfx}mlp_sr"), DataType::Bf16, &[hid, t]);
             let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;
             let dense_mme_before = layer_node_start
                 .map(|start| gb.mme_nodes_since(start))
@@ -1455,7 +1454,7 @@ fn append_moe_sublayer_inner(
             return sr;
         }
         if use_mme_wave_bf16 || fp8_wave.is_some() {
-            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+            let sr = buf(gb, format!("{lpfx}mlp_sr"), DataType::Bf16, &[hid, t]);
             let meta_idx = trunk_layer(wpfx).unwrap_or(0) as u64;
             let dense_mme_before = layer_node_start
                 .map(|start| gb.mme_nodes_since(start))
@@ -1495,23 +1494,23 @@ fn append_moe_sublayer_inner(
             return sr;
         }
         if use_tpc_idx {
-            let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+            let sr = buf(gb, format!("{lpfx}mlp_sr"), DataType::Bf16, &[hid, t]);
             append_tpc_indexed_experts(gb, spec, h2, rid, rw, mo, sr, wpfx, lpfx, t, fp8_routed);
             return sr;
         }
-        let r = buf(gb, format!("{lpfx}mlp_r"), SynDataType::Bf16, &[hid, t]);
+        let r = buf(gb, format!("{lpfx}mlp_r"), DataType::Bf16, &[hid, t]);
         match moe_mode {
-            crate::verified::Q4MoeMode::Q4MoeHf8Static => {
+            crate::decisions::Q4MoeMode::Q4MoeHf8Static => {
                 append_routed_experts_fp8(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group);
             }
-            crate::verified::Q4MoeMode::Q4MoeBf16Amax => {
+            crate::decisions::Q4MoeMode::Q4MoeBf16Amax => {
                 append_routed_experts_amax(gb, spec, h2, rid, rwb, r, wpfx, lpfx);
             }
-            crate::verified::Q4MoeMode::Q4MoeBf16 => {
+            crate::decisions::Q4MoeMode::Q4MoeBf16 => {
                 append_routed_experts(gb, spec, h2, rid, rwb, r, wpfx, lpfx, t, routed_group, false);
             }
         }
-        let sr = buf(gb, format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hid, t]);
+        let sr = buf(gb, format!("{lpfx}mlp_sr"), DataType::Bf16, &[hid, t]);
         gb.op_add_bf16(format!("{lpfx}mlp_sr_add"), mo, r, sr);
         return sr;
     }
@@ -1521,7 +1520,7 @@ fn append_moe_sublayer_inner(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_moe_mlp_as(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x2: TensorId,
     h2: TensorId,
@@ -1549,7 +1548,7 @@ pub(crate) fn append_moe_mlp_as(
             return (out, Some(h_next));
         }
     }
-    let out = gb.add_persistent_tensor(format!("{lpfx}out"), SynDataType::Bf16, &[hid, t]);
+    let out = gb.add_persistent_tensor(format!("{lpfx}out"), DataType::Bf16, &[hid, t]);
     gb.op_add_bf16(format!("{lpfx}out_add"), x2, mo, out);
     (out, None)
 }
@@ -1560,7 +1559,7 @@ pub(crate) mod tests {
     use crate::engine::qwen3::{
         build_decode_step_graph, build_prefill_attn_layer_graph, build_prefill_linear_layer_graph,
     };
-    use crate::synapse::graph::GraphBuilder;
+    use crate::graph::GraphBuilder;
 
     pub(crate) const QWEN36_MOE_CONFIG: &str = r#"{
           "architectures": ["Qwen3_5MoeForConditionalGeneration"],
@@ -1619,15 +1618,15 @@ pub(crate) mod tests {
 
         let bfs = bf.persistent_tensor_specs();
         let f8s = f8.persistent_tensor_specs();
-        let get = |v: &[(String, SynDataType, Vec<u64>, u64)], n: &str| {
+        let get = |v: &[(String, DataType, Vec<u64>, u64)], n: &str| {
             v.iter().find(|s| s.0 == n).cloned()
         };
         // wide MLP weights: bf16 vs fp8 codes, HF [out, in] layout as {K, N}
         let wg_bf = get(&bfs, "L0_W_gate").unwrap();
         let wg_f8 = get(&f8s, "L0_W_gate").unwrap();
         assert_eq!(wg_bf.2, vec![2048, 131_584]);
-        assert_eq!(wg_bf.1, SynDataType::Bf16);
-        assert_eq!(wg_f8.1, SynDataType::Fp8_143);
+        assert_eq!(wg_bf.1, DataType::Bf16);
+        assert_eq!(wg_f8.1, DataType::Fp8_143);
         assert_eq!(wg_bf.3, 2 * wg_f8.3);
         let wd = get(&f8s, "L0_W_down").unwrap();
         assert_eq!(wd.2, vec![131_584, 2048]);
@@ -1635,7 +1634,7 @@ pub(crate) mod tests {
         for specs in [&bfs, &f8s] {
             assert_eq!(
                 get(specs, "L0_W_router").unwrap().1,
-                SynDataType::Bf16,
+                DataType::Bf16,
                 "router dtype"
             );
             assert_eq!(get(specs, "L0_W_router").unwrap().2, vec![2048, 256]);
@@ -1664,8 +1663,8 @@ pub(crate) mod tests {
         // 4 GEMM input sites per layer: h, core, h2, m
         assert_eq!(sites, 4 * 40);
         // W_ba, the lm head and the embedding are never quantised
-        assert_eq!(get(&f8s, "L0_W_ba").unwrap().1, SynDataType::Bf16);
-        assert_eq!(get(&f8s, "W_lm").unwrap().1, SynDataType::Bf16);
+        assert_eq!(get(&f8s, "L0_W_ba").unwrap().1, DataType::Bf16);
+        assert_eq!(get(&f8s, "W_lm").unwrap().1, DataType::Bf16);
         assert!(get(&f8s, "L0_W_ba_scale").is_none());
         assert!(get(&f8s, "h_final_cs").is_none());
     }
@@ -1683,7 +1682,7 @@ pub(crate) mod tests {
         let get = |n: &str| specs.iter().find(|s| s.0 == n).cloned();
         // shared expert: an FP8 MLP of one block; its product is the `ms` cast site
         assert_eq!(get("L_W_gate").unwrap().2, vec![2048, 512]);
-        assert_eq!(get("L_W_gate").unwrap().1, SynDataType::Fp8_143);
+        assert_eq!(get("L_W_gate").unwrap().1, DataType::Fp8_143);
         assert_eq!(get("L_W_down").unwrap().2, vec![512, 2048]);
         assert_eq!(get("L_ms").unwrap().2, vec![512, 4]);
         assert!(get("L_ms_cs").is_some());
@@ -1707,7 +1706,7 @@ pub(crate) mod tests {
         let ew12 = rget("L_EW12").unwrap();
         assert_eq!(
             (ew12.1, ew12.2.clone()),
-            (SynDataType::Bf16, vec![2048, 1024, 256])
+            (DataType::Bf16, vec![2048, 1024, 256])
         );
         assert_eq!(rget("L_EW3").unwrap().2, vec![512, 2048, 256]);
         assert!(rget("L_EW12_scale").is_none());
@@ -1804,74 +1803,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn moe_mtp_head_runs_its_own_experts_in_every_pass() {
-        use crate::engine::qwen3::spec::mtp;
-        let dims = |gb: &GraphBuilder, n: &str| {
-            gb.persistent_tensor_specs()
-                .iter()
-                .find(|t| t.0 == n)
-                .map(|t| (t.1, t.2.clone()))
-        };
-        let count = |gb: &GraphBuilder, guid: &str, pfx: &str| {
-            gb.node_io_views()
-                .iter()
-                .filter(|n| n.guid == guid && n.name.starts_with(pfx))
-                .count()
-        };
-        // dense-masked form, FP8 trunk: the head's wide MLP stays BF16
-        let mut spec = qwen36_moe_spec();
-        spec.fp8_weights = true;
-        assert!(mtp::check_target(&spec, 4, 0).is_ok());
-        assert_eq!(mtp::mtp_elfs(&spec)[0], "GAUDIUM_APREPF_G2Q8_ELF");
-        let g = mtp::build_chain_step_graph(&spec, 4096, 1, 5, 5, 0, &[]);
-        assert_eq!(
-            dims(&g, "M_W_gate"),
-            Some((SynDataType::Bf16, vec![2048, 131_584]))
-        );
-        assert_eq!(dims(&g, "L0_W_gate").unwrap().0, SynDataType::Fp8_143);
-        assert_eq!(dims(&g, "M_W_router").unwrap().1, vec![2048, 256]);
-        assert_eq!(dims(&g, "M_rid").unwrap().1, vec![8, 5]);
-        assert_eq!(dims(&g, "d2_rid").unwrap().1, vec![8, 1]);
-        assert_eq!(dims(&g, "d4_m").unwrap().1, vec![131_584, 1]);
-        assert!(dims(&g, "d5_m").is_none() && dims(&g, "d2_act").is_none());
-        assert_eq!(dims(&g, "next_ids").unwrap().1, vec![5]);
-        for w in ["M_W_router", "M_W_sgate", "M_EW12", "M_EW3", "M_W_gate"] {
-            assert!(mtp::is_mtp_weight(w), "{w}");
-        }
-        for a in ["M_rid", "M_rw2", "M_m", "d2_ms", "M_mlp_r"] {
-            assert!(!mtp::is_mtp_weight(a), "{a}");
-        }
-
-        // routed form: catch-up node (5 rows) + 3 one-row draft passes on ONE set of views
-        spec.moe_routed = true;
-        let g = mtp::build_chain_step_graph(&spec, 4096, 1, 5, 5, 0, &[]);
-        assert_eq!(dims(&g, "M_W_gate").unwrap().1, vec![2048, 512]);
-        assert_eq!(dims(&g, "M_EW12").unwrap().1, vec![2048, 1024, 256]);
-        assert_eq!(count(&g, "moe_bf16", "M_"), 1);
-        assert_eq!(count(&g, "moe_bf16", "d"), 3);
-        assert_eq!(count(&g, "split", "M_EW"), 2);
-        assert_eq!(dims(&g, "d3_mlp_r").unwrap().1, vec![2048, 1]);
-        // a step's draft count is chosen apart from its verify rows (several verify widths)
-        let wide = mtp::build_chain_step_graph_kd(&spec, 4096, 1, 3, 6, 7, 0, &[], false, &Default::default());
-        assert_eq!(dims(&wide, "tokens").unwrap().1, vec![1, 3]);
-        assert_eq!(dims(&wide, "M_rid").unwrap().1, vec![8, 3]);
-        assert_eq!(dims(&wide, "next_ids").unwrap().1, vec![7]);
-        assert!(dims(&wide, "d6_tok").is_some() && dims(&wide, "d7_tok").is_none());
-        let fixed = mtp::build_chain_step_graph_kd(&spec, 4096, 1, 3, 2, 7, 0, &[], false, &Default::default());
-        assert_ne!(wide.fingerprint("x"), fixed.fingerprint("x"));
-        assert_eq!(
-            fixed.fingerprint("x"),
-            mtp::build_chain_step_graph(&spec, 4096, 1, 3, 7, 0, &[]).fingerprint("x")
-        );
-        // the first block of a request and the prompt's MTP rows
-        let first = mtp::build_first_graph(&spec, 4096, 1, 6, 0, None, &[]);
-        assert_eq!(dims(&first, "mtp_first_ids").unwrap().1, vec![7]);
-        assert_eq!(count(&first, "moe_bf16", ""), 6);
-        let ctx = mtp::build_ctx_graph(&spec, 256, 4096, 1, &[]);
-        assert_eq!(count(&ctx, "moe_bf16", ""), 0);
-    }
-
-    #[test]
     fn prefill_layer_graphs_name_ext_weights_generically() {
         let mut spec = qwen36_moe_spec();
         spec.fp8_weights = true;
@@ -1914,7 +1845,7 @@ pub(crate) mod tests {
         // layer's worth of them comes back as the staging tensors)
         let budget = 40 * per_layer - 5 * per_layer / 2;
         let p = crate::engine::moe_slots::SlotPlan::new(&spec, budget, u64::MAX, 5).unwrap();
-        assert_eq!(p.plan, crate::verified::MsPlan::MsSpill(40, 239));
+        assert_eq!(p.plan, crate::decisions::MsPlan::MsSpill(40, 239));
         assert!(p.device_bytes() <= budget && p.host_bytes() == 40 * per_layer);
         // what the load allocates: every layer's slots and the staging tensors, within the cap
         let ms0 = p.moe_slots();
@@ -1963,10 +1894,10 @@ pub(crate) mod tests {
         assert_eq!(n.inputs.len(), 3 + 2 * 256);
         // a cap that holds every expert spills nothing
         let all = crate::engine::moe_slots::SlotPlan::new(&spec, 40 * per_layer, 0, 5).unwrap();
-        assert_eq!(all.plan, crate::verified::MsPlan::MsAll);
+        assert_eq!(all.plan, crate::decisions::MsPlan::MsAll);
         // host memory for 20 layers only: 20 layers give up 34 slots each
         let half = crate::engine::moe_slots::SlotPlan::new(&spec, budget, 20 * per_layer, 5).unwrap();
-        assert_eq!(half.plan, crate::verified::MsPlan::MsSpill(20, 222));
+        assert_eq!(half.plan, crate::decisions::MsPlan::MsSpill(20, 222));
         assert_eq!(half.spilled_layers(), (20..40).collect::<Vec<_>>());
         // too little host memory for the spill: refused with the numbers, and with the cap this
         // host memory allows and the host memory this cap needs
@@ -1991,7 +1922,7 @@ pub(crate) mod tests {
     #[test]
     fn packed_layers_expand_the_experts_of_a_pass_and_the_prefill_whole() {
         use crate::engine::qwen3::spec::build_spec_step_graph;
-        use crate::verified::MpPlan;
+        use crate::decisions::MpPlan;
         let mut spec = qwen36_moe_spec();
         spec.moe_routed = true;
         spec.moe_slots.pack = MpPlan::MpPacked(2);
@@ -2056,7 +1987,7 @@ pub(crate) mod tests {
     #[test]
     fn hot_slots_serve_every_row_group_of_a_pass() {
         use crate::engine::qwen3::spec::build_spec_step_graph;
-        use crate::verified::MpPlan;
+        use crate::decisions::MpPlan;
         let mut spec = qwen36_moe_spec();
         spec.moe_routed = true;
         spec.moe_slots.pack = MpPlan::MpPacked(2);
@@ -2097,7 +2028,7 @@ pub(crate) mod tests {
     #[test]
     fn packed_slots_gate_number_and_expand_the_experts_of_a_pass() {
         use crate::engine::qwen3::spec::build_spec_step_graph;
-        use crate::verified::{MpPlan, MsPlan};
+        use crate::decisions::{MpPlan, MsPlan};
         let mut spec = qwen36_moe_spec();
         spec.moe_routed = true;
         let cb = crate::engine::moe_pack::code_bytes(&spec).unwrap();
@@ -2165,7 +2096,7 @@ pub(crate) mod tests {
 
     #[test]
     fn q4_moe_chunk_size_pins_current_tuning() {
-        use crate::verified::q4_moe_chunk_size;
+        use crate::decisions::q4_moe_chunk_size;
         // Today's preferred 64-row prefill chunk on Qwen4-35B-A3B (T=2048, NE=256, max_ratio=32).
         assert_eq!(q4_moe_chunk_size(2048, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 64);
         assert_eq!(q4_moe_chunk_size(64, 256, Q4_MOE_PREFILL_CHUNK, Q4_MOE_MAX_CHUNKS_PER_EXPERT), 64);

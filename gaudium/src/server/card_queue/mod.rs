@@ -5,7 +5,7 @@
 //! and a command (`<tool> lock | renew | unlock | version`) that changes it. The server never
 //! writes those files; it runs the command and reads the files.
 //!
-//! Every decision is the verified core's ([`CardMember`], `verified/card_share.bend`): when to
+//! Every decision is the decision crate's ([`CardMember`], `gaudium/decisions/src/card_share.rs`): when to
 //! start or stop the waiter, when the device may be opened, when the lock goes back, and the idle
 //! rules. This module is the shell around it: the waiter child process, the renewals, the device
 //! check through the control node, and the waiting position and estimate shown to clients.
@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use crate::core::card_share::{CardMember, Closing, IdleLimits};
 #[cfg(test)]
-use crate::verified::CsEvent;
-use crate::verified::CsState;
+use crate::decisions::CsEvent;
+use crate::decisions::CsState;
 
 mod client;
 mod policy;
@@ -203,8 +203,6 @@ struct Inner {
     view: QueueView,
     view_at: Option<Instant>,
     history: History,
-    /// The queue tool knows the yielding holder (`version` >= 2).
-    tool_v2: bool,
 }
 
 impl Inner {
@@ -234,6 +232,8 @@ const OPEN_GRACE_S: u64 = 5;
 /// The server's membership in the card queue.
 pub struct CardQueue {
     cfg: CardQueueConfig,
+    /// The queue tool is version 2 or later: it knows the yielding holder, and closes its tickets ([`Ticket::read`]).
+    tool_v2: bool,
     inner: Mutex<Inner>,
     cv: Condvar,
     shutdown: AtomicBool,
@@ -269,6 +269,7 @@ impl CardQueue {
             .is_some_and(|v| v >= 2);
         Arc::new(Self {
             cfg,
+            tool_v2,
             inner: Mutex::new(Inner {
                 member: CardMember::new(),
                 wanted: 0,
@@ -289,7 +290,6 @@ impl CardQueue {
                 view: QueueView::default(),
                 view_at: None,
                 history: History::default(),
-                tool_v2,
             }),
             cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
@@ -304,13 +304,8 @@ impl CardQueue {
     /// The lane chats actually use: the user lane needs a queue tool that lets a yielding holder
     /// renew past the short lanes' cap; with an older tool chats go in the normal lane.
     pub fn effective_lane(&self) -> CardLane {
-        let v2 = self.lock().tool_v2;
-        self.lane_with(v2)
-    }
-
-    fn lane_with(&self, tool_v2: bool) -> CardLane {
         match self.cfg.lane {
-            CardLane::User if !tool_v2 => CardLane::Normal,
+            CardLane::User if !self.tool_v2 => CardLane::Normal,
             l => l,
         }
     }
@@ -413,7 +408,7 @@ impl CardQueue {
             }
         }
         // Read only the queue view. History is used for ETA and can grow indefinitely.
-        let view = QueueView::read(&self.cfg.dir);
+        let view = QueueView::read(&self.cfg.dir, self.tool_v2);
         let waiting = view.others(&self.cfg.owner, std::process::id(), now_unix()).0 > 0;
         let g = self.lock();
         (g.member.has_turn() && !g.lost, waiting)

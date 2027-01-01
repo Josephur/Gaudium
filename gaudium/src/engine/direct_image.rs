@@ -31,7 +31,7 @@ impl ImageLimits {
     }
 
     /// The values of `image`, whose tokens come off `left`.
-    // TODO(rusty-bends-overhaul): bound each patch grid and the sum of all merged rows before
+    // TODO(proof #1217): bound each patch grid and the sum of all merged rows before
     // reading the corresponding pixel payload.
     pub(super) fn size(&self, vs: Option<&VisionSpec>, image: &PreparedImage, left: &mut usize) -> io::Result<usize> {
         let vs = vs.ok_or_else(|| bad(format!("{} Direct takes no images on this load", self.family)))?;
@@ -55,7 +55,7 @@ impl ImageLimits {
     }
 
     /// Puts the images of the next requests, each with its own, into `pending`, in place of what waited.
-    // TODO(rusty-bends-overhaul): only images inside the load's limits ever wait, and a refused
+    // TODO(proof #1217): only images inside the load's limits ever wait, and a refused
     // request leaves none.
     pub(super) fn bring(&self, vs: Option<&VisionSpec>, requests: Vec<Vec<PreparedImage>>, pending: &mut Vec<Vec<PreparedImage>>) -> Result<(), String> {
         pending.clear();
@@ -135,7 +135,7 @@ impl Link {
 
 /// The runs `(first row, rows)` of placeholder rows (`pad`) in a prompt, one for each of `images`
 /// in order; refused unless each run has exactly its image's tokens.
-// TODO(rusty-bends-overhaul): the runs are the prompt's placeholder rows, all of them, in order,
+// TODO(proof #1217): the runs are the prompt's placeholder rows, all of them, in order,
 // and run i has the token count of image i.
 pub(super) fn image_runs(prompt: &[i32], pad: impl Fn(i32) -> bool, images: &[impl Borrow<PreparedImage>]) -> Result<Vec<(usize, usize)>, String> {
     let mut runs: Vec<(usize, usize)> = Vec::new();

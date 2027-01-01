@@ -84,7 +84,7 @@ impl<E: LaneEngine> LaneCard<'_, E> {
                 .auto_probe_row(lane)
                 .is_none_or(|vrow| reuse.expected(lane, &prompt, &marks, true) <= vrow),
         );
-        // TODO(rusty-bends-overhaul): a prompt that is read ahead moves no lane's prompt to a shelf, and
+        // TODO(proof #1217): a prompt that is read ahead moves no lane's prompt to a shelf, and
         // goes on from nothing but what a lane or a shelf holds.
         let wanted = kind.keeps();
         if kind != Reuse::Ahead {
@@ -101,9 +101,9 @@ impl<E: LaneEngine> LaneCard<'_, E> {
             pre.lane.reused = [0, 0];
             return Ok(brought);
         }
-        // TODO(rusty-bends-overhaul): the first tile starts at the row the kept state is behind.
+        // TODO(proof #1217): the first tile starts at the row the kept state is behind.
         let rows = stop_row(start.rows, self.engine.uncut(lane));
-        // TODO(rusty-bends-overhaul): rows count as kept only where they lay in this lane before.
+        // TODO(proof #1217): rows count as kept only where they lay in this lane before.
         let kept = if start.from == lane && !brought { rows } else { 0 };
         self.engine.tell(begins(lane, &pre.lane, kept, rows));
         pre.lane.reused = [rows, start.common];
@@ -194,7 +194,7 @@ impl<E: LaneEngine> SlicedLanes for LaneCard<'_, E> {
                         if let Some(r) = self.reuse.as_mut() {
                             r.forget(lane);
                         }
-                        self.engine.tell(LaneEvent::Ends { lane });
+                        self.engine.tell(LaneEvent::Ends { lane, restarting: true });
                         self.engine.tell(LaneEvent::Lost { lane });
                         pre.begun = false;
                         pre.done = 0;
@@ -244,7 +244,7 @@ impl<E: LaneEngine> SlicedLanes for LaneCard<'_, E> {
         Ok(Some(run))
     }
 
-    // TODO(rusty-bends-overhaul): only a request that was refused before a tile of it failed ends
+    // TODO(proof #1217): only a request that was refused before a tile of it failed ends
     // alone, and its lane is free and holds nothing of it.
     fn fail_prefill(&mut self, lane: usize, pre: Prefilling, err: String) -> std::result::Result<Option<ServerLane>, String> {
         if !pre.refused {
@@ -419,7 +419,7 @@ impl LaneLoop {
         }
         if run {
             if !saves {
-                // TODO(rusty-bends-overhaul): a lane's old prompt is on its shelf before the first byte of
+                // TODO(proof #1217): a lane's old prompt is on its shelf before the first byte of
                 // another one is written over it.
                 shelve(engine, reuse, lane, &prompt, &marks, wanted, &mut st.park)?;
             }
@@ -464,7 +464,7 @@ impl LaneLoop {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a lane holds at most one request: waiting for a file (in `waiting`),
+    // TODO(proof #1217): a lane holds at most one request: waiting for a file (in `waiting`),
     // decoding (in `slots`) or having its prompt read (in `tiles.pre`), and the lane table agrees with
     // which.
     pub(in crate::engine) fn step<E: LaneEngine>(
@@ -523,7 +523,7 @@ impl LaneLoop {
                                     Err(_) if p.refused => break,
                                     read => read.map_err(|e| kind_of(e, card.failed.take()))?,
                                 };
-                                // TODO(rusty-bends-overhaul): between two tiles of one call nothing the
+                                // TODO(proof #1217): between two tiles of one call nothing the
                                 // first left is still to be read, so an image can be encoded there.
                                 card.engine.lanes_stepped();
                                 self.tiles_read += 1;
@@ -590,7 +590,7 @@ impl LaneLoop {
         }
         // A request waits for its file, and while other lanes write for the lane's old prompt to go to
         // host memory and for its own to come from there: a slice of it between two of their steps.
-        // TODO(rusty-bends-overhaul): a call copies one slice at most while a lane writes, and a request
+        // TODO(proof #1217): a call copies one slice at most while a lane writes, and a request
         // waits only while its file comes in or a slice of its lane is left.
         let mut slice = self.slots.iter().any(Option::is_some);
         for (lane, mut st, fetch) in std::mem::take(&mut self.waiting) {
@@ -624,7 +624,7 @@ impl LaneLoop {
                     let was = t.pre[lane].as_ref().map_or(0, |p| p.done);
                     let landed = t.drv.prefill(&mut card, &mut self.slots, &mut t.pre, lane).map_err(|e| kind_of(e, failed.take()))?;
                     self.tiles_read += 1;
-                    // TODO(rusty-bends-overhaul): kept rows <= rows in the context <= the prompt, and a
+                    // TODO(proof #1217): kept rows <= rows in the context <= the prompt, and a
                     // turn that read no row tells none.
                     let now = match (&t.pre[lane], &self.slots[lane]) {
                         (Some(p), _) => Some((p.done, p.lane.reused[0])),
@@ -653,7 +653,7 @@ impl LaneLoop {
         let t_step = Instant::now();
         let at: Vec<(usize, usize)> = self.slots.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?.pos))).collect();
         // (a prompt whose last row the tiles left to a step has no token yet that drafts could follow)
-        // TODO(rusty-bends-overhaul): a verify step has only lanes with a token of their reply.
+        // TODO(proof #1217): a verify step has only lanes with a token of their reply.
         let begun = self.slots.iter().flatten().all(|st| !st.generated.is_empty());
         if begun && engine.apart(&at) {
             let mut done = self.verify_lanes(engine, &mut host, dones, &mut refused, &parked)?;
@@ -761,7 +761,7 @@ impl LaneLoop {
         self.drop_spoiled(engine)?;
         for lane in restart_lanes {
             if let Some(mut st) = self.slots[lane].take() {
-                engine.tell(LaneEvent::Ends { lane });
+                engine.tell(LaneEvent::Ends { lane, restarting: true });
                 engine.tell(LaneEvent::Lost { lane });
                 st.pos = 0;
                 st.reused = [0, 0];
@@ -811,7 +811,7 @@ impl LaneLoop {
     }
 
     /// One verify step of every decoding lane, one lane after the other.
-    // TODO(rusty-bends-overhaul): the tokens of a lane are those of its request at one row a step:
+    // TODO(proof #1217): the tokens of a lane are those of its request at one row a step:
     // row i + 1 of a step is used only if the pick behind row i is what the step read there.
     pub(super) fn verify_lanes(
         &mut self,
@@ -845,9 +845,12 @@ impl LaneLoop {
                 if steps.is_empty() || steps.len() > asks.len() {
                     return Err("a verify step of other lanes".into());
                 }
-                asks.iter().zip(&steps).try_for_each(|(ask, step)| ask.preview(&step.input))?;
+                asks.iter().zip(&mut steps).try_for_each(|(ask, step)| {
+                    step.limit(ask.params.draft_tokens);
+                    ask.preview(&step.input)
+                })?;
             }
-            // TODO(rusty-bends-overhaul): the steps come in the order of the lanes that asked, and a lane
+            // TODO(proof #1217): the steps come in the order of the lanes that asked, and a lane
             // only ends behind its own.
             let (Some(st), Some(step)) = (self.slots[lane].as_mut(), steps.pop_front()) else { return Err("a verify step without its lane".into()) };
             let last = *st.generated.last().ok_or("a lane decodes before its first token")?;
@@ -916,7 +919,7 @@ impl LaneLoop {
 
     /// Whether the request of a lane other than `lane` has rows on the card and no token yet: its prompt goes
     /// through the area where that of `lane` was read, and nobody has seen scores of it.
-    // TODO(rusty-bends-overhaul): a request whose scores are not finite is named as the cause only when every
+    // TODO(proof #1217): a request whose scores are not finite is named as the cause only when every
     // other one on the card has a token, and every earlier one ended with its reply whole.
     pub(super) fn unseen_beside(&self, lane: usize) -> bool {
         let reads = |l: usize| self.tiles.as_ref().and_then(|t| t.pre.get(l)?.as_ref()).is_some_and(|p| p.begun);
@@ -924,7 +927,7 @@ impl LaneLoop {
     }
     /// Each of `lanes` has read the row at its position: picks its next token where its prompt is
     /// at an end, and ends the requests that are finished with it.
-    // TODO(rusty-bends-overhaul): a lane that ends leaves its slot, its live record and the lane
+    // TODO(proof #1217): a lane that ends leaves its slot, its live record and the lane
     // table together.
     pub(super) fn commit(
         &mut self,
@@ -941,7 +944,7 @@ impl LaneLoop {
         let named = engine.names_largest();
         let lists = if picks.lists(named) { engine.row_lists()? } else { None };
         let from_lists = lists.map(|lists| picks.listed(&lists, vocab, named, host, &mut picked)).transpose()?.unwrap_or_default();
-        // TODO(rusty-bends-overhaul): every token the host takes from a row is counted once, by how it came.
+        // TODO(proof #1217): every token the host takes from a row is counted once, by how it came.
         let listed = from_lists.decided.into_iter().map(|lane| (lane, 0));
         for (lane, way) in listed.chain(picks.rows().map(|lane| (lane, 1))) {
             if let Some(st) = &mut self.slots[lane] {
@@ -958,11 +961,11 @@ impl LaneLoop {
             }
         }
         let mut ended = Vec::new();
-        // TODO(rusty-bends-overhaul): no lane takes the card's own pick from scores the engine found not finite.
+        // TODO(proof #1217): no lane takes the card's own pick from scores the engine found not finite.
         for lane in picks.greedy.iter().copied().filter(|&lane| engine.unread(lane, 0)).collect::<Vec<_>>() {
             self.stop_lane(engine, lane, Stopped::Refused(NOT_FINITE), dones, refused)?;
         }
-        // TODO(rusty-bends-overhaul): and none takes the token the card names where no score is finite.
+        // TODO(proof #1217): and none takes the token the card names where no score is finite.
         let doubted: Vec<usize> = picks.greedy.iter().copied().filter(|&lane| picked[lane] == NO_PICK && self.slots[lane].is_some()).collect();
         if picks.needs_rows() || !doubted.is_empty() {
             let raw = engine.logit_rows()?;

@@ -1,6 +1,8 @@
+//! Tests of the vision suite's commands and judging.
+
 use std::path::{Path, PathBuf};
 
-use crate::verified::{vs_method_opt_in, vs_row_verdict, vs_suite_ok, VsIdentity};
+use crate::decisions::{vs_method_opt_in, vs_row_verdict, vs_suite_ok, VsIdentity};
 
 use gaudium_engine_alias::DirectEngine;
 use super::runner::{row_runtime, selected};
@@ -12,7 +14,6 @@ use crate::engine::option_support as gaudium_engine_alias;
 #[test]
 fn direct_taps_and_steering_reach_each_live_row() {
     let taps = crate::nic::options::Options {
-        recorder: true,
         radar: true,
         radar_layer: Some(3),
         probes_file: Some("fallback".into()),
@@ -384,7 +385,7 @@ fn only_a_traced_tie_within_one_bf16_step_is_a_tie() {
 
 #[test]
 fn the_verified_verdicts_pass_when_everything_held() {
-    // the laws seal only what never passes; these pin today's passing cases
+    // Pin the currently accepted cases as well as the refusals.
     assert!(vs_method_opt_in(true, true));
     assert!(vs_row_verdict(true, true));
     assert!(vs_suite_ok(3, 3, true));

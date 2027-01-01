@@ -93,6 +93,8 @@ pub struct ServerConfig {
     pub per_model: Vec<(String, ModelRunOptions)>,
     /// DSpine draft widths (one value = fixed, several = adaptive).
     pub draft_k: Vec<u64>,
+    /// Draft tokens of a request that names no number (`--draft-tokens`; `None`: the engine chooses).
+    pub draft_tokens: Option<crate::engine::shared::spec::DraftTokens>,
     /// DSpine draft options of the command line (`StepOpts::set_draft_option`); each DSpine
     /// model takes those it can (`StepOpts::apply_draft_options`).
     pub draft_step: crate::engine::step_opts::StepOpts,
@@ -145,7 +147,7 @@ pub struct ServerConfig {
     pub max_choices: u64,
     /// Device-trace windows (`--profile-steps`) of the batched launches of a model served with
     /// lanes; empty = none.
-    pub profile: Vec<crate::synapse::profiler::ProfileWindow>,
+    pub profile: Vec<crate::profiler::ProfileWindow>,
     /// Bounds of the in-memory store of past responses (`--response-store`,
     /// `--response-store-mb`; 0 entries = off).
     pub response_store: ResponseStoreLimits,
@@ -188,24 +190,33 @@ pub struct ModelRunOptions {
     #[cfg(test)]
     pub(super) test_load: Option<fn(&RegisteredModel, &Qwen3Config) -> Box<dyn GenEngine>>,
     pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
+    /// Prompt positions kept for this model instead of the server-wide `--prefix-cache`
+    /// (`Some((slots, asked))`).
+    pub prefix_cache: Option<(u64, bool)>,
     /// Drafter checkpoint: enables speculative decoding for this model.
     pub draft_model: Option<PathBuf>,
     /// A second drafter beside it (`--draft-beside <id=dir>`, Direct Gemma 4 on one lane).
     pub draft_beside: Option<PathBuf>,
-    /// Drafter weights as FP8 or BF16 (`--draft-fp8 <id=0|1>`; `None`: the engine's default).
+    /// Drafter weights as FP8 or BF16 (`--draft-fp8 <id=0|1>`; `None`: BF16).
     pub draft_fp8: Option<bool>,
+    /// The head the model's own drafter scores with (`--draft-head <id=bf16|fp8|fp8-groups>`; `None`: BF16).
+    pub draft_head: Option<crate::engine::step_opts::DraftHead>,
     /// Lookup rows after this model's draft block instead of the server's
     /// (`--draft-lookup <id=L>`; 0: none, and no wider step in its device-memory plan).
     pub draft_lookup: Option<u64>,
+    /// This model's own default number of draft tokens (`--draft-tokens <id=n>`).
+    pub draft_tokens: Option<crate::engine::shared::spec::DraftTokens>,
     /// Weight precision instead of the automatic one (`fp8` quantises a BF16 checkpoint at
     /// load, with its activation-scale table from `fp8_act`).
     pub precision: Option<crate::engine::fp8_graph::WeightPrecision>,
+    /// The parts of the weights that an option of their own names (`--experts`, `--dense`, ...).
+    pub parts: crate::engine::part_formats::PartFormats,
     /// Readout-matrix precision (`--lm-head`): `None` keeps the BF16 head.
     pub lm_head: Option<crate::engine::lm_head::LmHeadPrecision>,
     /// Speculative decoding with the model's own MTP head (no drafter checkpoint).
     pub own_mtp: bool,
     /// Mixture-of-experts execution form (`--moe-form`): `None` defaults to `auto`.
-    pub moe_form: Option<crate::verified::IkMoeForm>,
+    pub moe_form: Option<crate::decisions::IkMoeForm>,
     /// Routed-expert HBM cap in MiB (`--moe-cache-mb`, 0 = off) and the host memory its spilled
     /// experts may take (`--moe-cache-host-mb`, 0 = no cap).
     pub moe_cache_mb: u64,
@@ -226,7 +237,7 @@ pub struct ModelRunOptions {
     pub vision_patches: Option<u64>,
     /// Where this model's vision tower runs (`--model-vision <id>=host[:N]` sets `VisHost`,
     /// `--model-vision <id>=<N>` sets `VisCard`; `None` follows `ServerConfig::vision_host`).
-    pub vision_device: Option<crate::verified::VisDevice>,
+    pub vision_device: Option<crate::decisions::VisDevice>,
     /// The model's own options ask for no images, so what it has of them is the server's default. Set for
     /// a Direct alias, whose options are filled in at the start.
     pub images_by_default: bool,
@@ -234,16 +245,18 @@ pub struct ModelRunOptions {
     pub images_left_out: Option<String>,
     /// The options the model screen's choice of formats replaced (`None`: it runs those of the start).
     pub(crate) started: Option<Box<formats::Started>>,
+    /// The slots and images chosen on the model screen, with the options they replaced (`None`: those of the start).
+    pub(crate) room: Option<Box<room::Chosen>>,
     /// Why the formats kept in the registry were not applied at this start.
     pub(crate) formats_lost: Option<String>,
     /// The reasoning-effort levels instead of the ones read from the model's chat template.
     pub effort_levels: Option<EffortLevels>,
     /// [kv8] The K/V cache dtype of this model (`None`: BF16).
-    pub kv_dtype: Option<crate::verified::KvDtype>,
+    pub kv_dtype: Option<crate::decisions::KvDtype>,
     /// What `--kv-cache` asks of the values beside BF16 keys (`core::kv_cache::parse_kv_cache`).
     pub kv_fp8_values: Option<bool>,
     /// Sparse-attention indexer key cache dtype (`--indexer-cache <id>=fp8|bf16`; `None`: family default).
-    pub indexer_kv_dtype: Option<crate::verified::KvDtype>,
+    pub indexer_kv_dtype: Option<crate::decisions::KvDtype>,
     /// [kv8] The K/V calibration of an FP8 K/V load (`None`: the model's default table).
     pub kv_scales: Option<PathBuf>,
     /// Positions past the model's own context (`--rope-scaling <id=s>`).
@@ -269,11 +282,15 @@ impl Default for ModelRunOptions {
             #[cfg(test)]
             test_load: None,
             ple_tier: None,
+            prefix_cache: None,
             draft_model: None,
             draft_beside: None,
             draft_fp8: None,
+            draft_head: None,
             draft_lookup: None,
+            draft_tokens: None,
             precision: None,
+            parts: Default::default(),
             lm_head: None,
             own_mtp: false,
             moe_form: None,
@@ -289,6 +306,7 @@ impl Default for ModelRunOptions {
             images_by_default: false,
             images_left_out: None,
             started: None,
+            room: None,
             formats_lost: None,
             effort_levels: None,
             kv_dtype: None,
@@ -507,7 +525,7 @@ impl EngineSlot {
         self.lifecycle.clone()
     }
 
-    // TODO(rusty-bends-overhaul): `worker_failed` holds whenever any Direct worker of this server
+    // TODO(proof #1217): `worker_failed` holds whenever any Direct worker of this server
     // has failed, regardless of lifecycle state transitions during teardown.
     pub(super) fn worker_failed(&self) -> bool {
         crate::engine::direct_left::one_failed()
@@ -629,6 +647,8 @@ pub(super) struct AppState {
     /// The next turns that are read ahead (`--turn-prefill`, `turn_prefill.rs`).
     pub(super) turn: turn_prefill::TurnPrefill,
     pub(super) fault_exit: fault_exit::FaultExit,
+    /// Which build of the chat page this server serves.
+    pub(super) ui_page: ui_page::Page,
     pub(super) refused_prompts: refused_prompts::RefusedPrompts,
     /// Shared Gaudi 2 VDEC / CPU media decode runtime and verified split buffer/slot pool.
     pub(super) media: Mutex<crate::media::MediaRuntime>,

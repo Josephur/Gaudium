@@ -25,10 +25,10 @@
 //!
 //! HTTP and HTTPS share the port (`--tls-cert`, `--tls-key`; see `conn.rs`): the first byte of a
 //! connection says which of the two the client speaks. With HTTPS served, a plain-HTTP request is
-//! answered or sent to HTTPS as `--tls-http` says (`verified/tls_listener.bend`, `ls_plain_act`),
+//! answered or sent to HTTPS as `--tls-http` says (`gaudium/decisions/src/tls_listener.rs`, `ls_plain_act`),
 //! and responses over TLS carry Strict-Transport-Security (`--hsts-max-age`).
 //!
-//! Single-card safety & verified core invariants:
+//! Single-card safety & decision crate invariants:
 //! - Uses `core::lifecycle::can_switch_resident_model` before switching resident models or parking.
 //! - Uses `core::lifecycle::RequestGuard` and `core::budget::SequenceBudget` per request.
 //! - Supports `--lazy` startup and `--idle-park` automatic card release so `/dev/accel/accel0` is
@@ -58,7 +58,7 @@ use crate::json::{self, JsonValue};
 use crate::model_spec::{ModelFamily, ModelSpec, SamplerDefaults};
 use crate::model_text::ModelText;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
-use crate::verified::{BackendState, CsState, ReqEvent};
+use crate::decisions::{BackendState, CsState, ReqEvent};
 use crate::vision::media::{DecodePass, MediaCounts, RequestMedia, VisionServe, NEVER_GONE};
 use crate::vision::VisionSpec;
 
@@ -74,6 +74,7 @@ mod anthropic;
 pub mod batches;
 mod audio_in;
 mod documents;
+pub mod draft_tokens;
 mod chat;
 mod chat_fields;
 mod choices;
@@ -95,6 +96,7 @@ mod ghost;
 mod jinja;
 mod lane_launches;
 mod first_load;
+mod ui_page;
 mod load_origin;
 mod lanes;
 pub mod loop_guard;
@@ -109,6 +111,7 @@ mod proxy;
 mod fusion;
 mod direct;
 mod context;
+mod room;
 mod setup;
 mod formats;
 mod registry;
@@ -158,7 +161,7 @@ use stream_out::{ChunkForm, LpEntry, SseSink, StreamOut};
 
 pub use state::{DEFAULT_HSTS_MAX_AGE, hsts_max_age_for, DEFAULT_VISION_MAX_PATCHES, DEFAULT_VISION_MAX_TOKENS, DEFAULT_AUDIO_MAX_TOKENS, ModelSpecEntry, ServerConfig, MAX_SWITCH_HOLD_SECS, ModelRunOptions};
 use state::{MAX_REQUEST_BODY_BYTES, CANCEL_REPLY_WAIT, OWN_MTP_DRAFT_VOCAB, RegisteredModel, sampler_defaults_for_model, Lifecycle, EngineSlot, EventHub, AppState};
-use admission::{host_cache_of, planned_drafter_of, check_draft_k_target, check_startup_drafters, check_draft_format_of, cards_of, stage_cards_of, check_model_cards, switch_hold_of, embed_settings_of, lanes_of, planned_moe_routed, effort_override, jq_list, input_modalities_json, template_family, served_max_ctx, resolved_lanes, engine_runs_tower, vision_plan_of, vision_serve_of, engine_config_of, launch_checks_with, Refusals, serves_several_models};
+use admission::{prefix_cache_of, host_cache_of, planned_drafter_of, planned_widths, check_draft_k_target, check_startup_drafters, check_draft_format_of, cards_of, stage_cards_of, check_model_cards, switch_hold_of, embed_settings_of, lanes_of, planned_moe_routed, effort_override, jq_list, input_modalities_json, template_family, served_max_ctx, resolved_lanes, engine_runs_tower, vision_plan_of, vision_serve_of, engine_config_of, launch_checks_with, Refusals, serves_several_models};
 #[cfg(test)]
 use admission::{check_draft_format, copying_cards, CopyMemory, check_second_drafter, launch_checks};
 pub use shutdown::run_server;
@@ -254,7 +257,7 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
     let _answering = (!endless).then(|| state.fault_exit.answering());
 
     // Which routes need the API key: the route table (`routes.rs`) and the verified gate
-    // (`verified/route_auth.bend`). Closed by default: a route the table does not list needs it.
+    // (`gaudium/decisions/src/route_auth.rs`). Closed by default: a route the table does not list needs it.
     let key_ok = check_auth(&state.cfg, &req);
     if state.fault_exit.stopping().is_some() && !matches!(req.path.as_str(), "/health" | "/v1/health") {
         api_of(&req).error(&mut stream, 503, "server_error", fault_exit::STOPS);
@@ -348,11 +351,6 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("POST", "/gaudium/dfusion") => fusion::handle(&state, &req, loopback, &mut stream),
         ("POST", "/gaudium/patch") => handle_patch_control(&state, &req, &mut stream),
         ("GET", "/gaudium/observatory") => observation_page(Some(&state), &req, &mut stream),
-        ("GET", "/gaudium/waterfall") => {
-            let since = req.query.get("since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let w = crate::synapse::waterfall::snapshot(since);
-            write_json(&mut stream, 200, &readout::waterfall_json(&w, None));
-        }
         ("GET", "/gaudium/live") => {
             write_json(&mut stream, 200, &state.live_snapshot_json());
         }
@@ -455,7 +453,7 @@ fn _keep_btree(_: BTreeMap<String, String>) {}
 mod http_tests;
 
 /// Runs the process of a test of the panic guard, if `arg` names one.
-#[cfg(all(test, any(feature = "rattle-trial", not(feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(test, not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn panic_peer(arg: &str) {
     http_tests::panics::peer(arg);
 }

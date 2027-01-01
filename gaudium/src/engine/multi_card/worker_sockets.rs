@@ -9,9 +9,9 @@ pub(crate) struct WorkerSockets(PathBuf);
 
 impl WorkerSockets {
     pub(crate) fn new() -> Result<Self, String> {
-        // TODO(rusty-bends-overhaul): the fixed root, bounded PID/nonce and numeric
+        // TODO(proof #1217): the fixed root, bounded PID/nonce and numeric
         // rank leave room for the trailing NUL in Linux's 108-byte sun_path.
-        crate::synapse::scal_fw::private_dir(Path::new("/tmp"), "gdw-", "worker sockets").map(Self)
+        crate::scal_fw::private_dir(Path::new("/tmp"), "gdw-", "worker sockets").map(Self)
     }
 
     pub(crate) fn bind(&self, rank: usize) -> Result<(UnixListener, PathBuf), String> {

@@ -22,7 +22,7 @@ pub enum ContainerKind {
 }
 
 /// Sniffs untrusted leading bytes as MP4, WebM/Matroska, or unknown/still-image ISOBMFF.
-// TODO(rusty-bends-overhaul): reads only `bytes[0..bytes.len()]` and returns `Unknown`, `Mp4`, or `Webm`.
+// TODO(proof #1217): reads only `bytes[0..bytes.len()]` and returns `Unknown`, `Mp4`, or `Webm`.
 pub fn sniff(bytes: &[u8]) -> ContainerKind {
     // SAFETY: `bytes` is valid for reads of `bytes.len()` bytes.
     match unsafe { gr_video_sniff(bytes.as_ptr(), bytes.len()) } {
@@ -34,7 +34,7 @@ pub fn sniff(bytes: &[u8]) -> ContainerKind {
 
 /// Splits a validated Gaudi card device path (`/dev/accel/accelN` or `/dev/hlN`) into
 /// `(prefix_len, digits_len)` such that `prefix_len + digits_len == card.len()`.
-// TODO(rusty-bends-overhaul): `Some((p, d))` guarantees `p + d == card.len()`, `d >= 1`, and
+// TODO(proof #1217): `Some((p, d))` guarantees `p + d == card.len()`, `d >= 1`, and
 // `card[p..]` consists solely of ASCII digits.
 pub fn control_beside(card: &[u8]) -> Option<(usize, usize)> {
     let mut prefix_len = 0usize;
@@ -52,7 +52,7 @@ pub fn control_beside(card: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Extracts the trailing `u32` card index after the last `_controlD` separator in a file name.
-// TODO(rusty-bends-overhaul): reads only `file_name` and succeeds iff the suffix after the last
+// TODO(proof #1217): reads only `file_name` and succeeds iff the suffix after the last
 // `_controlD` parses as a base-10 `u32` (with optional leading `+`).
 pub fn control_number(file_name: &[u8]) -> Option<u32> {
     let mut out = 0u32;
@@ -62,7 +62,7 @@ pub fn control_number(file_name: &[u8]) -> Option<u32> {
 }
 
 /// Parses an ASCII-trimmed unsigned 32-bit card index string (with optional leading `+`).
-// TODO(rusty-bends-overhaul): reads only `s` and rejects overflow above `u32::MAX` or invalid bytes.
+// TODO(proof #1217): reads only `s` and rejects overflow above `u32::MAX` or invalid bytes.
 pub fn parse_card_index(s: &[u8]) -> Option<u32> {
     let mut out = 0u32;
     // SAFETY: `s` is valid for reads; `out` is valid for writes.

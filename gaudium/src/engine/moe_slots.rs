@@ -2,7 +2,7 @@
 //! the model has, and the rest in host memory.
 //!
 //! - **Slots.** The stacked expert tensors of a spilled layer (`L<l>_EW12`, `L<l>_EW3`) hold `S` experts instead of
-//!   all `E`. The verified plan (`verified/moe_slots.bend`, `ms_plan`) says how many layers spill and how many slots
+//!   all `E`. The verified plan (`gaudium/decisions/src/moe_slots.rs`, `ms_plan`) says how many layers spill and how many slots
 //!   each keeps: the cap is spread evenly over as many layers as the host memory can hold whole, and a layer never
 //!   keeps fewer slots than one gate can need.
 //! - **The gate.** A decode-step pass of such a layer runs `gaudium_moe_slot_gate` between the router and the
@@ -13,9 +13,8 @@
 //! that take it and their tests are kept for it.
 
 use crate::model_spec::{ModelSpec, MoeSlots};
-use crate::verified::{
-    mp_mat_bf16, ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_plan, ms_spill_layers,
-    ms_spill_slots, MsPlan,
+use crate::decisions::{
+    mp_mat_bf16, ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_plan, ms_spill_slots, MsPlan,
 };
 
 /// Bytes of one expert in each stacked tensor: `EW12` (gate and up rows) and `EW3` (down).
@@ -138,11 +137,6 @@ impl SlotPlan {
         })
     }
 
-    /// Layers the host store holds (`ms_spill_layers`): what its offsets are bounded by.
-    pub fn store_layers(&self) -> u64 {
-        ms_spill_layers(self.plan)
-    }
-
     /// The model-spec form of the plan; `gate_ids` holds one pass's ids, in whole vectors.
     pub fn moe_slots(&self) -> MoeSlots {
         MoeSlots {
@@ -175,8 +169,8 @@ impl SlotPlan {
 /// fewer than all `ne` experts: what `ms_alloc_ok` checks against the plan's own count. Refuses
 /// a spilled layer whose slots are not the plan's one spilled count, which every reader of its
 /// slots (the staged prefill recipe, the staging indices, the fills) assumes.
-// TODO(rusty-bends-overhaul): slot_totals walks every layer 0..n once, and
-// ms_alloc_ok(slot_totals(p)) == !ms_is_refused(p) for every plan (#202 item 4)
+// TODO(proof #1217): slot_totals walks every layer 0..n once, and
+// its totals are refused exactly when the plan is, for every plan (#202 item 4)
 fn slot_totals(plan: MsPlan, n: u64, ne: u64) -> Result<(u64, u64), String> {
     let ms = MoeSlots {
         plan,
@@ -210,18 +204,18 @@ mod tests {
                 for cap_pct in [10u64, 35, 60, 85, 99, 100] {
                     let budget = n * ne * eb / 100 * cap_pct;
                     for need in [1u64, 8, 64] {
-                        let Some(plan) = crate::verified::ms_plan(n, ne, eb, budget, u64::MAX, need) else { continue };
+                        let Some(plan) = crate::decisions::ms_plan(n, ne, eb, budget, u64::MAX, need) else { continue };
                         if plan == MsPlan::MsRefused {
                             continue;
                         }
                         let (sum, short) = slot_totals(plan, n, ne).unwrap();
                         assert!(ms_alloc_ok(sum, short, plan, n, ne), "{plan:?} n={n} ne={ne}: {sum} slots, {short} short");
                         // every layer is visited: the short layers are the spilled ones
-                        assert_eq!(short, crate::verified::ms_spill_layers(plan), "{plan:?}");
+                        assert_eq!(short, crate::decisions::ms_spill_layers(plan), "{plan:?}");
                         spilled += u64::from(short > 0);
                         // the sum is the plan's own layout, so a slip such as 1..n (which
                         // `ms_alloc_ok`'s upper bound lets through) fails here
-                        let ls = crate::verified::ms_spill_layers(plan);
+                        let ls = crate::decisions::ms_spill_layers(plan);
                         assert_eq!(sum, (n - ls) * ne + ls * ms_spill_slots(plan, ne), "{plan:?}");
                     }
                 }

@@ -12,7 +12,9 @@
 
 use crate::signals::wait_readable;
 use std::io::BufReader;
-use std::os::{fd::AsRawFd, unix::net::UnixStream};
+use std::os::fd::AsRawFd;
+#[cfg(test)]
+use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -38,7 +40,7 @@ impl Wait {
     }
 
     /// Calls `ready` until it finds something or the wait is older than [`AWAKE`].
-    // TODO(rusty-bends-overhaul): one wait looks for at most `AWAKE`, however often it comes back,
+    // TODO(proof #1217): one wait looks for at most `AWAKE`, however often it comes back,
     // and a side that is not awake never looks.
     fn look<T>(&mut self, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
         if !self.awake {
@@ -55,7 +57,7 @@ impl Wait {
     }
 
     /// Whether the socket behind `read` has something to read by now (its end counts).
-    pub(super) fn socket(&mut self, read: &BufReader<UnixStream>) -> bool {
+    pub(super) fn socket<R: AsRawFd>(&mut self, read: &BufReader<R>) -> bool {
         let fd = read.get_ref().as_raw_fd();
         !read.buffer().is_empty() || self.look(|| wait_readable(fd, 0).then_some(())).is_some()
     }

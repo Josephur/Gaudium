@@ -84,7 +84,7 @@ impl Reader for Pairs<'_> {
 
 /// The rows of a prompt of `len` tokens that cards read together: its whole pairs, but for the row whose
 /// scores are read. Every card counts the same.
-// TODO(rusty-bends-overhaul): they end at a position the prefix table keeps, in front of the last row and
+// TODO(proof #1217): they end at a position the prefix table keeps, in front of the last row and
 // inside the caches.
 fn shared(len: usize, max_kv: usize) -> usize {
     let rows = len.saturating_sub(1).min(max_kv) / TILE * TILE;

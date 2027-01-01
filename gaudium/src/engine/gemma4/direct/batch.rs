@@ -129,7 +129,7 @@ impl<P> LanePrograms<P> {
 
     /// The step of the one lane that writes, by lane and position; `None` when others write too or
     /// no such step was made.
-    // TODO(rusty-bends-overhaul): the step returned is that of the only writing lane, over chunks that
+    // TODO(proof #1217): the step returned is that of the only writing lane, over chunks that
     // hold its position.
     fn alone(&self, at: &[Option<u32>]) -> Option<(usize, u32, &[P])> {
         let mut writes = at.iter().enumerate().filter_map(|(lane, pos)| Some((lane, (*pos)?)));
@@ -159,7 +159,7 @@ impl<P> Shared<P> {
     }
 
     /// A step's programs. `at`: each lane's last position in it, `None` for one that does not write.
-    // TODO(rusty-bends-overhaul): in every pass a writing lane runs every global layer once, over chunks
+    // TODO(proof #1217): in every pass a writing lane runs every global layer once, over chunks
     // that hold its position, after the body that makes its query and before the one that reads its
     // output.
     fn step(&self, at: &[Option<u32>]) -> Result<Vec<&P>> {
@@ -214,7 +214,7 @@ impl Pass<'_> {
 
     /// The layers of each program of the bodies, by the global layer behind it. A body has several where
     /// its layers take more operations than a program holds.
-    // TODO(rusty-bends-overhaul): the programs of a body hold its layers once, in order, and none of them
+    // TODO(proof #1217): the programs of a body hold its layers once, in order, and none of them
     // more than MAX_OPERATIONS operations.
     fn parts(&self, globals: &[usize]) -> Vec<Vec<std::ops::Range<usize>>> {
         let (lanes, nkv) = (self.seats.len(), self.all.m.d.heads(false).0 as usize);
@@ -235,7 +235,7 @@ impl Pass<'_> {
     /// Program `part` of body `i`, which holds what lies between global layers `i - 1` and `i`: the rest of
     /// the first (the first layer's input before the first), the sliding layers `layers`, and the queries of
     /// the second, or the last layer's output.
-    // TODO(rusty-bends-overhaul): the bodies and the global layers between them run every layer once, in
+    // TODO(proof #1217): the bodies and the global layers between them run every layer once, in
     // order.
     fn body(&self, globals: &[usize], i: usize, layers: std::ops::Range<usize>, [first, last]: [bool; 2], p: &mut Prog, b: Bind<'_, '_>) -> Result<()> {
         if let Some(g) = i.checked_sub(1).filter(|_| first) {
@@ -251,7 +251,7 @@ impl Pass<'_> {
 
     /// Makes `passes` passes with `ends` before and behind their layers; `spare` ones whole or not at
     /// all. Their attention over the global caches is the same in each.
-    // TODO(rusty-bends-overhaul): a step that is left out leaves no program behind.
+    // TODO(proof #1217): a step that is left out leaves no program behind.
     fn make<M: Prepare>(&self, what: &str, passes: u32, ends: [Edge<'_>; 2], m: &mut M, spare: bool) -> Result<Option<Shared<M::P>>> {
         let d = &self.all.m.d;
         let globals: Vec<usize> = (0..d.n_layers).filter(|&x| d.is_global(x)).collect();
@@ -398,7 +398,7 @@ impl Engine {
     }
 
     /// Whether a step that verifies the drafts of all lanes has room and programs for lanes at `at`.
-    // TODO(rusty-bends-overhaul): every row of such a step, also of a lane that waits, is below the
+    // TODO(proof #1217): every row of such a step, also of a lane that waits, is below the
     // context.
     fn fits_round(&self, mut at: impl Iterator<Item = u32>) -> bool {
         let Ok((rows, step)) = self.own().and_then(|l| Ok((l.drafted.as_ref().ok_or("no such step")?.each, self.programs()?.drafted.as_ref().ok_or("no such step")?))) else { return false };
@@ -414,7 +414,7 @@ impl Engine {
         let ([to, back], rows) = (l.drafts.ok_or("lanes without a drafter")?, l.drafted.as_ref().ok_or("lanes without a drafted step")?.each as usize);
         let (mut at, mut ends, mut ks) = (parked.to_vec(), vec![None; self.lanes()], vec![0; self.lanes()]);
         // (the passes of all lanes read a state of a lane that waits too: one of its own)
-        // TODO(rusty-bends-overhaul): every state a step or a draft pass reads for a lane is that lane's.
+        // TODO(proof #1217): every state a step or a draft pass reads for a lane is that lane's.
         let mut states = (0..self.lanes()).map(|lane| self.state(lane)).collect::<Result<Vec<_>>>()?;
         let mut tokens = vec![0; self.lanes()];
         for ask in asks {
@@ -707,7 +707,7 @@ impl LaneEngine for Engine {
         r.lister.row(&mut r.session, &self.owner.lease, i, row, together).map(Some)
     }
 
-    // TODO(rusty-bends-overhaul): the state a lane's next drafts start from is the row that chose its
+    // TODO(proof #1217): the state a lane's next drafts start from is the row that chose its
     // last token.
     fn verify_done(&mut self, lane: usize, picked: &[i32], _left: usize, _params: &GenParams) -> Result<()> {
         // (a step of all lanes leaves its states where the lane's own steps leave theirs)

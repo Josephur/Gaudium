@@ -1,15 +1,18 @@
 //! Pre-load host memory admission decisions of `gaudium_base::hostmem::admission`:
 //! sharing available host RAM between a resident table, saved prompts and the 16 GiB reserve
 //! (`share`), and computing the saturating peak host memory across an ordered stage list with
-//! exact first-on-tie stage selection (`peak`).
+//! exact first-on-tie stage selection (`peak`). And whether the host lists a free block of memory for an open of the
+//! card (`free_blocks`), for `gaudium_decisions::host_preflight`.
 //!
 //! No FFI function takes a `requires`: Rust calls in with arbitrary `u64` inputs and slices, and
 //! `#![never_panics]` holds across all inputs.
 #![dialect(Rust)]
 
 pub(crate) mod admission;
+pub(crate) mod free_blocks;
 
 use admission::{Peak, Share, StageBytes};
+use free_blocks::{Node, Range, Read};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_hostmem_share(free: u64, table: u64, prompts: u64, named: bool) -> Share {
@@ -19,4 +22,34 @@ pub extern "C" fn gr_hostmem_share(free: u64, table: u64, prompts: u64, named: b
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_hostmem_peak(stages: &[StageBytes], out: &mut Peak) {
     *out = admission::peak(stages);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_free_blocks_order(page: u64) -> u32 {
+    free_blocks::order_of(page)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_free_blocks_allowed(status: &[u8], out: &mut [Range], read: &mut Read) {
+    *read = free_blocks::allowed(status, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_free_blocks_nodes(lists: &[u8], every: bool, ranges: &[Range], order: u32, out: &mut [Node], read: &mut Read) {
+    *read = free_blocks::nodes(lists, every, ranges, order, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_free_blocks_total(nodes: &[Node]) -> u64 {
+    free_blocks::total(nodes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_free_blocks_check(known: bool, free: u64) -> u8 {
+    free_blocks::check(known, free)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_free_blocks_overall(block: bool, warn: bool, blocks: u8) -> u8 {
+    free_blocks::overall(block, warn, blocks)
 }

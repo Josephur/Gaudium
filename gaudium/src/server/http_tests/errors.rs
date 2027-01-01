@@ -6,7 +6,7 @@ mod cases {
 
     #[test]
     fn slots_and_description_distinguish_kv_cache_with_identical_weights() {
-        use crate::verified::KvDtype::{KvBf16, KvFp8, KvK8v4};
+        use crate::decisions::KvDtype::{KvBf16, KvFp8, KvK8v4};
 
         let h = lane_harness(2);
         let mut facts = h.state.run_facts(0);
@@ -55,6 +55,7 @@ mod cases {
         for (bf16_values, flag, label) in [(false, "bf16-fp8", "BF16 keys, FP8 values"), (true, "bf16", "BF16")] {
             let state = Arc::get_mut(&mut h.state).unwrap();
             state.models[0].spec.bf16_values = bf16_values;
+            state.cfg.per_model[0].1.kv_fp8_values = (!bf16_values).then_some(true);
             assert!(!state.models[0].dir.exists());
             let slots = json::parse_json(&state.slots_json()).unwrap();
             assert_eq!((s(&slots, &["0", "precision"]), s(&slots, &["0", "kv_cache"])), ("fp8", flag));
@@ -444,7 +445,7 @@ mod cases {
     fn a_server_that_leaves_answers_first_and_ends_with_its_own_code() {
         let dir = std::env::temp_dir().join(format!("gaudium-exit-code-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "--nocapture", concat!(module_path!(), "::leaving_server_peer").strip_prefix("gaudium::").unwrap()])
             .env("FAULT_EXIT_TEST", &dir)
             .output()
@@ -484,7 +485,7 @@ mod cases {
     #[test]
     fn a_panic_in_rattle_code_of_a_request_shuts_the_server_down_in_order() {
         let start = Instant::now();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "--nocapture", concat!(module_path!(), "::rattle_panic_server_peer").strip_prefix("gaudium::").unwrap()])
             .env("RATTLE_PANIC_TEST", "1")
             .output()
@@ -518,10 +519,10 @@ mod cases {
         let mut h = if fault { faulty((kind == "exits").then_some(&dir)) } else { harness() };
         // (as every Direct server, whose failed close is an error of the server)
         Arc::get_mut(&mut h.state).unwrap().comparison = Some(direct::Comparison::Aliases(Default::default()));
-        let worker = std::process::Command::new("bash")
+        let worker = gaudium_base::process::Command::new("bash")
             .args(["-c", &format!("{}; while [ ! -e '{until}' ]; do sleep 0.05; done; :", if fault { "printf gaudium-fault > /proc/$$/comm" } else { ":" })])
             // (its own output: the test takes the end of the server's for the end of the server)
-            .stderr(std::process::Stdio::null())
+            .stderr(gaudium_base::process::Stdio::null())
             .spawn()
             .unwrap();
         let pid = worker.id();
@@ -600,11 +601,11 @@ mod cases {
             let (kind, unread) = what.strip_suffix(" unread").map_or((what, false), |kind| (kind, true));
             let until = std::env::temp_dir().join(format!("gaudium-stop-{}-{kind}-{signals}-{leaves}-{unread}", std::process::id()));
             let _ = std::fs::remove_file(&until);
-            let mut peer = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut peer = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "--nocapture", concat!(module_path!(), "::stopping_server_peer").strip_prefix("gaudium::").unwrap()])
                 .env("STOP_TEST", format!("{kind} {limit} {}", until.display()))
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
+                .stdout(gaudium_base::process::Stdio::null())
+                .stderr(gaudium_base::process::Stdio::piped())
                 .spawn()
                 .unwrap();
             let mut log = Some(std::io::BufReader::new(peer.stderr.take().unwrap()));
@@ -657,7 +658,7 @@ mod cases {
                 log.read_to_string(&mut said).unwrap();
             }
             let (code, took, left) = (peer.wait().unwrap().code(), asked.elapsed(), !there(worker));
-            let _ = std::process::Command::new("kill").args(["-KILL", worker]).stderr(std::process::Stdio::null()).status();
+            let _ = gaudium_base::process::Command::new("kill").args(["-KILL", worker]).stderr(gaudium_base::process::Stdio::null()).status();
             let _ = (std::fs::remove_file(&until), std::fs::remove_dir_all(format!("{}.d", until.display())));
             // (beside a worker always 0; else the card fault is an error, or asks for a new server)
             let ends_with = match kind {
@@ -716,6 +717,7 @@ mod cases {
     }
 
     /// Before a stop, what a panic left behind stays closed: no request runs on it.
+    #[cfg(not(feature = "openrattle-native"))]
     #[test]
     fn a_lock_behind_a_panic_opens_only_for_a_stop() {
         let h = harness();
@@ -989,7 +991,7 @@ mod cases {
         q.begin_load().unwrap();
         q.end_load(true);
         drop(w);
-        assert_eq!(q.state(), crate::verified::CsState::CsHeld);
+        assert_eq!(q.state(), crate::decisions::CsState::CsHeld);
 
         let h = harness();
         h.tier.lock().unwrap().drop_teardown_err = Some("injected drop synDeviceRelease failure".into());
@@ -1026,6 +1028,7 @@ mod cases {
             switch_hold: Duration::ZERO,
         };
         let state = Arc::new(AppState {
+            ui_page: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             images: None,
             refused: Refusals::new(),
@@ -1091,7 +1094,7 @@ mod cases {
 
         let err = state.finish_engine_drop(eng, "park").unwrap_err();
         assert!(err.contains("injected drop synDeviceRelease failure"), "{err}");
-        assert_eq!(q.state(), crate::verified::CsState::CsStuck);
+        assert_eq!(q.state(), crate::decisions::CsState::CsStuck);
         assert!(d.join("holder").exists(), "queue holder lock must stay held");
         let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
         assert!(!calls.contains("unlock"), "queue must not unlock: {calls}");
@@ -1233,7 +1236,7 @@ mod cases {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn images_by_default_give_way_and_images_asked_for_are_refused_with_the_numbers() {
         use crate::engine::direct_hbm::SCAL_OVERHEAD;
-        use crate::verified::VisDevice::VisCard;
+        use crate::decisions::VisDevice::VisCard;
         use direct::{DirectAliases, Route};
         let dir = std::env::temp_dir().join(format!("gaudium-left-out-{}", std::process::id()));
         let request = crate::engine::qwen4::direct::fp8_request(&dir);
@@ -1420,7 +1423,7 @@ mod cases {
             fs::write(dir.join(id).join("config.json"), config).unwrap();
         }
         fs::write(dir.join("h6"), b"h6").unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "--nocapture", concat!(module_path!(), "::start_with_displays_peer").strip_prefix("gaudium::").unwrap()])
             .env("DISPLAYS_TEST", &dir)
             .env_remove("GAUDIUM_DIRECT_ROUTED_PROFILE")
@@ -1430,6 +1433,61 @@ mod cases {
         let log = String::from_utf8_lossy(&out.stderr);
         assert_eq!(log.matches("[nic] Qwen3 is served without what was asked for: ").count(), 1, "{log}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Row 5 of #1135: `--moe-lanes <id>=off` with `--parallel 2` and default 8 prefix slots
+    /// names `--moe-lanes q36=off`, `--parallel 2`, and `default --prefix-cache 8`.
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn q3_moe_lanes_off_names_trigger_and_default_prefix_slots() {
+        use direct::DirectAliases;
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-q3-moe-lanes-off-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("q36")).unwrap();
+        let quantized = r#""quantization_config": {"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]},"#;
+        fs::write(
+            dir.join("q36/config.json"),
+            crate::engine::moe::tests::QWEN36_MOE_CONFIG.replace(quantized, ""),
+        )
+        .unwrap();
+        let h6 = dir.join("h6");
+        fs::write(&h6, b"h6").unwrap();
+        let mut cfg = harness().state.cfg.clone();
+        cfg.parallel = 2;
+        cfg.max_ctx = 16_384;
+        cfg.prefix_slots = 8;
+        cfg.prefix_cache_asked = false;
+        cfg.models = vec![ModelSpecEntry {
+            id: "q36".into(),
+            dir: dir.join("q36"),
+        }];
+        cfg.per_model = vec![(
+            "q36".into(),
+            crate::server::ModelRunOptions {
+                moe_lanes: false,
+                ..Default::default()
+            },
+        )];
+        let ids = ["q36".to_string()];
+        let err = direct::routes_of(
+            &cfg,
+            [Some(DirectAliases { ids: &ids, h6, profile: None }), None, None, None, None, None],
+            None,
+            None,
+            false,
+        )
+        .map(|r| r.len())
+        .unwrap_err();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            err.contains("--moe-lanes q36=off")
+                && err.contains("--parallel 2")
+                && err.contains("default --prefix-cache 8"),
+            "expected named --moe-lanes off + prefix-cache refusal, got: {err}"
+        );
     }
 
 

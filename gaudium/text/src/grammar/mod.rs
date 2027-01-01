@@ -13,7 +13,7 @@
 //! - [`constraint`]: one request's run: the reply phase, the token mask of each state (cached),
 //!   and the commit of every emitted token.
 //!
-//! The decisions around the automaton are verified (`verified/grammar.bend`): how deep a stack
+//! `gaudium/decisions/src/grammar.rs` decides how deep a stack
 //! may grow (`gram_push_ok`), how many alternatives it may follow (`gram_alive_ok`), how much
 //! work one call into it may do and how much memory a compiled grammar may take
 //! (`gram_budget_ok`), which
@@ -55,7 +55,7 @@ pub mod vocab;
 #[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub mod tests;
 
-use crate::verified;
+use crate::decisions;
 
 /// Frames a stack may hold.
 pub const MAX_STACK: u64 = 160;
@@ -277,9 +277,8 @@ impl Frame {
 }
 
 /// The work one call into the automaton has done, against its cap. Whether a charge fits is the
-/// verified `gram_budget_ok`, and the ledger after it is the verified `gram_budget_charge`: a
-/// refused charge leaves the ledger past its cap, where every further charge is refused (laws
-/// `gram_budget_refused_latches`, `gram_budget_over_stays_over`): the call stays cut short.
+/// `gram_budget_ok` decision. After `gram_budget_charge` refuses a charge the ledger must
+/// stay over its cap, so every later charge in the same call is refused.
 #[derive(Debug, Clone)]
 pub struct Work {
     used: u64,
@@ -299,14 +298,14 @@ impl Work {
     /// exhausted from then on) once the cap is reached.
     fn spend(&mut self, frames: usize) -> bool {
         let cost = step_cost(frames);
-        let ok = verified::gram_budget_ok(self.used, cost, self.cap);
-        self.used = verified::gram_budget_charge(self.used, cost, self.cap);
+        let ok = decisions::gram_budget_ok(self.used, cost, self.cap);
+        self.used = decisions::gram_budget_charge(self.used, cost, self.cap);
         ok
     }
 
     /// The cap was reached: what the call returned is incomplete and must not be used.
     pub fn exhausted(&self) -> bool {
-        !verified::gram_budget_ok(self.used, 0, self.cap)
+        !decisions::gram_budget_ok(self.used, 0, self.cap)
     }
 
     pub fn used(&self) -> u64 {
@@ -409,7 +408,7 @@ const WS_LINE: u8 = 3;
 /// The run's state after byte `b`, `indent` the indentation it may hold after a newline
 /// ([`WS_INDENT`] per container open around it, plus one), `new_line` whether a run already on
 /// a line may start another; `None`: `b` does not extend it.
-// TODO(rusty-bends-overhaul): a run holds one space or tab, or newlines (more than one only with new_line) each followed by at most min(indent, WS_INDENT_MAX) indentation bytes, and every state but WS_CR ends the run.
+// TODO(proof #1217): a run holds one space or tab, or newlines (more than one only with new_line) each followed by at most min(indent, WS_INDENT_MAX) indentation bytes, and every state but WS_CR ends the run.
 pub fn ws_next(state: u8, b: u8, indent: u32, new_line: bool) -> Option<u8> {
     let line = |s: u8| s == WS_NONE || (new_line && s >= WS_LINE);
     match (state, b) {
@@ -451,7 +450,7 @@ impl Grammar {
         }
         stacks.sort_unstable();
         stacks.dedup();
-        if stacks.is_empty() || !verified::gram_alive_ok(stacks.len() as u64, MAX_ALIVE) {
+        if stacks.is_empty() || !decisions::gram_alive_ok(stacks.len() as u64, MAX_ALIVE) {
             return None;
         }
         Some(Cursor { stacks })
@@ -522,7 +521,7 @@ impl Grammar {
             }
             return;
         }
-        if !verified::gram_push_ok(st.len() as u64, MAX_STACK) {
+        if !decisions::gram_push_ok(st.len() as u64, MAX_STACK) {
             return;
         }
         match node {
@@ -955,7 +954,7 @@ impl Grammar {
                         }
                         // quoted keys are prefix-free, and so are bare ones with their colon: a
                         // leaf ends its key
-                        // TODO(rusty-bends-overhaul): no key literal is a prefix of another.
+                        // TODO(proof #1217): no key literal is a prefix of another.
                         let leaf = self.tries[n as usize].leaf;
                         g = if leaf != NO_LEAF && leaf != FINISH {
                             Frame::new(f.node, if b == b':' { O_PRE } else { O_COLON }, leaf)
@@ -1105,7 +1104,7 @@ impl Grammar {
     /// tell it apart: the minimum is met and `longest` more bytes still fit below the maximum.
     /// Two cursors with the same result admit the same tokens (a mask-cache key, never a
     /// cursor to step).
-    // TODO(rusty-bends-overhaul): cursors with equal mask keys admit the same tokens of at most
+    // TODO(proof #1217): cursors with equal mask keys admit the same tokens of at most
     // `longest` bytes (a byte counts at most one character).
     pub fn mask_key(&self, c: &Cursor, longest: u32) -> Cursor {
         let mut c = c.clone();

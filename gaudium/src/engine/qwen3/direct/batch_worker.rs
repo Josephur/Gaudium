@@ -11,7 +11,7 @@ use crate::engine::{
 use std::path::Path;
 
 const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"Q3BDRAW3"),
+    version: u64::from_le_bytes(*b"Q3BDRAW4"),
     worker_arg: "--q3-direct-batch-worker",
     long_name: "Qwen3.8 Direct batch",
     short_name: "Q3",
@@ -21,17 +21,17 @@ const PROFILE: WorkerProfile = WorkerProfile {
 };
 
 /// The worker of a model: one with routed experts opens on the images that route them.
-// TODO(rusty-bends-overhaul): a worker that routes experts never opens the stock MME image.
+// TODO(proof #1217): a worker that routes experts never opens the stock MME image.
 fn profile(moe: bool) -> WorkerProfile {
     WorkerProfile { environment: if moe { Environment::Routed } else { Environment::Stock }, ..PROFILE }
 }
 
-/// The options several lanes of the Qwen3 family take. They also keep an FP8 K/V. An FP8 checkpoint takes
-/// its scales without `--precision`, as it does on one lane. They draft with the block drafters of one lane
+/// The options several lanes of the Qwen3 family take. They also keep an FP8 K/V and an FP8
+/// output layer. An FP8 checkpoint takes its scales without `--precision`, as it does on one lane. They draft with the block drafters of one lane
 /// and read images.
-// TODO(rusty-bends-overhaul): every format and drafter that passes reaches the worker.
+// TODO(proof #1217): every format and drafter that passes reaches the worker.
 pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
-    use crate::{engine::{fp8_graph::WeightPrecision, qwen3::spec::SpecMethod}, verified::KvDtype};
+    use crate::{engine::{fp8_graph::WeightPrecision, lm_head::LmHeadPrecision, qwen3::spec::SpecMethod}, decisions::KvDtype};
     if !cfg.spec.as_ref().is_none_or(|s| matches!(s.method, SpecMethod::DSpine { .. } | SpecMethod::DFlash2 { .. })) {
         return Err("the Direct Qwen3 batch drafts with DSpine or DFlash2 only".into());
     }
@@ -39,8 +39,9 @@ pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
     let scales = cfg.fp8_act.is_some() || cfg.fp8_cache.is_some();
     let native = cfg.precision == WeightPrecision::Auto && scales && crate::engine::model_spec(&cfg.model_dir)?.fp8_quantized;
     let precision = if native { WeightPrecision::Fp8 } else { cfg.precision };
-    // (the owner of the lanes refuses FP8 values that its model does not take)
-    direct_batch_worker::lanes_options(&EngineConfig { kv_dtype, kv_fp8_values: None, precision, spec: None, vision_max_patches: 0, ..cfg.clone() }, false, true)
+    let lm_head = if cfg.lm_head == LmHeadPrecision::Fp8 { LmHeadPrecision::Bf16 } else { cfg.lm_head };
+    // (the owner of the lanes refuses FP8 values and an output layer that its model does not take)
+    direct_batch_worker::lanes_options(&EngineConfig { kv_dtype, kv_fp8_values: None, lm_head, precision, spec: None, vision_max_patches: 0, ..cfg.clone() }, false, true)
 }
 
 /// What a start of several lanes is refused for before its worker is started: the options its worker is
@@ -88,13 +89,24 @@ pub(crate) fn start_with_grant(
     })
 }
 
+/// The load that a worker reads from what its parent sends for `cfg`.
+#[cfg(test)]
+pub(in crate::engine) fn told(cfg: &EngineConfig) -> Reply<EngineConfig> {
+    options(cfg)?;
+    let mut cfg = cfg.clone();
+    if let (Some(d), Some(setup)) = (engine::drafting(&cfg)?, &mut cfg.spec) {
+        setup.draft_k = d.draft_k;
+    }
+    direct_batch_worker::told(PROFILE, &cfg, &engine::proposals(&cfg)?.2)
+}
+
 pub fn serve_worker() -> Reply<()> {
     direct_batch_worker::serve_worker_in(PROFILE, |o, serve| engine::serve_lanes(o.cfg, o.h6, o.parent, serve))
 }
 
 #[test]
 fn batch_wire_qwen3_profile_preserved() {
-    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"Q3BDRAW3"));
+    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"Q3BDRAW4"));
     assert_eq!(PROFILE.worker_arg, "--q3-direct-batch-worker");
     assert_eq!(PROFILE.long_name, "Qwen3.8 Direct batch");
     assert_eq!(PROFILE.short_name, "Q3");

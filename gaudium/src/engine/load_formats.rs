@@ -26,7 +26,7 @@ const ALL_FORMATS: u32 = 447;
 const INKLING: u32 = 425;
 const GEMMA: u32 = 424;
 /// The most lanes of a Qwen3.6 that routes experts.
-// TODO(rusty-bends-overhaul): the limit of its engine's admission.
+// TODO(proof #1217): the limit of its engine's admission.
 pub(crate) const ROUTED_LANES: u64 = 8;
 
 /// What the answers depend on besides the family.
@@ -108,9 +108,9 @@ impl Weights {
             Self::Bf16 if native => "every matrix but the experts, which keep the low-bit format of the file",
             Self::Bf16 => "every matrix in BF16",
             Self::Fp8 if nemochonk => "the experts, the dense blocks, the shared experts and the two wide products of each recurrent mixer in FP8; attention, the other projections, embedding, output layer and norms stay BF16",
-            Self::Fp8Experts if nemochonk => "the experts in FP8 and the drafter's output layer; everything else in BF16",
-            Self::Fp8 if shape.experts => "the matrices of the layers and the experts in FP8; embedding, output layer and norms stay BF16",
-            Self::Fp8 => "the matrices of the layers in FP8; embedding, output layer and norms stay BF16",
+            Self::Fp8Experts if nemochonk => "the experts in FP8, everything else in BF16",
+            Self::Fp8 if shape.experts => "the matrices of the layers and the experts in FP8; embedding and norms stay BF16, the output layer has a format of its own",
+            Self::Fp8 => "the matrices of the layers in FP8; embedding and norms stay BF16, the output layer has a format of its own",
             Self::Fp8Experts => "only the experts in FP8, everything else in BF16: the usual FP8 of this model",
             Self::Lbf16 => "BF16 packed without loss, about a quarter smaller",
             Self::LowBit => "2 to 8 bits, as a GGUF or AutoRound file has them",
@@ -205,7 +205,7 @@ impl Kind {
     }
 }
 
-// TODO(rusty-bends-overhaul): `Built` exactly where the family's admission takes the format.
+// TODO(proof #1217): `Built` exactly where the family's admission takes the format.
 pub fn weights(shape: &Shape, format: Weights) -> Support {
     use ModelFamily::*;
     match (format, shape.family) {
@@ -226,7 +226,7 @@ pub fn weights(shape: &Shape, format: Weights) -> Support {
 }
 
 /// `weights`: those of the same load.
-// TODO(rusty-bends-overhaul): as above.
+// TODO(proof #1217): as above.
 pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
     use ModelFamily::*;
     match (format, shape.family) {
@@ -246,13 +246,18 @@ pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
 }
 
 /// The output layer in FP8 (`--lm-head fp8`).
-// TODO(rusty-bends-overhaul): as above.
-pub fn fp8_head(_: &Shape) -> Support {
-    NotYet(ALL_FORMATS, "The output layer does not run in FP8 yet.")
+// TODO(proof #1217): as above.
+pub fn fp8_head(shape: &Shape) -> Support {
+    use ModelFamily::*;
+    match shape.family {
+        _ if shape.embeds => Never("An embedding model has no output layer for predicting tokens."),
+        Qwen3 | Qwen35Dense | Qwen35Moe | NemoChonk => Built,
+        _ => NotYet(ALL_FORMATS, "The output layer of this model does not run in FP8 yet."),
+    }
 }
 
 /// Whether the family drafts with a `kind` of drafter. `own`: the checkpoint has an MTP head.
-// TODO(rusty-bends-overhaul): as above.
+// TODO(proof #1217): as above.
 pub fn drafter(shape: &Shape, kind: Kind, own: bool) -> Support {
     use ModelFamily::*;
     if shape.embeds {
@@ -275,14 +280,17 @@ pub fn drafter(shape: &Shape, kind: Kind, own: bool) -> Support {
     }
 }
 
-/// Whether the drafter's weights can be asked for in FP8 (`fp8`) or BF16. `None`: the engine settles the
-/// format from the model's and the drafter's files, and [`Loaded::draft_fp8`] says to which.
-// TODO(rusty-bends-overhaul): as above.
-pub fn draft_format(shape: &Shape, kind: Kind, fp8: bool) -> Option<Support> {
+/// Whether the drafter's weights run in FP8 (`fp8`) or BF16 beside `weights`. `None`: the engine settles the
+/// format with the experts', and [`Loaded::draft_fp8`] says to which.
+// TODO(proof #1217): as above.
+pub fn draft_format(shape: &Shape, kind: Kind, fp8: bool, weights: Weights) -> Option<Support> {
     use ModelFamily::*;
     match (kind, shape.family) {
-        // (the drafter's head follows the weights: FP8 with FP8 experts, unless a setting says otherwise)
-        (Kind::DSpine, Qwen3 | Qwen35Dense) | (Kind::Mtp, NemoChonk) => None,
+        // (the head it scores with: its layers have settings of their own)
+        (Kind::Mtp, NemoChonk) => Some(Built),
+        (Kind::DSpine, Qwen3 | Qwen35Dense) if fp8 && weights != Weights::Fp8 => Some(NotYet(ALL_FORMATS, "This drafter runs in FP8 only beside FP8 weights so far.")),
+        (Kind::DSpine, Qwen35Dense) if !fp8 && weights == Weights::Fp8 => Some(NotYet(ALL_FORMATS, "Beside FP8 weights this drafter runs in FP8 only so far.")),
+        (Kind::DSpine, Qwen3 | Qwen35Dense) => Some(Built),
         (_, MuseGlimmer) | (Kind::DFlash2, Qwen3 | Qwen35Dense | Qwen35Moe) | (Kind::Mtp, Gemma4) => Some(Built),
         _ if !fp8 => Some(Built),
         (_, Inkling2) => Some(NotYet(INKLING, "This model's drafter runs in BF16 so far.")),
@@ -298,6 +306,7 @@ const fn no_direct() -> Support {
 /// The formats a Direct load of one configuration runs, read from the description its own admission makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Loaded {
+    pub head_fp8: bool,
     pub weights: Weights,
     pub cache: Cache,
     pub drafter: Option<Kind>,
@@ -307,7 +316,7 @@ pub struct Loaded {
 
 /// [`Loaded`] of a load of `cfg`, whose settings are those its owner gets; an error is the refusal of that
 /// owner. Needs no card. Tagged Qwen3 scales also check the checkpoint's shard headers and samples.
-// TODO(rusty-bends-overhaul): the formats named here are those the worker of the load is told.
+// TODO(proof #1217): the formats named here are those the worker of the load is told.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
     use crate::engine::{gemma4, inkling2, muse_glimmer, qwen3, qwen4};
@@ -315,6 +324,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
     let drafter = cfg.spec.as_ref().and_then(|s| Kind::of(&s.method));
     let mut draft_fp8 = drafter.map(|_| false);
     let mut own_weights = None;
+    let mut own_head = None;
     match spec.family {
         ModelFamily::Qwen4Moe => {
             spec.moe_routed = true;
@@ -322,7 +332,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
         }
         ModelFamily::MuseGlimmer => {
             spec = muse_glimmer::direct::descriptor(cfg)?;
-            draft_fp8 = drafter.map(|_| muse_glimmer::direct::drafter_fp8(cfg, spec.fp8_weights));
+            draft_fp8 = drafter.map(|_| muse_glimmer::direct::drafter_fp8(cfg));
         }
         ModelFamily::Gemma4 => {
             spec = gemma4::direct::admitted_spec(cfg)?;
@@ -341,7 +351,8 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
             let (formats, _) = admitted_formats(cfg, &nc)?;
             (spec.fp8_weights, spec.fp8_moe_experts) = formats.spec_flags();
             own_weights = Some(nemochonk_weights(&formats));
-            draft_fp8 = drafter.map(|_| formats.draft_head.has_fp8_head());
+            own_head = Some(formats.target_head == crate::engine::nemochonk::experts::weights::DensePrecision::Fp8);
+            draft_fp8 = drafter.map(|_| formats.draft_head.has_fp8_head() || formats.draft_head.groups.is_some());
             // Attention K/V is BF16 (default) or opt-in FP8, the indexer's keys FP8 (default) or BF16.
             let kv_fmt = crate::engine::nemochonk::runtime::engine::resolve_kv_format(
                 cfg.kv_dtype,
@@ -369,12 +380,12 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
         }
     }
     let weights = own_weights.unwrap_or_else(|| Weights::of(WeightPrecision::resolved(&spec)).unwrap_or(Weights::Bf16));
-    Ok(Loaded { weights, cache: Cache::of(spec.kv_dtype, crate::engine::fp8_values(&spec)), drafter, draft_fp8 })
+    Ok(Loaded { head_fp8: own_head.unwrap_or(spec.lm_head.is_fp8()), weights, cache: Cache::of(spec.kv_dtype, crate::engine::fp8_values(&spec)), drafter, draft_fp8 })
 }
 
 /// What the table calls a Direct NemoChonk load of `formats`: its word of `--precision`, and a mix
 /// of parts that no word names by the experts' word.
-// TODO(rusty-bends-overhaul): the word names no part in FP8 that the load runs in BF16.
+// TODO(proof #1217): the word names no part in FP8 that the load runs in BF16.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn nemochonk_weights(formats: &crate::engine::nemochonk::cards::stage_loader::StageFormats) -> Weights {
     match formats.precision() {
@@ -384,12 +395,15 @@ pub(crate) fn nemochonk_weights(formats: &crate::engine::nemochonk::cards::stage
     }
 }
 
+/// A family, whether it routes experts, formats, a drafter with its format, and the slots.
+type Record = (ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>, u8);
+
 /// The combinations a card run is recorded for: the family, whether it routes experts, the formats, and
 /// whether the run had one slot (1), several (2) or there are runs of both (3). Built says that the code is
 /// there; this says that somebody saw it answer on a card. The page notes the difference and greys nothing
 /// out for it. A line is added with the run that proves it.
 #[rustfmt::skip]
-const RECORDED: [(ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>, u8); 41] = {
+const RECORDED: [Record; 42] = {
     use {Cache as C, Kind::*, ModelFamily::*, Weights as W};
     const FP8: Option<bool> = Some(true);
     const BF16: Option<bool> = Some(false);
@@ -435,6 +449,8 @@ const RECORDED: [(ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>,
         (Qwen3, false, W::Fp8, C::Bf16Fp8, None, None, 3),
         (Qwen4Moe, true, W::Fp8Experts, C::Bf16Fp8, None, None, 2),
         (Qwen35Moe, true, W::Fp8, C::Bf16, Some(DFlash2), FP8, 1),
+        // docs/measurements/qwen3-head-max
+        (Qwen3, false, W::Fp8, C::Bf16Fp8, Some(DSpine), FP8, 1),
         // docs/measurements/fp8-tasks
         (Qwen3, false, W::Bf16, C::Bf16, None, None, 2),
         (Qwen35Moe, true, W::Bf16, C::Bf16, None, None, 2),
@@ -444,10 +460,38 @@ const RECORDED: [(ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>,
     ]
 };
 
-/// Whether a card run of this combination is recorded ([`RECORDED`]).
+/// The same with the output layer in FP8 (`--lm-head fp8`), #721.
+#[rustfmt::skip]
+const RECORDED_FP8_HEAD: [Record; 5] = {
+    use {Cache as C, Kind::*, ModelFamily::*, Weights as W};
+    [
+        (Qwen35Dense, false, W::Fp8, C::Bf16Fp8, Some(DSpine), Some(true), 1),
+        (Qwen35Dense, false, W::Fp8, C::Bf16Fp8, Some(DFlash2), Some(false), 3),
+        (Qwen3, false, W::Fp8, C::Bf16Fp8, Some(DSpine), Some(false), 3),
+        // docs/measurements/qwen3-head-max
+        (Qwen3, false, W::Fp8, C::Bf16Fp8, Some(DSpine), Some(true), 1),
+        (Qwen35Moe, true, W::Fp8, C::Bf16, Some(DFlash2), Some(false), 3),
+    ]
+};
+
+/// The load that the worker of `cfg` reads from the words its parent sends it at a start.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn told(cfg: &EngineConfig) -> Result<EngineConfig, String> {
+    use crate::engine::{direct_worker, gemma4, muse_glimmer, qwen3};
+    match crate::engine::model_spec(&cfg.model_dir)?.family {
+        ModelFamily::MuseGlimmer => muse_glimmer::direct::worker::told(cfg),
+        ModelFamily::Gemma4 => gemma4::direct::worker::told(cfg),
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe if cfg.lanes > 1 => qwen3::direct::batch_worker::told(cfg),
+        ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => direct_worker::told(cfg),
+        other => Err(format!("no test of the worker of {other:?}")),
+    }
+}
+
+/// Whether a card run of this combination is recorded ([`RECORDED`], [`RECORDED_FP8_HEAD`]).
 pub fn ran_on_card(shape: &Shape, l: &Loaded) -> bool {
     let slots = if shape.lanes > 1 { 2 } else { 1 };
-    RECORDED.iter().any(|(family, experts, weights, cache, kind, fp8, seen)| {
+    let recorded: &[Record] = if l.head_fp8 { &RECORDED_FP8_HEAD } else { &RECORDED };
+    recorded.iter().any(|(family, experts, weights, cache, kind, fp8, seen)| {
         (*family, *experts, *weights, *cache, *kind, *fp8) == (shape.family, shape.experts, l.weights, l.cache, l.drafter, l.draft_fp8) && seen & slots != 0
     })
 }
@@ -457,17 +501,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qwen38_card_evidence_depends_on_the_drafter_output_layer_and_slots() {
+        let mut shape = Shape { family: ModelFamily::Qwen35Dense, experts: false, lanes: 1, embeds: false };
+        let spine = Loaded { head_fp8: true, weights: Weights::Fp8, cache: Cache::Bf16Fp8, drafter: Some(Kind::DSpine), draft_fp8: Some(true) };
+        assert!(ran_on_card(&shape, &spine));
+        shape.lanes = 4;
+        assert!(!ran_on_card(&shape, &spine));
+        assert!(ran_on_card(&shape, &Loaded { head_fp8: false, ..spine }));
+        assert!(ran_on_card(&shape, &Loaded { drafter: Some(Kind::DFlash2), draft_fp8: Some(false), ..spine }));
+    }
+
+    /// The loads of docs/measurements/qwen3-head-max, one slot each.
+    #[test]
+    fn the_loads_run_at_the_longest_prompt_are_recorded() {
+        for (family, cache, kind, draft) in [
+            (ModelFamily::Qwen35Dense, Cache::Bf16Fp8, Kind::DSpine, true),
+            (ModelFamily::Qwen35Moe, Cache::Bf16, Kind::DFlash2, false),
+            (ModelFamily::Qwen3, Cache::Bf16Fp8, Kind::DSpine, true),
+            (ModelFamily::Qwen3, Cache::Bf16Fp8, Kind::DSpine, false),
+        ] {
+            let shape = Shape { family, experts: family == ModelFamily::Qwen35Moe, lanes: 1, embeds: false };
+            for head_fp8 in [false, true] {
+                let load = Loaded { head_fp8, weights: Weights::Fp8, cache, drafter: Some(kind), draft_fp8: Some(draft) };
+                assert!(ran_on_card(&shape, &load), "{family:?}, output layer in FP8: {head_fp8}, drafter in FP8: {draft}");
+            }
+        }
+    }
+
+    #[test]
     fn a_recorded_run_is_of_formats_the_table_has() {
-        for (i, (family, experts, w, c, kind, fp8, seen)) in RECORDED.into_iter().enumerate() {
+        let all = RECORDED.into_iter().map(|r| (false, r)).chain(RECORDED_FP8_HEAD.into_iter().map(|r| (true, r)));
+        for (i, (head_fp8, (family, experts, w, c, kind, fp8, seen))) in all.enumerate() {
             for lanes in [1, 4].into_iter().filter(|n| seen & if *n > 1 { 2 } else { 1 } != 0) {
                 let shape = Shape { family, experts, lanes, embeds: false };
                 let mut all = vec![weights(&shape, w), cache(&shape, c, w)];
                 all.extend(kind.map(|k| drafter(&shape, k, true)));
-                all.extend(kind.zip(fp8).and_then(|(k, fp8)| draft_format(&shape, k, fp8)));
+                all.extend(kind.zip(fp8).and_then(|(k, fp8)| draft_format(&shape, k, fp8, w)));
                 assert!(all.iter().all(|s| *s == Built), "line {i}: {all:?}");
-                assert!(ran_on_card(&shape, &Loaded { weights: w, cache: c, drafter: kind, draft_fp8: fp8 }));
+                assert!(ran_on_card(&shape, &Loaded { head_fp8, weights: w, cache: c, drafter: kind, draft_fp8: fp8 }));
             }
         }
+        // a run with one output layer says nothing of the other
+        let shape = Shape { family: ModelFamily::MuseGlimmer, experts: false, lanes: 1, embeds: false };
+        let muse = |head_fp8| Loaded { head_fp8, weights: Weights::Fp8, cache: Cache::Bf16Fp8, drafter: Some(Kind::DFlash2), draft_fp8: Some(true) };
+        assert!(ran_on_card(&shape, &muse(false)) && !ran_on_card(&shape, &muse(true)));
     }
 
     /// A Direct NemoChonk load is called by the word of `--precision` it runs, and its formats are
@@ -484,8 +561,9 @@ mod tests {
             let (formats, _) = StageFormats::of_load(&spec, word, FormatSettings::default()).unwrap();
             assert_eq!(nemochonk_weights(&formats), called, "{word:?}");
             assert_eq!(weights(&shape, called), Built, "{word:?}");
-            // the drafter of the model itself has one format per load, which the load decides
-            assert_eq!(draft_format(&shape, Kind::Mtp, formats.draft_head.has_fp8_head()), None);
+            // no word names the head the model's own drafter scores with: it is BF16 until its option does
+            assert!(!formats.draft_head.has_fp8_head());
+            assert_eq!([false, true].map(|fp8| draft_format(&shape, Kind::Mtp, fp8, called)), [Some(Built); 2]);
         }
         assert!(StageFormats::of_load(&spec, P::Lbf16, FormatSettings::default()).is_err());
         assert_ne!(weights(&shape, Weights::Lbf16), Built);
@@ -567,7 +645,7 @@ mod tests {
                 let mut all: Vec<Support> = Weights::ALL.iter().map(|&w| weights(&shape, w)).collect();
                 all.extend(Cache::ALL.iter().flat_map(|&c| Weights::ALL.map(|w| cache(&shape, c, w))));
                 all.extend(Kind::ALL.iter().flat_map(|&k| [drafter(&shape, k, false), drafter(&shape, k, true)]));
-                all.extend(Kind::ALL.iter().flat_map(|&k| [false, true].map(|fp8| draft_format(&shape, k, fp8))).flatten());
+                all.extend(Kind::ALL.iter().flat_map(|&k| [false, true].into_iter().flat_map(move |fp8| Weights::ALL.map(|w| draft_format(&shape, k, fp8, w)))).flatten());
                 all.push(fp8_head(&shape));
                 for answer in all {
                     if let NotYet(_, why) | Never(why) = answer {

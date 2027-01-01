@@ -1,3 +1,5 @@
+//! Tests of the folder with edited weights.
+
 use super::*;
 use crate::safetensors::SafetensorsStore;
 

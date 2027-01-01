@@ -30,6 +30,17 @@ const REFERENCE_PIXELS: u64 = 1024 * 1024;
 fn threads() -> usize {
     crate::vision::host_vit::host_vision_threads()
 }
+/// The one error of a render that was asked to stop, wherever it noticed. Any other is a failure.
+pub(crate) const CANCELLED: &str = "image request cancelled";
+/// How a render ended, for the dashboard and for the log of the server.
+// TODO(proof #1217): the outcome depends on the result alone, so a stop that comes after a failure cannot hide it.
+pub(crate) fn outcome<T>(result: &Result<T>) -> &'static str {
+    match result {
+        Ok(_) => "complete",
+        Err(e) if e == CANCELLED => "cancelled",
+        Err(_) => "error",
+    }
+}
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -97,6 +108,10 @@ impl Request {
     fn tokens(&self) -> usize {
         self.width / SCALE * (self.height / SCALE)
     }
+    /// What a log line may say about a request: never the prompt.
+    pub(crate) fn label(&self) -> String {
+        format!("size={}x{} seed={}", self.width, self.height, self.seed)
+    }
     pub fn new(
         prompt: String,
         size: &str,
@@ -140,7 +155,7 @@ impl Request {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): both encoders use one positive, merge-aligned grid inside the tower pixel budget.
+    // TODO(proof #1217): both encoders use one positive, merge-aligned grid inside the tower pixel budget.
     fn reference_grid(&self, v: &VisionSpec, iw: usize, ih: usize) -> Result<(usize, usize)> {
         let cap = REFERENCE_PIXELS.min(v.max_pixels);
         let factor = v.resize_factor() as usize;
@@ -202,7 +217,7 @@ impl Request {
     }
 }
 
-// TODO(rusty-bends-overhaul): all latent and pixel sizes are positive exact grids bounded before multiplication.
+// TODO(proof #1217): all latent and pixel sizes are positive exact grids bounded before multiplication.
 fn dimensions(size: &str) -> Result<(usize, usize)> {
     let (w, h) = size.split_once('x').ok_or("expected WIDTHxHEIGHT")?;
     let parse = |s: &str| {

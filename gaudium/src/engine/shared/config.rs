@@ -41,7 +41,7 @@ pub struct Qwen3Config {
     pub vision_gelu_bf16: bool,
     /// Where the shared Qwen vision tower runs (`VisCard` default, or `VisHost` on host CPU with
     /// zero HBM reserved).
-    pub vision_device: crate::verified::VisDevice,
+    pub vision_device: crate::decisions::VisDevice,
     /// Host RAM budget (bytes) for one host-vision image encode (`0` = automatic against live
     /// available host/cgroup memory minus reserve).
     pub vision_host_budget_bytes: u64,
@@ -56,11 +56,15 @@ pub struct Qwen3Config {
     pub fp8_cache: Option<PathBuf>,
     /// [moe/fp8] Calibration load: BF16 graphs, every prefill records the GEMM input sites.
     pub fp8_calibrate: bool,
+    /// The parts of the weights that an option of their own names (`engine/part_formats.rs`).
+    pub parts: crate::engine::part_formats::PartFormats,
     /// Device precision of the readout matrix (`--lm-head`, `engine/lm_head.rs`): BF16 (default)
     /// or the opt-in FP8 codes.
     pub lm_head: crate::engine::lm_head::LmHeadPrecision,
+    /// Whether `--lm-head` named that precision, or it is the default.
+    pub lm_head_named: bool,
     /// [moe] Requested MoE execution form (`--moe-form`: `auto`, `dense`, `routed`).
-    pub moe_form: crate::verified::IkMoeForm,
+    pub moe_form: crate::decisions::IkMoeForm,
     /// [moe] Routed MoE form: stacked BF16 experts read through the vendor expert-select node
     /// (decode reads only the routed experts); default: the dense-masked wide MLP.
     pub moe_routed: bool,
@@ -108,12 +112,12 @@ pub struct Qwen3Config {
     /// `--cache-ram` was given (the store's default share is not asked).
     pub cache_ram_asked: bool,
     /// [kv8] Element type of the trunk's K/V caches (`--kv-cache`).
-    pub kv_dtype: crate::verified::KvDtype,
+    pub kv_dtype: crate::decisions::KvDtype,
     /// What was asked of the values beside BF16 keys: FP8 (`--kv-cache bf16-fp8`), BF16
-    /// (`--kv-cache bf16`) or nothing (`core::kv_cache::fp8_values_unasked`).
+    /// (`--kv-cache bf16`) or nothing, which is BF16 too.
     pub kv_fp8_values: Option<bool>,
     /// Element type of sparse-attention indexer keys (`--indexer-cache fp8|bf16`; `None`: family default).
-    pub indexer_kv_dtype: Option<crate::verified::KvDtype>,
+    pub indexer_kv_dtype: Option<crate::decisions::KvDtype>,
     /// Positions past the model's own context (`--rope-scaling`).
     pub rope_scaling: rope::RopeScaling,
     /// [kv8] The K/V calibration an FP8 load builds its scale tables from (`--kv-scales`);
@@ -143,7 +147,7 @@ pub struct Qwen3Config {
     pub hbm_limit_bytes: Option<u64>,
     /// Multi-card inter-stage transport config for NemoChonk (default: `HostMemory`, network firmware OFF).
     pub nemochonk_transport: crate::engine::multi_card::transport::TransportConfig,
-    /// Optional shared slot populated if [`HpuDevice::drop`] fails to confirm clean teardown.
+    /// Optional shared slot filled when the owner of the card cannot confirm a clean teardown.
     pub teardown_err: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     /// Asks this load to end before the engine is ready (an unload, a switch to another model).
     pub load_stop: crate::signals::LoadStop,
@@ -178,15 +182,17 @@ impl Qwen3Config {
             audio_max_tokens: 0,
             vision_precompile: Vec::new(),
             vision_gelu_bf16: false,
-            vision_device: crate::verified::VisDevice::VisCard,
+            vision_device: crate::decisions::VisDevice::VisCard,
             vision_host_budget_bytes: 0,
             spec: None,
             precision: crate::engine::fp8_graph::WeightPrecision::Auto,
             fp8_act: None,
             fp8_cache: None,
             fp8_calibrate: false,
+            parts: Default::default(),
             lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
-            moe_form: crate::verified::IkMoeForm::IkMoeAuto,
+            lm_head_named: false,
+            moe_form: crate::decisions::IkMoeForm::IkMoeAuto,
             moe_routed: false,
             moe_cache_mb: 0,
             moe_cache_host_mb: 0,
@@ -203,7 +209,7 @@ impl Qwen3Config {
             prompt_store: crate::prompt_store::config(),
             host_cache: None,
             cache_ram_asked: false,
-            kv_dtype: crate::verified::KvDtype::KvBf16,
+            kv_dtype: crate::decisions::KvDtype::KvBf16,
             kv_fp8_values: None,
             indexer_kv_dtype: None,
             rope_scaling: rope::RopeScaling::Auto,

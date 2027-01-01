@@ -26,8 +26,9 @@ pub(crate) struct Access {
     pub writes: Vec<Range<u64>>,
 }
 
+/// Whether a range of `a` and one of `b` share a byte.
 #[inline]
-fn overlap(a: &[Range<u64>], b: &[Range<u64>]) -> bool {
+pub(crate) fn overlap(a: &[Range<u64>], b: &[Range<u64>]) -> bool {
     for x in a {
         if x.start >= x.end {
             continue;
@@ -72,7 +73,7 @@ pub(crate) const MAX_WAITS: usize = 64;
 
 /// Control edges that run the independent operations `group` as [`MAX_WAITS`] chains, so that an
 /// operation reading all their results waits for the chains' ends. None for a smaller group.
-// TODO(rusty-bends-overhaul): every operation of the group reaches one of its last MAX_WAITS.
+// TODO(proof #1217): every operation of the group reaches one of its last MAX_WAITS.
 pub(crate) fn chains(group: Range<usize>) -> impl Iterator<Item = (usize, usize)> {
     (group.start + MAX_WAITS..group.end).map(|i| (i - MAX_WAITS, i))
 }
@@ -85,7 +86,7 @@ fn chain_nodes(nodes: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ {
 
 /// For each operation, its direct predecessors in ascending order. `control` adds edges
 /// `(before, after)` the bytes do not show (both indices into `ops`, `before < after`).
-// TODO(rusty-bends-overhaul): i reaches j through the result iff i < j and i conflicts with j
+// TODO(proof #1217): i reaches j through the result iff i < j and i conflicts with j
 // (shares a byte one of them writes) or (i, j) is a control edge, or i reaches some k that reaches
 // j; no listed predecessor is implied by another.
 pub(crate) fn predecessors(ops: &[Access], control: &[(usize, usize)]) -> Result<Vec<Vec<usize>>, String> {
@@ -162,7 +163,7 @@ pub(crate) fn predecessors(ops: &[Access], control: &[(usize, usize)]) -> Result
 ///
 /// Returns the ordinary [`predecessors`] output unchanged with no extra allocations when every
 /// node already satisfies `len <= MAX_WAITS`.
-// TODO(rusty-bends-overhaul): preserves every byte-conflict and control edge of
+// TODO(proof #1217): preserves every byte-conflict and control edge of
 // `predecessors(ops, control)` transitively, keeps every node's predecessor list ascending,
 // `< node`, transitively reduced, and `<= MAX_WAITS`, and never returns an over-limit graph.
 pub(crate) fn bounded_predecessors(

@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 use crate::core::card_share::{
     abandons_open, device_free, granted, lock_lost, release_done, wants_ticket,
 };
-use crate::verified::{CsEvent, CsState};
+use crate::decisions::{CsEvent, CsState};
 
-use super::policy::{closing_text, kv, QueueView};
+use super::policy::{closing_text, Holder, QueueView};
 use super::{CardLane, CardQueue, Control, OPEN_GRACE_S};
 
 // ---------------------------------------------------------------------------------------------
@@ -192,7 +192,7 @@ impl Leaving {
 
     /// How it ended, once it has. A waiter that could not be sent the signal is asked again here: there may have been no
     /// free descriptor for it.
-    // TODO(rusty-bends-overhaul): a waiter that leaves has got its signal, or is asked again at every tick.
+    // TODO(proof #1217): a waiter that leaves has got its signal, or is asked again at every tick.
     fn look(&mut self, terminate: impl Fn(&mut Child) -> bool) -> Option<io::Result<ExitStatus>> {
         self.ask(terminate);
         ended(&mut self.waiter)
@@ -223,7 +223,7 @@ fn a_waiter_that_could_not_be_told_to_leave_is_told_again() {
 
 /// A reaped waiter can no longer be polled. Its exit code is unknown, so
 /// only the holder record can confirm a grant. Retry transient wait errors.
-// TODO(rusty-bends-overhaul): a lost child is terminal and never implies a grant.
+// TODO(proof #1217): a lost child is terminal and never implies a grant.
 fn waiter_outcome(poll: io::Result<Option<ExitStatus>>) -> Option<io::Result<ExitStatus>> {
     const ECHILD: i32 = 10;
     match poll {
@@ -404,7 +404,7 @@ impl CardQueue {
         let dev = wait_device_free(&self.cfg.control, wait);
         let free = dev.as_ref().is_ok_and(DevState::free);
         let tf = self.lock().teardown_failed.is_some();
-        let unlock_ok = crate::verified::ikl_queue_unlock_ok(free, tf);
+        let unlock_ok = crate::decisions::ikl_queue_unlock_ok(free, tf);
         if self.lock().member.may_unlock(unlock_ok) {
             self.run_tool(&["unlock", "--owner", &self.cfg.owner], &[]);
         }
@@ -478,7 +478,7 @@ impl CardQueue {
     /// The holder record names this process: the grant reached it (a waiter stopped between the
     /// grant and its exit included).
     fn holder_is_this_server(&self) -> bool {
-        QueueView::read(&self.cfg.dir).held_by(&self.cfg.owner, std::process::id())
+        QueueView::read(&self.cfg.dir, self.tool_v2).held_by(&self.cfg.owner, std::process::id())
     }
 
     /// The holder record may name this process: it does, or it cannot be read. What ends the
@@ -488,14 +488,14 @@ impl CardQueue {
         match fs::read_to_string(self.cfg.dir.join("holder")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             // (a record without an owner is not a holder the queue wrote whole)
-            Ok(t) if kv(&t).get("owner").is_some_and(|o| !o.is_empty()) => {
+            Ok(t) if !Holder::read(&t).owner.is_empty() => {
                 self.holder_is_this_server()
             }
             _ => true,
         }
     }
 
-    fn spawn_waiter(&self, tool_v2: bool) -> Result<Child, String> {
+    fn spawn_waiter(&self) -> Result<Child, String> {
         let lease = self.cfg.lease_min.to_string();
         let mut c = self.tool();
         c.args([
@@ -511,7 +511,7 @@ impl CardQueue {
         ]);
         // the grant itself is the first heartbeat: a server that dies before it renews is seen
         c.env("GAUDI_CARD_BEAT", "1");
-        match self.lane_with(tool_v2) {
+        match self.effective_lane() {
             CardLane::User => {
                 c.arg("--priority").env("GAUDI_CARD_YIELDS", "1");
             }
@@ -578,14 +578,14 @@ impl CardQueue {
         match g.member.state() {
             CsState::CsOff if wants => {
                 if g.member.apply(CsEvent::CsEvWant).join_queue {
-                    match self.spawn_waiter(g.tool_v2) {
+                    match self.spawn_waiter() {
                         Ok(c) => {
                             g.waiter = Some(c);
                             g.queued_since = Some(Instant::now());
                             g.view_at = None;
                             crate::log_behind!(
                                 "[card] queued for the card ({} lane)",
-                                self.lane_with(g.tool_v2).name()
+                                self.effective_lane().name()
                             );
                         }
                         Err(e) => {
@@ -652,7 +652,7 @@ impl CardQueue {
                     // device; a recorded teardown failure keeps the lock unless externally broken)
                     let free = device_state(&self.cfg.control).is_ok_and(|d| d.free());
                     let unlock_ok =
-                        crate::verified::ikl_queue_unlock_ok(free, g.teardown_failed.is_some());
+                        crate::decisions::ikl_queue_unlock_ok(free, g.teardown_failed.is_some());
                     if unlock_ok || release_done(unlock_ok, self.holder_may_be_this_server()) {
                         g.member.apply(CsEvent::CsEvRecheck);
                         late_grant = true;

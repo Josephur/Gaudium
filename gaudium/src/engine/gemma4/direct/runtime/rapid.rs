@@ -160,7 +160,7 @@ impl<M: Prepare> Prepare for Pinned<'_, M> {
         self.on.make(what, f)
     }
 
-    // TODO(rusty-bends-overhaul): a build that follows the control's makes each spare program of the control's under the control's number, and no other.
+    // TODO(proof #1217): a build that follows the control's makes each spare program of the control's under the control's number, and no other.
     fn spare(&mut self, what: &str, f: &mut Emitter<'_>) -> super::Result<Option<M::P>> {
         let Some(at) = self.follow.as_mut() else {
             let before = rapid_family::emitted();
@@ -206,7 +206,7 @@ impl<M: Prepare> Prepare for Pinned<'_, M> {
 }
 
 /// The token of a replayed row as the card takes it.
-// TODO(rusty-bends-overhaul): every replayed token indexes the embedding table.
+// TODO(proof #1217): every replayed token indexes the embedding table.
 fn token(id: i32, vocab: u64) -> Result<u32, String> {
     u32::try_from(id).ok().filter(|&t| u64::from(t) < vocab).ok_or_else(|| format!("replayed token {id} outside the vocabulary of {vocab}"))
 }
@@ -218,7 +218,7 @@ impl Adapter<'_> {
         r.session.finish_uploads()?;
         // (its copies came out of the pages a load leaves free, behind the programs released here)
         self.mark.retire(&mut r.session)?;
-        // TODO(rusty-bends-overhaul): keep the serving list program's pages reserved even when a partial bind needs a full reset.
+        // TODO(proof #1217): keep the serving list program's pages reserved even when a partial bind needs a full reset.
         if r.progs.is_none() {
             if r.lanes.is_some()
                 || r.stage.is_some()
@@ -377,14 +377,23 @@ impl rapid_family::Resident for Adapter<'_> {
         if !prefix.is_empty() {
             self.prefill(prefix).map_err(|e| e.to_string())?;
             // Greedy serving already has the last pick on the card. Stage Rapid's forced token before timing.
-            let id = self
-                .tokens
-                .get(prefix.len())
-                .ok_or("missing Gemma decode token")?;
-            self.r.set_token(*id as u32).map_err(|e| e.to_string())?;
-            self.held = Some((*id as u32, false));
+            if let Some(&id) = self.tokens.get(prefix.len()) {
+                self.r.set_token(id as u32).map_err(|e| e.to_string())?;
+                self.held = Some((id as u32, false));
+            }
         }
         Ok(())
+    }
+    fn stage_decode_token(&mut self, id: i32) -> Result<(), String> {
+        let id = token(id, self.r.layout.d.vocab)?;
+        if self.held.map(|held| held.0) != Some(id) {
+            self.r.set_token(id).map_err(|e| e.to_string())?;
+            self.held = Some((id, false));
+        }
+        Ok(())
+    }
+    fn heartbeat(&self, detail: &str) {
+        self.owner.live.set_phase("ready", detail);
     }
     fn forward(&mut self, ids: &[i32], pos: usize, decode: bool) -> Result<(), String> {
         match (decode, ids) {

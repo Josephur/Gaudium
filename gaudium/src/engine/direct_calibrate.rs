@@ -8,7 +8,7 @@ use super::{
     fp8_graph::ActCalibrator,
     EngineConfig, GenReport,
 };
-use crate::verified::KvDtype;
+use crate::decisions::KvDtype;
 use g2cf_exec::{
     arena::Span,
     runtime::dag::{DagSession, ResidentBuffer},
@@ -32,7 +32,7 @@ pub(crate) struct Calibration(Arc<Mutex<ActCalibrator>>);
 
 impl Calibration {
     /// The calibration of a load with FP8 or BF16 weights, where `cfg` asks for one.
-    // TODO(rusty-bends-overhaul): a calibration measures BF16 weights and K/V, on one lane without
+    // TODO(proof #1217): a calibration measures BF16 weights and K/V, on one lane without
     // a drafter.
     pub(crate) fn of(cfg: &EngineConfig, fp8: bool) -> Result<Option<Self>, String> {
         if !cfg.fp8_calibrate {
@@ -68,7 +68,7 @@ impl Calibration {
 
     /// Folds the first `rows` rows of `sites` into the statistics. Every program that wrote them
     /// has drained.
-    // TODO(rusty-bends-overhaul): every site lies inside `slab` and holds at least `rows` rows.
+    // TODO(proof #1217): every site lies inside `slab` and holds at least `rows` rows.
     pub(crate) fn fold<'a>(
         &self,
         s: &mut DagSession,
@@ -90,7 +90,7 @@ impl Calibration {
 
     /// Reads `prompt` in tiles of up to `tile` tokens, `pass(tokens, position)` each, and generates
     /// nothing.
-    // TODO(rusty-bends-overhaul): every token is in one tile, and a pass that left a value that is
+    // TODO(proof #1217): every token is in one tile, and a pass that left a value that is
     // not finite ends the calibration.
     pub(crate) fn run(
         &self,

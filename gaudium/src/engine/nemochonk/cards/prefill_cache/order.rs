@@ -32,7 +32,7 @@ impl PrefillDagOrder {
         }
     }
 
-    // TODO(rusty-bends-overhaul): only an absent value or the two exact spellings admit a stage.
+    // TODO(proof #1217): only an absent value or the two exact spellings admit a stage.
     pub(super) fn parse(value: Option<&str>) -> Result<Self, String> {
         match value {
             None | Some("listed") => Ok(Self::Listed),
@@ -44,7 +44,7 @@ impl PrefillDagOrder {
     /// Keep the recording order intact. The first SRAM panel reads the index prep outputs
     /// and uses separate scratch from QKV. Binding the combined list infers those RAW edges.
     /// Subsequent panels reuse the same banks and retain their drains.
-    // TODO(rusty-bends-overhaul): join only the first scan to its prep, preserving all local edges and reuse spans.
+    // TODO(proof #1217): join only the first scan to its prep, preserving all local edges and reuse spans.
     pub(super) fn group(self, dags: &mut Vec<PlannedPrefillDag>) -> Result<(), String> {
         if matches!(self, Self::Listed | Self::PolishShortCover | Self::Gentle) {
             return Ok(());
@@ -95,7 +95,7 @@ impl PrefillDagOrder {
     }
 
     /// Called only after replaying the recorded TPC descriptors and wiring tiled reuse.
-    // TODO(rusty-bends-overhaul): issue each bound operation once, behind every explicit and inferred predecessor.
+    // TODO(proof #1217): issue each bound operation once, behind every explicit and inferred predecessor.
     pub(super) fn issue(self, wired: Vec<Node>) -> Result<Vec<Node>, String> {
         match self {
             Self::Listed => Ok(wired),

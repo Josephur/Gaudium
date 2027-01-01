@@ -193,12 +193,12 @@ fn size(t: &[Tensor], i: usize) -> std::result::Result<[u32; 2], PacketError> {
 }
 
 /// Whether the `pairs` a kernel reads from pair `at` are inside its table.
-// TODO(rusty-bends-overhaul): a kernel reads floats 2 at .. 2 (at + pairs), all below BOUNDS.
+// TODO(proof #1217): a kernel reads floats 2 at .. 2 (at + pairs), all below BOUNDS.
 fn pairs(at: Option<&u32>, pairs: u32) -> bool {
     at.is_some_and(|&at| at.checked_add(pairs).is_some_and(|end| end <= BOUNDS / 2))
 }
 
-// TODO(rusty-bends-overhaul): each kernel below touches the rows of its own index space alone, but for
+// TODO(proof #1217): each kernel below touches the rows of its own index space alone, but for
 // the bands ga_relattn (rows t - W + 1 ..= t) and ga_dwconv (t - KW + 1 ..= t) read, both from row 0 on.
 fn norm(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Contract {
     let [c, n] = size(t, 0)?;
@@ -294,7 +294,7 @@ impl AudioTower {
 
     /// The encoder of `d` for clips of up to `clip` soft tokens in front of a decoder whose rows are
     /// `out` values wide.
-    // TODO(rusty-bends-overhaul): an admitted encoder's rows hold the longest clip, and its products
+    // TODO(proof #1217): an admitted encoder's rows hold the longest clip, and its products
     // and kernels pass their own geometry checks.
     pub(super) fn new(d: G4aDims, clip: u64, out: u32) -> std::result::Result<Self, String> {
         d.validate()?;
@@ -310,7 +310,7 @@ impl AudioTower {
     }
 
     /// The rows of its programs, the smallest first.
-    // TODO(rusty-bends-overhaul): they grow, and the last holds the longest clip.
+    // TODO(proof #1217): they grow, and the last holds the longest clip.
     fn sizes(&self) -> Vec<u32> {
         SHORT.into_iter().filter(|&n| n < self.rows).chain([self.rows]).collect()
     }
@@ -415,7 +415,7 @@ impl Layout {
     /// The buffers of every size, the bytes of the weights and of everything. The sizes share the
     /// weights, the live layer and the frames, and take the rest from the same bytes: one runs at a
     /// time.
-    // TODO(rusty-bends-overhaul): no two buffers of one size overlap, and the scratch of every size lies
+    // TODO(proof #1217): no two buffers of one size overlap, and the scratch of every size lies
     // behind all shared bytes.
     fn place(from: Span, t: &AudioTower) -> Result<(Vec<Self>, u64, u64)> {
         let mut p = Take { from, used: 0 };
@@ -473,7 +473,7 @@ impl Layout {
 
 /// `c [m, n] = a [m, k] w^T`, up to [`MAX_ROWS`] rows a product: whole steps of a panel's height, then
 /// what is left.
-// TODO(rusty-bends-overhaul): the products cover each of the `m` rows once.
+// TODO(proof #1217): the products cover each of the `m` rows once.
 fn product(g: &mut Graph, [m, k, n]: [u32; 3], a: Span, w: Span, c: Span) -> Result<()> {
     let mut end = 0;
     while end < m {
@@ -566,7 +566,7 @@ fn leave(b: &Bind<'_, '_>, g: &mut Graph, t: &AudioTower, l: &Layout) -> Result<
 }
 
 /// The table of bounds of layer `i`.
-// TODO(rusty-bends-overhaul): pair p of the table is PAIRS[p]'s range, and a value with none stays as it is.
+// TODO(proof #1217): pair p of the table is PAIRS[p]'s range, and a value with none stays as it is.
 fn bounds_table(range: impl Fn(&str, bool) -> std::result::Result<[f32; 2], String>) -> std::result::Result<Vec<u8>, String> {
     let entered = range("q", true)?;
     if ["k", "v"].iter().any(|p| range(p, true) != Ok(entered)) {
@@ -668,7 +668,7 @@ impl DirectAudio {
     }
 
     /// The soft tokens of a clip's log-mel frames `[4 rows][mel]` (BF16), padded to the decoder's rows.
-    // TODO(rusty-bends-overhaul): the frames behind the clip are zero, and rows 0 .. rows of the result
+    // TODO(proof #1217): the frames behind the clip are zero, and rows 0 .. rows of the result
     // depend on the clip's frames alone.
     pub(super) fn run(&self, session: &mut DagSession, frames: &[u16]) -> Result<Vec<u16>> {
         let width = self.tower.frame() as usize;
@@ -764,7 +764,7 @@ mod tests {
             one("enter", &|b, g| enter(b, g, &t, l)) + &one("layer", &|b, g| layer(b, g, &t, l)) + &one("leave", &|b, g| leave(b, g, &t, l))
         };
         let all: String = layouts(&t).iter().map(of).collect();
-        assert_eq!(&crate::synapse::recipe_cache::sha256_hex(all.as_bytes())[..16], "09373c62ef6f23bd");
+        assert_eq!(&crate::sha256::sha256_hex(all.as_bytes())[..16], "09373c62ef6f23bd");
     }
 
     /// The bytes of a size's buffers are its own but for the live layer and the weights.

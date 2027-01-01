@@ -15,7 +15,7 @@
 //! before the card is touched.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use super::draft::{policy, COUNTS};
+use super::draft::COUNTS;
 use super::image::{Images, Pictures};
 use super::plan;
 use super::reuse;
@@ -32,9 +32,9 @@ use crate::engine::insight::direct::link::Ask;
 use crate::engine::lane_media::{Fault, LaneImages};
 use crate::engine::mem_report::MemReport;
 use crate::engine::shared::prefix_cache::{ImageId, PrefixStats, Reuse};
-use crate::engine::shared::spec::{SpecInfo, SpecConfig, SpecMethod, WidthPolicy};
+use crate::engine::shared::spec::{SpecInfo, SpecConfig, SpecMethod, DraftBudget};
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use crate::engine::{direct_close::{Failed, Left}, direct_hbm, direct_owner, rope::RopeScaling, EngineConfig, GenEngine, GenReport};
 use crate::live_profile::{part, Phase};
@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"IK2DRAFT"),
+    version: u64::from_le_bytes(*b"IK2DRAF2"),
     worker_arg: "--ik2-direct-worker",
     long_name: "Inkling 2 Direct",
     short_name: "Inkling 2",
@@ -52,12 +52,12 @@ const PROFILE: WorkerProfile = WorkerProfile {
 };
 
 /// The draft counts `cfg` asks for (`None`: a load without the drafter; empty: [`COUNTS`]).
-// TODO(rusty-bends-overhaul): every count is at least 1, and a drafter that is not the checkpoint's
+// TODO(proof #1217): every count is at least 1, and a drafter that is not the checkpoint's
 // own is refused.
 fn draft_counts(cfg: &EngineConfig) -> Reply<Option<Vec<u64>>> {
     let Some(SpecConfig { method, draft_k }) = &cfg.spec else {
         if cfg.step.draft_fp8.is_some()
-            || cfg.step.draft_head_fp8.is_some()
+            || cfg.step.draft_head.is_some()
             || cfg.step.draft_fp8_act.is_some()
             || cfg.step.draft_fp8_calibrate.is_some()
         {
@@ -74,7 +74,7 @@ fn draft_counts(cfg: &EngineConfig) -> Reply<Option<Vec<u64>>> {
     if !own || draft_k.contains(&0) {
         return Err("Inkling 2 Direct drafts with the checkpoint's own drafter alone: --spec mtp with --draft-k 1 to 7".into());
     }
-    if [cfg.step.draft_fp8, cfg.step.draft_head_fp8].contains(&Some(true))
+    if [cfg.step.draft_fp8, cfg.step.draft_head.map(|h| h.fp8())].contains(&Some(true))
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
@@ -162,7 +162,7 @@ pub(super) struct Admitted {
 
 /// The options and the model of a load of several lanes, with what they keep of their prompts:
 /// [`lanes_config`] says how the lanes, the prompt tiles and the kept positions share the card.
-// TODO(rusty-bends-overhaul): the plan takes no more than the card's budget, and a worker told its
+// TODO(proof #1217): the plan takes no more than the card's budget, and a worker told its
 // parent's kept counts makes the same one.
 fn lanes_of(cfg: &EngineConfig, mut options: Options) -> Reply<(Options, Model)> {
     let sized = |options: &Options, c: &EngineConfig| -> Reply<(Options, Model)> {
@@ -193,7 +193,7 @@ fn lanes_of(cfg: &EngineConfig, mut options: Options) -> Reply<(Options, Model)>
 /// [`lanes_config`] for a model whose prompt tiles are narrower the less room there is. `plan`: the rows of
 /// a load's tiles, and its bytes. The first kept position of a lane comes before wider tiles; further ones
 /// and shelves come behind them, as a tile reads most of the experts whatever its width.
-// TODO(rusty-bends-overhaul): the tiles of a load that keeps positions are as wide as those of one that
+// TODO(proof #1217): the tiles of a load that keeps positions are as wide as those of one that
 // keeps a single position a lane.
 fn keeping(cfg: &EngineConfig, card: u64, asked: u64, plan: impl Fn(&EngineConfig) -> Reply<(u64, u64)>) -> Reply<EngineConfig> {
     let one = EngineConfig { prefix_slots: 1, direct_tall: Some(false), park: None, park_told: None, prompt_store: None, ..cfg.clone() };
@@ -208,7 +208,7 @@ fn keeping(cfg: &EngineConfig, card: u64, asked: u64, plan: impl Fn(&EngineConfi
 }
 
 /// Plans the load of `cfg` without the card, or says what Direct does not serve of it.
-// TODO(rusty-bends-overhaul): a worker told its parent's kept counts plans the same bytes.
+// TODO(proof #1217): a worker told its parent's kept counts plans the same bytes.
 pub(super) fn admit(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32>) -> Reply<Admitted> {
     admit_with_budget(cfg, h6, nic, parent, direct_hbm::limit_for(cfg)?)
 }
@@ -241,6 +241,11 @@ fn admit_with_budget(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u3
 /// The HBM a load of `cfg` reserves: the plan its worker allocates.
 pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
     Ok(admit(cfg, Path::new(""), nic, None)?.total)
+}
+
+pub(crate) fn kept_slots(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
+    let load = admit(cfg, Path::new(""), nic, None)?;
+    Ok(if load.options.lanes > 1 { load.options.keep.slots } else { load.kept.slots })
 }
 
 /// Like [`serving_bytes`], sizing offline against an explicit card HBM capacity (`card_dram_bytes`)
@@ -280,7 +285,9 @@ pub(crate) struct Server<const CAPTURE: bool = false> {
     /// The draft counts of the load.
     counts: Vec<u64>,
     /// The request, and what chooses the drafts of its steps (`None`: it makes none).
-    lane: Option<Lane<i32, Option<WidthPolicy>>>,
+    lane: Option<Lane<i32, Option<DraftBudget>>>,
+    /// Where the last request with drafts ended.
+    ended: Option<u64>,
     /// The drafts the last step checked.
     drafted: Vec<i32>,
     /// Steering start and wire mode queued for the next admission on lane 0.
@@ -320,7 +327,7 @@ impl StepRows for Readout<'_> {
 
 /// The draft counts of a request that a load of `max_ctx` positions with `counts` serves, or why it does
 /// not: the request ends with it, and the model stays.
-// TODO(rusty-bends-overhaul): an admitted prompt is non-empty, leaves room for one generated token and
+// TODO(proof #1217): an admitted prompt is non-empty, leaves room for one generated token and
 // names only rows of the embedding.
 fn served(a: &BatchLaneAdmit, max_ctx: u64, vocab: u64, counts: &[u64]) -> Reply<Vec<u64>> {
     let n = a.prompt.len();
@@ -407,7 +414,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
         self.steer_dirty = false;
         self.steer_auto_probe = probe;
         let marks = self.marks(init_dose);
-        let drafts = policy(&counts);
+        let drafts = DraftBudget::new(&counts).map(DraftBudget::looking);
         self.engine.owner.admit(0, a.prompt.len());
         let started = Instant::now();
         let (session, lease) = self.engine.card();
@@ -437,7 +444,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
         let mut lane = Lane::new(a.prompt, a.params, drafts);
         (lane.pos, lane.started, lane.reused) = (at, started, [at, from.lcp as usize]);
         self.engine.follow = lane.auxiliary.is_some();
-        self.engine.readers.begin(lane.params.insight.clone(), lane.prompt.len()).map_err(taps_failed)?;
+        self.engine.readers.begin(lane.params.insight.clone(), lane.prompt.len(), self.prompts.in_place(from.resume)).map_err(taps_failed)?;
         if let Some(ro) = self.steer_readout.as_mut() {
             ro.begin(0, lane.params.insight.clone(), wire_mode, init_dose);
         }
@@ -469,6 +476,9 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
             }
         }
         self.engine.owner.retire(0);
+        if lane.auxiliary.is_some() {
+            self.ended = Some(lane.pos as u64);
+        }
         let method = METHODS[usize::from(lane.auxiliary.is_some())];
         let mut r = lane.finish(method, eos, cancelled);
         r.park = self.prompts.park_last();
@@ -524,7 +534,14 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
         let left = lane.params.max_new.saturating_sub(made as u64);
         let room = if forced || left <= 1 { 0 } else { self.engine.drafts_at(pos) as u64 };
         match self.engine.choose(None, lane.auxiliary.as_ref(), pos, room as usize, left as usize) {
-            0 => Ok((Vec::new(), vec![self.engine.step(last, pos)?], 1)),
+            0 => {
+                let guesses = self.engine.look(lane.auxiliary.as_ref(), pos, room as usize, left as usize);
+                let (pick, drafts) = self.engine.step_beside(last, pos, guesses)?;
+                if let Some(p) = self.lane.as_mut().and_then(|l| l.auxiliary.as_mut()).filter(|_| guesses > 0) {
+                    p.guessed(made, drafts);
+                }
+                Ok((Vec::new(), vec![pick], 1))
+            }
             n => {
                 let rows = pieces::WIDTHS.into_iter().find(|&w| w > n).unwrap_or(1) as u32;
                 let (drafts, picks) = self.engine.draft_step(last, pos, n)?;
@@ -582,6 +599,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
                             st.params.reuse(),
                             &|| lease.verify().map_err(|e| e.to_string()),
                         )?;
+                        self.engine.readers.again(self.prompts.in_place(from.resume)).map_err(taps_failed)?;
                         let at = from.resume as usize;
                         (st.pos, st.reused) = (at, [at, from.lcp as usize]);
                         self.engine.owner.live.set_cached(from.resume);
@@ -635,15 +653,19 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
                 }
             }
         }
+        // (the step may have more drafts than the request takes)
+        let kept = st.params.draft_tokens.keep(&drafts).len();
         if !drafts.is_empty() && !tokens.is_empty() {
-            st.drafts.step(drafts.len(), tokens.len() - 1);
+            st.drafts.step(kept, tokens.len() - 1);
             self.engine.kept(tokens.len());
         }
         if let Some(p) = st.auxiliary.as_mut().filter(|_| !reading && !tokens.is_empty()) {
-            p.observe_acceptance(drafts.len() as u64, tokens.len() - 1);
+            p.saw(drafts.len() as u64, tokens.len() - 1, Some(self.engine.spent()));
+            p.compare(&st.generated);
         }
-        self.engine.owner.drafted(drafts.len());
+        self.engine.owner.drafted(kept);
         self.drafted = drafts;
+        self.drafted.truncate(kept);
         st.pos = at + tokens.len().max(1);
         self.engine.owner.advanced(0, st.pos, st.started.elapsed());
         let tokens = tokens.into_iter().map(|t| (0, t)).collect();
@@ -737,7 +759,11 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
     fn idle(&mut self, stop: &mut dyn FnMut() -> bool) -> Reply<()> {
         let may_save = direct_steer::prompt_may_store(self.steer_dirty);
         let (session, lease) = self.engine.card();
-        self.prompts.idle_saving(session, may_save, stop, &|| lease.verify().map_err(|e| e.to_string()))
+        self.prompts.idle_saving(session, may_save, stop, &|| lease.verify().map_err(|e| e.to_string()))?;
+        match self.ended {
+            Some(pos) => self.engine.prepare_near(pos, stop),
+            None => Ok(()),
+        }
     }
 
     fn prompt_rows(&self) -> Option<[u64; 2]> {
@@ -832,6 +858,7 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
             pictures,
             counts,
             lane: None,
+            ended: None,
             drafted: Vec::new(),
             steer_next: (SteerStart::Fixed(0.0), direct_steer::WIRE_MODE_OFF),
             steer_active: 0.0,
@@ -856,14 +883,14 @@ pub(super) fn drafter_spec_info(counts: Vec<u64>) -> Option<SpecInfo> {
         draft_k: counts,
         samples: crate::engine::inkling2::DIRECT_DRAFTING.samples,
         tree: None,
-        drafter_matrix: Some(SynDataType::Bf16),
+        drafter_matrix: Some(DataType::Bf16),
     })
 }
 
 /// Starts the worker `cfg` describes, after the parent planned the load: a configuration Direct
 /// does not serve is refused here, before the card. `nic`: the folder of its images, where that holds the
 /// readers of the step taps too.
-// TODO(rusty-bends-overhaul): a display somebody asked for is served, or the start says why it is not.
+// TODO(proof #1217): a display somebody asked for is served, or the start says why it is not.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
     crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     if let Some(store) = &cfg.prompt_store {
@@ -912,7 +939,7 @@ pub fn serve_worker() -> Reply<()> {
 
 #[test]
 fn the_worker_profile_is_its_own() {
-    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"IK2DRAFT"));
+    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"IK2DRAF2"));
     assert_eq!(PROFILE.worker_arg, "--ik2-direct-worker");
     assert!(PROFILE.environment == Environment::Routed && PROFILE.dense_conversion);
 }

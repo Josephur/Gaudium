@@ -68,7 +68,7 @@ impl Batch {
         format!("unknown --{}-direct-batch option: {flag}", self.tag)
     }
 
-    // TODO(rusty-bends-overhaul): every lane has a bit in the shared u64 lane mask.
+    // TODO(proof #1217): every lane has a bit in the shared u64 lane mask.
     pub fn parse(
         mut self,
         args: &[String],
@@ -115,7 +115,7 @@ impl Batch {
         Ok(self)
     }
 
-    // TODO(rusty-bends-overhaul): each width is positive and adding a bonus token cannot overflow u64.
+    // TODO(proof #1217): each width is positive and adding a bonus token cannot overflow u64.
     pub fn widths(value: &str) -> Reply<Vec<u64>> {
         value
             .split(',')
@@ -249,7 +249,7 @@ impl Batch {
                 return Err("stop requested during Direct batch".into());
             }
             let mut admits = Vec::new();
-            // TODO(rusty-bends-overhaul): in paired mode only an empty queue of replies admits a pair.
+            // TODO(proof #1217): in paired mode only an empty queue of replies admits a pair.
             let slots = if self.paired && !queue.replies.empty() { 0 } else { self.lanes as usize };
             for lane in 0..slots {
                 if queue.replies.vacant(lane) {
@@ -375,7 +375,7 @@ impl<'a> WorkerFeed<'a> {
         Self { queue, send, recv, cancel: Arc::default(), error: None }
     }
 
-    // TODO(rusty-bends-overhaul): the first failure stops admission and cancels all outstanding jobs.
+    // TODO(proof #1217): the first failure stops admission and cancels all outstanding jobs.
     fn fail(&mut self, error: String) {
         self.error.get_or_insert(error);
         self.cancel.store(true, Ordering::Relaxed);
@@ -407,7 +407,7 @@ impl LaneFeed for WorkerFeed<'_> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): each admitted job reserves a distinct reply slot until its Done.
+    // TODO(proof #1217): each admitted job reserves a distinct reply slot until its Done.
     fn take(&mut self) -> Option<LaneJob> {
         let Some(slot) = (0..self.queue.batch.lanes as usize).find(|&i| self.queue.replies.vacant(i)) else {
             self.fail("Direct batch worker took too many requests".into());
@@ -444,7 +444,7 @@ impl LaneFeed for WorkerFeed<'_> {
     }
 }
 
-// TODO(rusty-bends-overhaul): prompt and reserved reply together fit the lane, without wrapping.
+// TODO(proof #1217): prompt and reserved reply together fit the lane, without wrapping.
 pub(in crate::engine) fn check_room(id: &str, len: usize, n: u64, ctx: u64) -> Reply<()> {
     if (len as u64).checked_add(n).is_none_or(|end| end > ctx) {
         return Err(format!("{id}: {len} prompt tokens and {n} new exceed the context of {ctx}"));
@@ -452,7 +452,7 @@ pub(in crate::engine) fn check_room(id: &str, len: usize, n: u64, ctx: u64) -> R
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): a refused lane cannot produce a later completion. End the batch
+// TODO(proof #1217): a refused lane cannot produce a later completion. End the batch
 // before admitting another request or waiting for the refused lane.
 fn step(server: &mut dyn LaneServer, admits: Vec<BatchLaneAdmit>) -> Reply<Vec<(usize, GenReport)>> {
     let result = server.step_lanes(admits, &[], Default::default())?;
@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn text_batch_refuses_multi_card_pci_before_reading_model_or_spawning() {
         if std::env::var_os("TEST_TEXT_BATCH_MULTI_PCI_ALONE").is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
+            let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
                 .env("TEST_TEXT_BATCH_MULTI_PCI_ALONE", "1")
                 .env("GAUDIUM_CARDS", "01:00.0,02:00.0")
                 .args(["--exact", std::thread::current().name().unwrap()])

@@ -1,4 +1,7 @@
+//! Tests of the verify steps' graphs.
+
 use super::*;
+use std::collections::BTreeMap;
 
 fn qwen38_27b_spec() -> ModelSpec {
     let cfg = r#"{
@@ -260,7 +263,7 @@ fn a_width_timed_at_another_context_is_timed_again() {
 
 #[test]
 fn the_padded_rows_of_a_tap_buffer() {
-    use crate::verified::{dt_pad_bytes, dt_pad_from};
+    use crate::decisions::{dt_pad_bytes, dt_pad_from};
     // 46 rows that the routed-experts recipe ran as 64, 2048 features of two bytes
     assert_eq!(dt_pad_from(46, 64, 4096), 46 * 4096);
     assert_eq!(dt_pad_bytes(46, 64, 4096), 18 * 4096);
@@ -270,7 +273,7 @@ fn the_padded_rows_of_a_tap_buffer() {
 
 #[test]
 fn wide_steps_run_while_their_rows_times_chunks_stay_in_the_area() {
-    use crate::verified::{ds_area_chunks, ds_step_in_area, ds_verify_area};
+    use crate::decisions::{ds_area_chunks, ds_step_in_area, ds_verify_area};
     // 12 rows at the full context of 64 chunks (262144 tokens)
     let area = ds_verify_area(12, 64);
     assert_eq!(ds_area_chunks(32, area, 64), 24);
@@ -291,7 +294,7 @@ fn wide_steps_run_while_their_rows_times_chunks_stay_in_the_area() {
 
 #[test]
 fn a_step_with_a_history_leaves_one_position_of_the_context_free() {
-    use crate::verified::ds_step_room;
+    use crate::decisions::ds_step_room;
     // without lookup rows a step may end at the context's last position
     assert_eq!((ds_step_room(32, false), ds_step_room(1, false), ds_step_room(0, false)), (32, 1, 0));
     // with them the history takes one more element than the step has rows
@@ -300,7 +303,7 @@ fn a_step_with_a_history_leaves_one_position_of_the_context_free() {
 
 #[test]
 fn a_listed_step_has_an_id_for_every_row() {
-    use crate::verified::ds_width_in_step;
+    use crate::decisions::ds_width_in_step;
     // a block of 16 rows alone, and with 16 lookup rows after it
     assert!(ds_width_in_step(16, 16, 0) && !ds_width_in_step(17, 16, 0));
     assert!(ds_width_in_step(32, 16, 16) && !ds_width_in_step(33, 16, 16));
@@ -377,7 +380,7 @@ fn stats_report_conditional_acceptance_per_position() {
 
 #[test]
 fn step_chunk_eager_defers_intermediate_chunks_on_large_contexts() {
-    use crate::verified::step_chunk_eager;
+    use crate::decisions::step_chunk_eager;
     // Large context (64 chunks): only endpoints 1 and 64 are eager unless compile_all is set.
     let large: Vec<u64> = (1..=64)
         .filter(|&n| step_chunk_eager(n, 64, false, true))
@@ -401,31 +404,4 @@ fn step_chunk_eager_defers_intermediate_chunks_on_large_contexts() {
     // Out-of-range chunks are always refused.
     assert!(!step_chunk_eager(0, 64, true, true));
     assert!(!step_chunk_eager(65, 64, true, true));
-}
-
-#[test]
-fn width_policy_k137_selects_middle_width_and_observe_acceptance_preserves_cost() {
-    let mut p = WidthPolicy::new(&[1, 3, 7]);
-    // Time each width with realistic Qwen4-35B-A3B-FP8 Wave MME latencies:
-    // K=1 (~11.3 ms), K=3 (~12.6 ms), K=7 (~17.0 ms), ~55% per-position acceptance.
-    for _ in 0..WidthPolicy::MIN_TIMED {
-        p.observe(7, 1, 17.0);
-        p.observe(3, 1, 12.6);
-        p.observe(1, 1, 11.3);
-    }
-    // Multi-lane acceptance observations must never corrupt measured solo step costs.
-    for step in 0..20 {
-        let acc = if step % 2 == 0 { 2 } else { 1 };
-        p.observe_acceptance(3, acc);
-    }
-    // At ~55% acceptance, K=3 (~1.95 tok / 12.6 ms = 0.155 tok/ms) beats both
-    // K=1 (~1.55 / 11.3 = 0.137) and K=7 (~2.15 / 17.0 = 0.126).
-    assert_eq!(p.choose(8), 3, "mid-acceptance should pick K=3 instead of clamping to K=1");
-    // If observe_acceptance had written 0.0 ms into cost, K=3's timed cost would have dropped.
-    let cost = p.into_cost();
-    assert!(
-        cost.measured["chain3"].0 >= 12.0,
-        "observe_acceptance must not overwrite solo latency with 0.0: {:?}",
-        cost.measured
-    );
 }

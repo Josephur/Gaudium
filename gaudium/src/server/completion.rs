@@ -8,7 +8,7 @@
 //! (`super::run_prompt`); only the prompt and the reply's shape differ.
 
 use crate::json::JsonValue;
-use crate::verified::prompt_token_ok;
+use crate::decisions::prompt_token_ok;
 
 /// The prompt of a completion request, as the client gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +56,7 @@ const APPLIED: &[&str] = &[
     "coupled",
     "draft_trunc",
     "gaudium_method",
+    super::draft_tokens::FIELD,
     super::fusion::ENABLE_FIELD,
     super::fusion::CATEGORY_FIELD,
     "gaudium_return_tokens",
@@ -117,7 +118,7 @@ pub(super) fn parse(body: &JsonValue, native: bool) -> Result<CompletionRequest,
 
 /// A text prompt's ids behind the model's begin token: models that name one were trained with it
 /// ahead of every text and write noise without it. A text that already starts with it keeps one.
-// TODO(rusty-bends-overhaul): the ids start with `begin` exactly once more than the text's rest does,
+// TODO(proof #1217): the ids start with `begin` exactly once more than the text's rest does,
 // and the text's own ids follow unchanged.
 pub(super) fn begun(begin: Option<i32>, mut ids: Vec<i32>) -> Vec<i32> {
     if let Some(b) = begin.filter(|b| ids.first() != Some(b)) {

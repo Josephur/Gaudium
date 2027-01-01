@@ -73,7 +73,7 @@ directory from `GAUDI_CARDLOCK_DIR`, else from the live directory it is given, e
 
 **P6. The server yields, the queue never takes.** Nothing is ever taken from a holder. The
 server gives the card back by its own rules, which are a verified state machine
-(`gaudium/verified/card_share.bend`):
+(`gaudium/decisions/src/card_share.rs`):
 
 - never while a request runs or a model loads;
 - with a job waiting, after `--idle-yield` seconds without a request; once the oldest waiting job
@@ -119,7 +119,42 @@ Every call gets `GAUDI_CARDLOCK_DIR`, the state directory the server reads.
 | Join | `<tool> lock --owner O --lease M --note TEXT [--priority \| --express]` with `GAUDI_CARD_BEAT=1` (the grant is the first heartbeat) and, in the user lane, `GAUDI_CARD_YIELDS=1` (this holder gives the card back by itself) | Blocks until granted (exit 0) and writes the holder record with the caller's parent PID, which is the server. Exit 9: the card is STUCK. Other non-zero: refused. TERM leaves the queue; from the moment the holder record is written TERM is ignored and the exit is 0. |
 | Renew | `<tool> renew --owner O --lease M` with `GAUDI_CARD_BEAT=1` | Extends the lease and writes the heartbeat, every 30 s while the server holds the lock. |
 | Leave | `<tool> unlock --owner O` | Releases; called only after P2 holds. A failed `unlock` with the server still listed as the holder keeps the lock, and the release is tried again. |
-| Look | `holder`, `queue/*`, `order`, `acct` | `key=value` lines: owner, pid, lane, note, `since`, `lease_until`, `enqueued`, `lease`, `stuck`, `yields`; `acct` has one line per past hold. Read-only; used for the waiting position and estimate, for "a job is waiting", and to see whether this server is the listed holder. |
+| Look | `holder`, `queue/*`, `order`, `acct` | `key=value` lines: owner, pid, lane, note, `since`, `lease_until`, `enqueued`, `lease`, `stuck`, `yields`; `acct` has one line per past hold. Read-only; used for the waiting position and estimate, for "a job is waiting", and to see whether this server is the listed holder. Which ticket files count: below. |
+
+A waiter makes its ticket file before it writes it, a long ticket in more than one piece, and writes it again in place
+if it was dropped. The note and the group are free text and may have several lines, some of which can look like fields.
+The server supports the tickets that the queue tool has written since its first version:
+
+- **Lines, in this order:** `owner`, `note`, `where`, `pidns` (newer tools), `pid`, `lease`, `lane`, `enqueued`, `group`
+  (not in the oldest tools). From version 2 on `wpid`, `wpid_start` and `hb` follow.
+- **File name:** `<enqueued>.<waiter>.<number>`, with `0.` before that in the express lane and `0.0.` in the user lane,
+  and `0.<enqueued>.<waiter>.r<number>` for an express ticket that is back in its line. An express ticket parked behind
+  another has that one's name and `.x<waiter>`. A file with any other name is not a ticket.
+
+When a ticket counts:
+
+- **Version 2 or later:** once its `wpid` line, the waiter's own process number, is written whole with the number in the
+  file's name. Everything is read from above that line.
+- **An older tool** has no such line: once `where` to `enqueued` are written with the time in the file's name. A parked
+  one counts as it is, because that tool only renames a ticket it has written.
+
+`where` to `group` are read only where they stand directly behind each other, so loose lines in a note or a group are
+never taken for them. The format has no escapes: a whole copy of these lines, with the same time where the file's name
+has one, can't be told from the ticket's own. Such a ticket counts as a waiter. What the copies say differently is not
+known: without a process number it is no ticket of this server, without a time it counts as just queued. It then gets
+the card after `--idle-yield` like any other, but not earlier for having waited. The server writes a fixed one-line
+note. If its inherited group contains a complete copy with a different process number, the server cannot tell which
+ticket is its own and reports its queue position as unknown.
+
+A whole file is also the beginning of a longer one whose note goes on with the same lines. From version 2 on this is
+excluded because the note and the group are given before the waiter has its process number. A caller that puts that
+number into its note on purpose, or with an older tool a copy with its own time to the second, can have its ticket
+counted while the file is still being written.
+
+The server asks for the tool's version once, at its start. Restart it when the tool changes, once the old waiters have
+left the queue. A server that still takes the tool for an older one reads the new tickets by the older rule. After a
+restart under version 2, waiters of the older tool that are still in the queue do not count, because their tickets can't
+be told from unfinished ones. They keep their place and get the card when it is released for another reason.
 
 A lock the queue no longer lists as the server's (broken from outside, seen after a failed
 renewal or just before a load) is lost: the engine is released as soon as no request runs, and
@@ -158,8 +193,8 @@ started to load on goes back at once.
 
 ## 6. What is verified and what is not
 
-The server's membership state machine and its idle rules are Bend functions with laws
-(`gaudium/verified/card_share.bend`): it opens the device only after a grant, leaves the queue
+The server's membership state machine and its idle rules are decision functions
+(`gaudium/decisions/src/card_share.rs`): it opens the device only after a grant, leaves the queue
 only after a confirmed release, never releases mid-request or mid-load, yields only to a waiter,
 an explicit park or the long idle limit, lets `hold` win over idle rules, and leaves the queue
 when nobody needs the card. The queue tool is a shell program with its own tests; the control
@@ -218,6 +253,15 @@ if a wrapper drops all environment variables or sets `GAUDI_LIVE=0`. A distinct 
 `GAUDI_LIVE_DIR` receives a second copy unless disabled. Explicit reporters, off-card cache builds
 and tests retain their own destinations. Only install the link where jobs consent to sharing
 model names, progress and resource use. The link never supplies a card owner or a lock grant.
+
+`phase` is the state of the moment a record was written, and a dashboard may look only every few
+seconds. A short reply can start and end between two looks. `published` therefore names every phase
+this process has put into the live directory, with the `ts`, `request_seq` and `gen_tokens` of its
+newest record. A job that must show that its engine generated accepts a `decode` entry from a fresh
+record of the same PID, written after the job started and with at least one generated token
+(`tools/bench/live_phases.py`). It takes one more look after the last reply, before it stops the
+engine. `published` is the history of the first destination, the machine's directory if there is one.
+The copy in `GAUDI_LIVE_DIR` holds the same record, so it says nothing about writes of the copy.
 
 For overlapping lanes, `lane_session: true` marks aggregate generation and decode rates since
 the first admission. Each lane's first token counts in generation and is excluded from decode.

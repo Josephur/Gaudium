@@ -1,4 +1,4 @@
-"""The Cargo features of the ordinary release, for the crates of a native build."""
+"""Cargo feature resolution for the crates of a native OpenRattle build."""
 
 import identity
 
@@ -15,11 +15,14 @@ def read_manifest(path):
         return tomllib.load(manifest)
 
 
-def resolve(engine):
-    """Return {package: features} as Cargo enables them for `--features release`.
+def resolve(engine, selected=(RELEASE,), root=ROOT, tests=False):
+    """Return {package: features} as Cargo enables them for `selected` features of the package `root`.
 
+    `engine` is the folder of that package. `tests` adds the features that its dev-dependencies ask for.
     A feature the native build cannot take is refused by name, never left out.
     """
+    selected = tuple(selected)
+    scope = " of the release" if selected == (RELEASE,) else ""
     packages, enabled = {}, {}
 
     def load(name, folder):
@@ -34,7 +37,7 @@ def resolve(engine):
     def enable(name, feature, listed):
         def refuse(why):
             raise identity.IdentityError(
-                f"the native build cannot take the feature {listed} of the release: {why}")
+                f"the native build cannot take the feature {listed}{scope}: {why}")
 
         table = packages[name].get("features", {})
         if feature not in table:
@@ -53,7 +56,7 @@ def resolve(engine):
             elif not package.endswith("?"):
                 refuse(f"it needs the package {package}")
 
-    load(ROOT, engine)
+    load(root, engine)
     for name, manifest in packages.items():
         if "default" in manifest.get("features", {}):
             enable(name, "default", "default")
@@ -61,5 +64,11 @@ def resolve(engine):
             if dependency in packages:
                 for feature in about.get("features", ()):
                     enable(dependency, feature, f"{dependency}/{feature}")
-    enable(ROOT, RELEASE, RELEASE)
+    for dependency, about in packages[root].get("dev-dependencies", {}).items() if tests else ():
+        if dependency not in packages:
+            raise identity.IdentityError(f"the tests of {root} need the package {dependency}")
+        for feature in about.get("features", ()):
+            enable(dependency, feature, f"{dependency}/{feature}")
+    for feature in selected:
+        enable(root, feature, feature)
     return {name: sorted(features) for name, features in enabled.items()}

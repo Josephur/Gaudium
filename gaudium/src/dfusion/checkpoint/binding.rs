@@ -1,6 +1,8 @@
+//! What a DFusion checkpoint belongs to: the target, its tokenizer and the drafter, by digest and in words.
+
 use super::wire::{Reader, Writer};
 use crate::dfusion::{curriculum::LabelCheck, model::Backend};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
@@ -28,7 +30,7 @@ impl Needs {
         [&self.weights, &self.keys, &self.drafter]
     }
 
-    // TODO(rusty-bends-overhaul): what is written is at most MAX_BYTES and is read back unchanged.
+    // TODO(proof #1217): what is written is at most MAX_BYTES and is read back unchanged.
     pub(super) fn writable(&self) -> bool {
         self.fields().iter().all(|s| s.len() <= Self::LONGEST)
     }
@@ -76,7 +78,7 @@ pub(crate) struct Binding {
     pub needs: Option<Needs>,
 }
 impl Binding {
-    // TODO(rusty-bends-overhaul): the digest alone decides which load a file fits, never its words.
+    // TODO(proof #1217): the digest alone decides which load a file fits, never its words.
     pub(crate) fn fits(&self, load: &Self) -> bool {
         (self.kind, self.vocab, self.digest) == (load.kind, load.vocab, load.digest)
     }
@@ -129,8 +131,19 @@ pub(in crate::dfusion) fn tokenizer_files(dir: &Path) -> std::io::Result<Vec<Str
 // A portable, bounded identity check. Read configs and tokenizer in full, the
 // shard manifest and representative ranges of every shard. Not an integrity
 // proof for the model files themselves. Moving a model leaves its ID intact.
+/// The file in `dir` that describes the checkpoint (`config.json`, else `params.json` for
+/// NemoChonk checkpoints). Checkpoints with a `config.json` always hash `"config.json"` so their
+/// existing fingerprints stay unchanged.
+fn config_file(dir: &Path) -> &'static str {
+    if dir.join("config.json").is_file() || !dir.join("params.json").is_file() {
+        "config.json"
+    } else {
+        "params.json"
+    }
+}
+
 pub(in crate::dfusion) fn fingerprint(dir: &Path, h: &mut Sha256, target: bool) -> std::io::Result<()> {
-    let mut files = vec!["config.json".to_owned()];
+    let mut files = vec![config_file(dir).to_owned()];
     if target {
         files.extend(tokenizer_files(dir)?);
     }

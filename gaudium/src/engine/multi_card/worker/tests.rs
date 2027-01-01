@@ -1,3 +1,5 @@
+//! Tests of the cluster and its workers over real sockets, without a card.
+
 use super::*;
 use super::super::lane_spread::LaneSpread;
 use super::super::pci::parse_pci_list;
@@ -594,6 +596,8 @@ fn lane_notes_and_card_counts_cross_the_socket() {
         LaneNote::End(Outcome::Done),
         LaneNote::End(Outcome::Cancelled),
         LaneNote::End(Outcome::Error),
+        LaneNote::ExportStart,
+        LaneNote::ExportEnd,
     ];
     for note in notes {
         let (mut buf, cmd) = (Vec::new(), WorkerCmd::LaneNote { lane: 3, note });

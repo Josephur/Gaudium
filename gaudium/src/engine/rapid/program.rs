@@ -1,3 +1,5 @@
+//! A candidate program in place of the served one, and the record of what ran.
+//!
 //! Per-round executable selection. The normal binder still owns addresses,
 //! reuse edges, launch contracts, H6 verification and command pages.
 use super::group::{self, Kind};
@@ -5,6 +7,7 @@ use super::plan::{self, Kernel, Trial, Weights, Work};
 use super::*;
 use crate::engine::nemochonk::cards::prefill_cache::PrefillDagOrder;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -182,6 +185,11 @@ pub(crate) fn issue(mut nodes: Vec<Node>) -> Result<Vec<Node>, String> {
 
 type Images = BTreeMap<(String, [u8; 48]), Arc<[u8]>>;
 
+/// Real host-RAM ceilings for cached replacement ELFs and parsed external order tables.
+/// Eviction keeps long-running live sessions bounded without imposing any candidate count cap.
+const HOST_IMAGE_BUDGET: usize = 32 << 20;
+const HOST_SCHEDULE_BUDGET: usize = 32 << 20;
+
 fn spec(k: &Kernel) -> Option<KernelSpec<'static>> {
     if let Some(d) = DEFS.iter().find(|d| d.file == k.file) {
         return Some(KernelSpec {
@@ -202,33 +210,55 @@ fn spec(k: &Kernel) -> Option<KernelSpec<'static>> {
 #[derive(Default)]
 pub(super) struct Pool {
     images: Images,
-    schedules: BTreeMap<String, Arc<plan::Orders>>,
+    image_order: VecDeque<(String, [u8; 48])>,
+    image_paths: BTreeMap<(String, [u8; 48]), PathBuf>,
+    image_bytes: usize,
+    schedules: BTreeMap<String, (Arc<plan::Orders>, usize)>,
+    schedule_order: VecDeque<String>,
     schedule_bytes: usize,
-    staged: BTreeMap<(String, [u8; 48]), Code>,
+    staged: BTreeMap<(String, [u8; 48]), StagedKernel>,
     /// What this stage opened with, before the first candidate changed it.
     engine: Option<group::Resolved<(StageOrder, PrefillDagOrder)>>,
 }
 
 impl Pool {
-    // TODO(rusty-bends-overhaul): orders are immutable, content-addressed and subject to one total host budget.
+    pub(super) fn host_bytes(&self) -> usize {
+        self.image_bytes.saturating_add(self.schedule_bytes)
+    }
+
+    pub(super) fn has_staged(&self, k: &Kernel) -> bool {
+        self.staged.contains_key(&(k.file.clone(), k.pin))
+    }
+
+    // TODO(proof #1217): orders are immutable, content-addressed and bounded by HOST_SCHEDULE_BUDGET via LRU eviction.
     pub(super) fn load_orders(&mut self, dir: &Path, hash: &str) -> Result<(), String> {
+        self.load_order_file(&dir.join(format!("{hash}.order")), hash)
+    }
+
+    pub(super) fn load_order_file(&mut self, path: &Path, hash: &str) -> Result<(), String> {
         if self.schedules.contains_key(hash) {
             return Ok(());
         }
-        let raw = super::text(&dir.join(format!("{hash}.order")), 4 << 20)?;
+        let raw = super::text(path, 4 << 20)?;
         if hex(&g2cf_proto::crypto::sha384(raw.as_bytes())) != hash {
             return Err("schedule pin mismatch".into());
         }
-        let size = self
-            .schedule_bytes
-            .checked_add(raw.len())
-            .ok_or("schedule size overflow")?;
-        if size > 32 << 20 {
-            return Err("session exceeds 32 MiB of external orders".into());
+        let len = raw.len();
+        let parsed = Arc::new(plan::orders(&raw)?);
+        while self.schedule_bytes.saturating_add(len) > HOST_SCHEDULE_BUDGET {
+            let Some(old) = self.schedule_order.pop_front() else {
+                break;
+            };
+            if let Some((_, bytes)) = self.schedules.remove(&old) {
+                self.schedule_bytes = self.schedule_bytes.saturating_sub(bytes);
+            }
         }
-        self.schedules
-            .insert(hash.into(), Arc::new(plan::orders(&raw)?));
-        self.schedule_bytes = size;
+        if self.schedule_bytes.saturating_add(len) > HOST_SCHEDULE_BUDGET {
+            return Err("schedule exceeds 32 MiB host budget".into());
+        }
+        self.schedules.insert(hash.into(), (parsed, len));
+        self.schedule_order.push_back(hash.into());
+        self.schedule_bytes += len;
         Ok(())
     }
 
@@ -236,31 +266,27 @@ impl Pool {
     /// windows: the others cannot occur in a replay of the windows.
     pub(super) fn coverage(&self, trial: &Trial, inside: Option<&BTreeSet<String>>) -> usize {
         trial.orders.as_ref().map_or(0, |hash| {
-            self.schedules[hash]
-                .keys()
-                .filter(|graph| inside.map_or(true, |met| met.contains(*graph)))
-                .count()
+            self.schedules.get(hash).map_or(0, |(map, _)| {
+                map.keys()
+                    .filter(|graph| inside.map_or(true, |met| met.contains(*graph)))
+                    .count()
+            })
         })
     }
 
-    // TODO(rusty-bends-overhaul): only a bounded, independently pinned text with the original argument contract can enter the pool.
+    // TODO(proof #1217): only a bounded, independently pinned text with the original argument contract can enter the pool, bounded in host RAM by HOST_IMAGE_BUDGET.
     pub(super) fn check(&mut self, dir: &Path, k: &Kernel) -> Result<(), String> {
+        self.check_file(&dir.join(format!("{}.o", hex(&k.pin))), k)
+    }
+
+    pub(super) fn check_file(&mut self, path: &Path, k: &Kernel) -> Result<(), String> {
         let key = (k.file.clone(), k.pin);
         if self.images.contains_key(&key) {
             return Ok(());
         }
-        if self.images.len() >= plan::MAX_VARIANTS {
-            return Err("kernel pool full. End the session and start a new one".into());
-        }
-        let path = dir.join(format!("{}.o", hex(&k.pin)));
-        let raw = super::read_limit(&path, 2 << 20)?;
+        let raw = super::read_limit(path, 2 << 20)?;
         let text = Object::elf(&raw, ".text").map_err(|e| e.to_string())?;
-        if text.text().is_empty() || text.text().len() >= 65536 {
-            return Err(format!(
-                "{} text must be nonempty and smaller than 64 KiB",
-                k.file
-            ));
-        }
+        check_text_size(&k.file, text.text().len())?;
         if !text
             .stale_addresses()
             .map_err(|e| e.to_string())?
@@ -283,21 +309,58 @@ impl Pool {
                 .authenticate(text)
                 .map_err(|e| format!("{} authentication failed: {e}", k.file))?;
         }
-        self.images.insert(key, raw.into());
+        let len = raw.len();
+        while self.image_bytes.saturating_add(len) > HOST_IMAGE_BUDGET {
+            let Some(old) = self.image_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.images.remove(&old) {
+                self.image_bytes = self.image_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.image_paths.insert(key.clone(), path.to_path_buf());
+        self.images.insert(key.clone(), raw.into());
+        self.image_order.push_back(key);
+        self.image_bytes += len;
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a new pin gets its own SDK-verified code window, with no live program or DMA to replace.
-    fn stage(&mut self, live: &mut LiveCardSession, k: &Kernel) -> Result<Code, String> {
+    fn elf(&mut self, k: &Kernel) -> Result<Arc<[u8]>, String> {
         let key = (k.file.clone(), k.pin);
-        if let Some(code) = self.staged.get(&key) {
-            return Ok(code.clone());
+        if let Some(elf) = self.images.get(&key) {
+            return Ok(elf.clone());
         }
-        let elf = self
-            .images
+        let path = self
+            .image_paths
             .get(&key)
             .ok_or("unchecked TPC variant")?
             .clone();
+        self.check_file(&path, k)?;
+        self.images
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| "unchecked TPC variant".into())
+    }
+
+    // TODO(proof #1217): a new pin gets its own SDK-verified code window only when real free command pages preserve `control_cmd_pages` safety headroom.
+    fn stage(
+        &mut self,
+        live: &mut LiveCardSession,
+        k: &Kernel,
+        control_cmd_pages: usize,
+    ) -> Result<Code, String> {
+        let key = (k.file.clone(), k.pin);
+        let elf = self.elf(k)?;
+        if let Some(&handle) = self.staged.get(&key) {
+            return Ok(Code {
+                elf,
+                handle,
+                pin: k.pin,
+            });
+        }
+        if plan::code_slots_left(live.session.total_command_pages(), control_cmd_pages) == 0 {
+            return Err("code-budget-full: card kernel code pool reached its safety headroom; drain and reload".into());
+        }
         let text = Object::elf(&elf, ".text").map_err(|e| e.to_string())?;
         let contract = spec(k).ok_or("kernel was absent in the control")?;
         let auth = contract.authenticate(text).map_err(|e| e.to_string())?;
@@ -305,20 +368,28 @@ impl Pool {
             .session
             .stage_kernel(&auth)
             .map_err(|e| e.to_string())?;
-        let code = Code {
+        self.staged.insert(key, handle);
+        Ok(Code {
             elf,
             handle,
             pin: k.pin,
-        };
-        self.staged.insert(key, code.clone());
-        Ok(code)
+        })
     }
 
-    // TODO(rusty-bends-overhaul): no old prepared command or outstanding SRAM user survives a change of launch target or graph.
+    // TODO(proof #1217): no old prepared command or outstanding SRAM user survives a change of launch target or graph.
     pub(super) fn select(
         &mut self,
         b: &mut DirectStageBackend,
         trial: &Trial,
+    ) -> Result<(), String> {
+        self.select_with_budget(b, trial, 0)
+    }
+
+    pub(super) fn select_with_budget(
+        &mut self,
+        b: &mut DirectStageBackend,
+        trial: &Trial,
+        control_cmd_pages: usize,
     ) -> Result<(), String> {
         let mut guard = b.shared.lock().map_err(|_| "stage session poisoned")?;
         let live = guard.as_mut().ok_or("stage session closed")?;
@@ -352,7 +423,7 @@ impl Pool {
         // is the union of actual binds, checked before taking warm samples.
         for k in &trial.kernels {
             if spec(k).is_some() {
-                code.insert(k.file.clone(), self.stage(live, k)?);
+                code.insert(k.file.clone(), self.stage(live, k, control_cmd_pages)?);
             }
         }
         let engine = *self.engine.get_or_insert(group::Resolved {
@@ -367,15 +438,34 @@ impl Pool {
         );
         (b.stage_order, b.prefill_options.dag_order) = program.orders;
         b.prefill_chain = program.chain;
+        let orders = match &trial.orders {
+            Some(key) => Some(
+                self.schedules
+                    .get(key)
+                    .ok_or("missing external schedule in pool")?
+                    .0
+                    .clone(),
+            ),
+            None => None,
+        };
         ACTIVE.set(Binding {
             weights: trial.weights,
             capture: false,
-            orders: trial.orders.as_ref().map(|key| self.schedules[key].clone()),
+            orders,
             code,
             trace: Trace::default(),
         });
         Ok(())
     }
+}
+
+pub(super) fn code_pool_pages(b: &DirectStageBackend) -> Result<(usize, usize), String> {
+    let guard = b.shared.lock().map_err(|_| "stage session poisoned")?;
+    let live = guard.as_ref().ok_or("stage session closed")?;
+    Ok((
+        live.session.free_command_pages(),
+        live.session.total_command_pages(),
+    ))
 }
 
 pub(super) fn stats(b: &DirectStageBackend) -> [ProgramCacheStats; 5] {
@@ -386,4 +476,40 @@ pub(super) fn stats(b: &DirectStageBackend) -> [ProgramCacheStats; 5] {
         b.mtp_cache.stats(),
         b.decode_packed_cache.stats(),
     ]
+}
+
+// TODO(proof #1217): accepts nonempty `.text` strictly below 65,536 bytes (64 KiB) and reports exact size and overage otherwise.
+fn check_text_size(file: &str, text_len: usize) -> Result<(), String> {
+    if text_len == 0 {
+        return Err(format!("{file} .text section is empty"));
+    }
+    if text_len > 65536 {
+        return Err(format!(
+            "{file} .text is {text_len} bytes ({} bytes over the 64 KiB / 65536 B limit; must be < 65536 B)",
+            text_len - 65536
+        ));
+    }
+    if text_len == 65536 {
+        return Err(format!(
+            "{file} .text is 65536 bytes (at the 64 KiB / 65536 B cap; must be strictly < 65536 B, trim at least 32 B)"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod text_size_tests {
+    use super::check_text_size;
+
+    #[test]
+    fn text_size_check_reports_exact_bytes_and_overage() {
+        assert_eq!(check_text_size("k.o", 64), Ok(()));
+        assert_eq!(check_text_size("k.o", 65504), Ok(()));
+        let empty = check_text_size("k.o", 0).unwrap_err();
+        assert!(empty.contains("empty"), "{empty}");
+        let exact_cap = check_text_size("k.o", 65536).unwrap_err();
+        assert!(exact_cap.contains("65536 bytes") && exact_cap.contains("trim at least 32 B"), "{exact_cap}");
+        let over = check_text_size("k.o", 66432).unwrap_err();
+        assert!(over.contains("66432 bytes") && over.contains("896 bytes over"), "{over}");
+    }
 }

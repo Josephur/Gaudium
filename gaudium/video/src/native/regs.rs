@@ -24,7 +24,7 @@ impl Regs {
     }
 
     /// Sets a field. A value that does not fit is remembered and refused by [`Regs::words`].
-    // TODO(rusty-bends-overhaul): a field never changes a bit outside its own range, and an image
+    // TODO(proof #1217): a field never changes a bit outside its own range, and an image
     // with a value that did not fit is never sent.
     pub fn set(&mut self, f: Field, v: u32) {
         let mask = if f.2 >= 32 { u32::MAX } else { (1 << f.2) - 1 };

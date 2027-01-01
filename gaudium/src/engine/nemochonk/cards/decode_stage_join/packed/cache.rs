@@ -18,7 +18,7 @@ pub(crate) const DEFAULT_PACKED_MAX_COMMAND_PAGES: usize = 8_192;
 
 /// Four time-ordered verify groups can exceed the two-group allowance.
 /// Trade one scalar-cache share for packed pages on wider loads.
-// TODO(rusty-bends-overhaul): the two trunk shares sum to 16,384 pages and reserve no memory.
+// TODO(proof #1217): the two trunk shares sum to 16,384 pages and reserve no memory.
 pub(crate) fn trunk_page_shares(lanes: usize) -> (usize, usize) {
     let share = DEFAULT_PACKED_MAX_COMMAND_PAGES;
     let extra = if lanes > 2 * super::PACKED_MAX_LANES { share / 2 } else { 0 };
@@ -29,7 +29,7 @@ pub(crate) fn trunk_page_shares(lanes: usize) -> (usize, usize) {
 ///
 /// Enforces BOTH an entry-count ceiling (`capacity`) AND a total SCAL command-page ceiling
 /// (`max_command_pages`), failing closed if eviction is attempted while `!flight.is_idle()`.
-// TODO(rusty-bends-overhaul): `used_command_pages` equals the exact sum of `entry.command_pages`
+// TODO(proof #1217): `used_command_pages` equals the exact sum of `entry.command_pages`
 // over resident entries; every evicted/released program frees all of its `PreparedDag`s on
 // `DagSession` exactly once; no pinned entry is ever evicted.
 pub(crate) struct DecodePackedCache {
@@ -149,6 +149,28 @@ impl DecodePackedCache {
         self.inner.make_room_if_idle(
             flight,
             &[],
+            ctx,
+            has_room,
+            |c, old| {
+                *used = used.saturating_sub(old.command_pages);
+                release_one(c, old);
+            },
+        )
+    }
+
+    pub(crate) fn make_room_matching_if_idle<C>(
+        &mut self,
+        flight: &SramFlightGuard,
+        matches: impl Fn(&CachedPackedWritingProgram) -> bool,
+        ctx: &mut C,
+        has_room: impl Fn(&C) -> bool,
+        mut release_one: impl FnMut(&mut C, CachedPackedWritingProgram),
+    ) -> Result<bool, String> {
+        let used = &mut self.used_command_pages;
+        self.inner.make_room_matching_if_idle(
+            flight,
+            &[],
+            |_, v| matches(v),
             ctx,
             has_room,
             |c, old| {

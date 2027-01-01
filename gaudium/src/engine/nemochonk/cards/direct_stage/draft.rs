@@ -18,7 +18,7 @@ pub struct MtpDraftBatchSlice<'a> {
     pub sample: Option<DraftSampleSpec>,
 }
 
-// TODO(rusty-bends-overhaul): grouping by depth and head permutes the request indices once.
+// TODO(proof #1217): grouping by depth and head permutes the request indices once.
 // A group's programs never mix head layouts and the caller scatters outputs by original index.
 fn draft_groups(
     modes: impl Iterator<Item = (usize, MtpDraftHeadMode)>,
@@ -43,7 +43,7 @@ fn interleaved_heads_preserve_every_request_index() {
 }
 
 impl DirectStageBackend {
-    // TODO(rusty-bends-overhaul): guard the full unpack range even when a single packed head shares the program with experts.
+    // TODO(proof #1217): guard the full unpack range even when a single packed head shares the program with experts.
     fn mtp_sram_bytes(&self) -> u64 {
         self.arena
             .packed
@@ -145,7 +145,7 @@ impl DirectStageBackend {
 
     /// The hidden rows of `rows` that MTP has not consumed after `primed` of them. The last row
     /// always stays: a checkpoint keeps it, since the next token after it may change.
-    // TODO(rusty-bends-overhaul): returns `max(rows - primed, 1)` rows that end at row `rows`.
+    // TODO(proof #1217): returns `max(rows - primed, 1)` rows that end at row `rows`.
     pub(super) fn unprimed_tail(&mut self, hidden: Span, rows: u32, primed: u32) -> Result<Vec<u16>, String> {
         let (first, keep) = unprimed_rows(rows, primed)?;
         let row_b = self.spec.dim as u64 * 2;
@@ -158,7 +158,7 @@ impl DirectStageBackend {
     /// Primes `prime_tokens` from host-resident `prime_h_bf16` (must run inside `with_step_memory`)
     /// using cached `PrimeBatch` (`16, 4, ...`) and prewarmed `Prime(1..=3)` entries so short
     /// canonical prompt tiles (`<= 16` rows) pay zero one-off MTP compiles.
-    // TODO(rusty-bends-overhaul): advances `lane_states[lane].mtp_pos` to `base_pos + prime_tokens.len()`
+    // TODO(proof #1217): advances `lane_states[lane].mtp_pos` to `base_pos + prime_tokens.len()`
     // with `prime_h_bf16.len() == prime_tokens.len() * dim`, matching `prime_mtp_from_hbm`.
     pub(super) fn prime_mtp_from_host(
         &mut self,
@@ -256,7 +256,7 @@ impl DirectStageBackend {
 
     /// Primes `prime_tokens` into the MTP slots right before `end_pos` and drafts nothing. Their
     /// hidden rows are the ones the lane's checkpoint brought back.
-    // TODO(rusty-bends-overhaul): writes exactly the slots `end_pos - prime_tokens.len() .. end_pos`,
+    // TODO(proof #1217): writes exactly the slots `end_pos - prime_tokens.len() .. end_pos`,
     // each from the hidden row of its own position.
     fn prime_mtp_before(&mut self, lane: usize, prime_tokens: &[i32], end_pos: u64) -> Result<(), String> {
         if self.arena.mtp.is_none() || prime_tokens.is_empty() {
@@ -401,7 +401,7 @@ impl DirectStageBackend {
     /// Preserves bit-exact MTP KV/indexer caches, `recent_tiles`, and `shortlist_tracker` state
     /// while eliminating both the `2.75+ GiB` host hidden-state round-trip and the 3.3–8.2 s
     /// first-step decode prime stall on 128K–326K prompts.
-    // TODO(rusty-bends-overhaul): `s_h_all[0..n_prime]` and `work_base` are strictly disjoint,
+    // TODO(proof #1217): `s_h_all[0..n_prime]` and `work_base` are strictly disjoint,
     // `base_pos + n_prime <= max_ctx`, and `lane_states[lane].mtp_pos` advances in lockstep with
     // the scheduler's `active.mtp_primed_until`.
     #[allow(clippy::too_many_arguments)]
@@ -470,7 +470,7 @@ impl DirectStageBackend {
                     .map_err(|e| format!("prime_mtp_from_hbm s_h_all subspan: {e}"))?;
 
                 // The last tile can have one fewer shifted token than real rows.
-                // TODO(rusty-bends-overhaul): the padded key cannot read beyond the normalized physical tile.
+                // TODO(proof #1217): the padded key cannot read beyond the normalized physical tile.
                 let tile = u32::try_from(s_h_all.bytes() / row_dim_bytes).map_err(|_| "MTP tile width overflow")?;
                 let masked = cache_canonical
                     && self.prefill_options.mask_tail
@@ -645,7 +645,7 @@ impl DirectStageBackend {
 
     /// Primes the front of `prime_tokens` until at most [`MTP_CACHE_MAX_DEPTH`] are left, which one
     /// cached `Prime` program takes. Returns how many tokens are in.
-    // TODO(rusty-bends-overhaul): the result r has r <= len and len - r <= MTP_CACHE_MAX_DEPTH, and
+    // TODO(proof #1217): the result r has r <= len and len - r <= MTP_CACHE_MAX_DEPTH, and
     // exactly the slots `base_pos .. base_pos + r` were written.
     fn prime_mtp_to_short_rest(
         &mut self,
@@ -944,7 +944,7 @@ impl DirectStageBackend {
         let mut all_logits = Vec::new();
         let mut done = 0u32;
 
-        // TODO(rusty-bends-overhaul): repeated binding is confined to the three pure single-layer prime builders.
+        // TODO(proof #1217): repeated binding is confined to the three pure single-layer prime builders.
         let prime_only = !compute_logits && mp.layers.len() == 1;
         let max_sub = if self.mtp_v2_plans.is_empty() { MTP_MAX_SUB_ROWS } else { 16 };
         while done < total_rows {
@@ -1648,7 +1648,7 @@ impl DirectStageBackend {
     }
 
     /// The on-chip memory the drafter's experts write.
-    // TODO(rusty-bends-overhaul): both weight banks of the loaded format lie inside the range.
+    // TODO(proof #1217): both weight banks of the loaded format lie inside the range.
     fn mtp_sram_range(&self) -> Result<SramRange, String> {
         if self.mtp_v2_plans.is_empty() {
             SramRange::new("mtp_sram_b", 0, 2 * SRAM_BANK_BUDGET_BYTES)
@@ -1734,7 +1734,7 @@ impl DirectStageBackend {
     ///
     /// Preserves 100% per-lane isolation and bit-exact greedy + coupled Gumbel-max equivalence
     /// with single-lane [`Self::draft_with_mtp`].
-    // TODO(rusty-bends-overhaul): prove draft_batch_with_mtp validates every lane index < arena.lanes
+    // TODO(proof #1217): prove draft_batch_with_mtp validates every lane index < arena.lanes
     // and strictly distinct within each packed batch, drains pending_mtp_h identically to single-lane
     // draft_with_mtp, and unpins every pinned MTP cache key on both Ok and Err exits.
     pub fn draft_batch_with_mtp(

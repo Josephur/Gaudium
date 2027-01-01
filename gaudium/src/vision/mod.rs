@@ -443,14 +443,14 @@ impl VisionSpec {
             // the family's own reader checked the tower's sizes; what the host pipeline relies on
             // is the verified `g4v_processor_ok`, and an input row whose size the verified
             // `g4v_row_values` gives (`None`: the sizes overflow)
-            let ok = crate::verified::g4v_processor_ok(
+            let ok = crate::decisions::g4v_processor_ok(
                 self.patch,
                 self.merge,
                 self.temporal,
                 self.in_channels,
                 self.max_pixels,
             );
-            let row = crate::verified::g4v_row_values(merged, self.patch, self.merge);
+            let row = crate::decisions::g4v_row_values(merged, self.patch, self.merge);
             if ok != Some(true) || row.is_none() {
                 return Err(format!(
                     "a Gemma 4 vision_config needs a positive patch ({}) and pooling size ({}), one frame ({}), 3 channels ({}), an image budget ({} pixels) of at least one soft token, and input rows whose size fits 64 bits",
@@ -540,7 +540,7 @@ impl VisionSpec {
     pub fn row_len(&self) -> usize {
         match self.processor {
             ImageProcessor::Gemma4 { merged } => {
-                crate::verified::g4v_row_values(merged, self.patch, self.merge).map_or(0, |v| v as usize)
+                crate::decisions::g4v_row_values(merged, self.patch, self.merge).map_or(0, |v| v as usize)
             }
             _ => self.patch_row() as usize,
         }
@@ -593,7 +593,7 @@ pub struct VisionReport {
     pub prep_ms: f64,
     /// Tower launches until the last image's embeddings are in HBM (synced).
     pub encode_ms: f64,
-    /// Tower recipes compiled (or loaded from the recipe cache) on first use of an image size.
+    /// Tower programs prepared on the first use of an image size.
     pub compile_ms: f64,
     /// M-RoPE table rows computed and uploaded for the request.
     pub rope_ms: f64,

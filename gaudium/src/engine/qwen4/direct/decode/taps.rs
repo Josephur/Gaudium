@@ -1,3 +1,5 @@
+//! Where the radar and mind reader find the rows of a one-row step.
+//!
 //! The token schedule keeps its single-assignment activations intact
 //! through each drain. Other schedules recycle them before the head.
 use super::*;
@@ -6,7 +8,7 @@ use crate::engine::insight::direct::{Blocks, TapSource, Taps, View, decode_captu
 use crate::engine::insight::TapModel;
 use g2cf_exec::arena::Span;
 
-// TODO(rusty-bends-overhaul): Both parities expose the same physical
+// TODO(proof #1217): Both parities expose the same physical
 // tensor. Never interpret a recycled SRAM slot as an activation.
 fn stable(plan: &DecodePlan, hbm: Span, name: &str) -> Result<Span> {
     let bound = plan.bind_storage(hbm)?;

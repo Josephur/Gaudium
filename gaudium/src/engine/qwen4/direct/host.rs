@@ -49,7 +49,7 @@ pub(super) struct HostLoad<'a> {
 /// Mapped-verbatim tensors (`embed_table`, `W_lm`, BF16-checkpoint `EW12`/`EW3`, cached FP8
 /// matrices, unpermuted BF16 weights) return `[0, 0]`. `rope_c` / `rope_s` are accounted for
 /// separately because `build_rope_tables` builds and retains both tables across the whole pool.
-// TODO(rusty-bends-overhaul): every owned heap buffer produced by Qwen4Packer/ExtPacker for a
+// TODO(proof #1217): every owned heap buffer produced by Qwen4Packer/ExtPacker for a
 // weight is counted with its exact byte extent, and mapped files contribute zero anonymous scratch.
 fn weight_host_alloc(
     spec: &ModelSpec,
@@ -151,7 +151,7 @@ fn weight_host_alloc(
 
 /// Host memory peak of uploading `plan`'s target weights, FP8 conversions, RoPE tables, and
 /// `direct_load::packing` transfer buffers (`packed::each_weight`).
-// TODO(rusty-bends-overhaul): the returned scratch bounds the pre-pass scale extraction,
+// TODO(proof #1217): the returned scratch bounds the pre-pass scale extraction,
 // RoPE table construction (`4 * rope_one`), and concurrent weight packing beside live `cos`/`sin`
 // and derived scale tables.
 fn target_weights_stage(
@@ -228,7 +228,7 @@ fn draft_item_bytes(name: &str, bytes: u64, is_matrix: bool) -> u64 {
 }
 
 /// Peak host scratch of streaming DFlash2 weights in address order through `direct_load::in_order`.
-// TODO(rusty-bends-overhaul): every contiguous window of up to `direct_load::AHEAD` drafter
+// TODO(proof #1217): every contiguous window of up to `direct_load::AHEAD` drafter
 // weights fits in the returned byte peak.
 fn draft_stage<'a>(weights: impl Iterator<Item = (&'a str, u64, bool)>) -> Stage {
     Stage {
@@ -242,7 +242,7 @@ fn draft_stage<'a>(weights: impl Iterator<Item = (&'a str, u64, bool)>) -> Stage
 
 /// Ordered host-memory stages of a Direct Qwen4 load, derived solely from model geometry,
 /// resolved precision, cache state, drafter, vision placement, lane media, and `threads`.
-// TODO(rusty-bends-overhaul): every host-kept buffer and transient load allocation across vision,
+// TODO(proof #1217): every host-kept buffer and transient load allocation across vision,
 // target weights/conversions, DFlash2 drafter, and multi-lane media appears in execution order,
 // without charging mapped files or adaptive background PLE RAM.
 pub(super) fn host_steps(load: &HostLoad<'_>) -> Result<Vec<Stage>, String> {
@@ -282,7 +282,7 @@ pub(super) fn host_steps(load: &HostLoad<'_>) -> Result<Vec<Stage>, String> {
 
 /// Refuses a Direct Qwen4 load if host or cgroup memory cannot satisfy [`host_steps`] plus any
 /// `lane_media` shelf, before opening the card (and before loading any host vision encoder).
-// TODO(rusty-bends-overhaul): called before card acquisition on every Direct Qwen4 block-verifier,
+// TODO(proof #1217): called before card acquisition on every Direct Qwen4 block-verifier,
 // multi-lane, and batch entrypoint so insufficient host/cgroup memory fails closed without opening
 // the accelerator.
 pub(super) fn check_host(load: &HostLoad<'_>) -> Result<(), String> {
@@ -291,7 +291,7 @@ pub(super) fn check_host(load: &HostLoad<'_>) -> Result<(), String> {
 }
 
 /// Ordered host-memory stages of the one-row BF16 diagnostic load (`weights::stream`).
-// TODO(rusty-bends-overhaul): every owned host buffer made by `weights::stream`, including paired
+// TODO(proof #1217): every owned host buffer made by `weights::stream`, including paired
 // tile halves and `KV_CHUNK` RoPE tables, is accounted for alongside `packing::sending(threads)`.
 pub(super) fn host_steps_resident(
     plan: &DecodePlan,
@@ -329,7 +329,7 @@ pub(super) fn host_steps_resident(
 
 /// Refuses the one-row BF16 diagnostic load if host or cgroup memory cannot satisfy
 /// [`host_steps_resident`], before acquiring the card.
-// TODO(rusty-bends-overhaul): called before `Lease::acquire_for` in `decode::run`.
+// TODO(proof #1217): called before `Lease::acquire_for` in `decode::run`.
 pub(super) fn check_resident_host(
     plan: &DecodePlan,
     spec: &ModelSpec,

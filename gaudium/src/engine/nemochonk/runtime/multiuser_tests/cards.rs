@@ -136,6 +136,7 @@ pub(super) struct PrefixFault {
     pub rank: usize,
     pub upload: bool,
     pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub short_frame: bool,
 }
 
 struct Stage {
@@ -171,7 +172,7 @@ impl Stage {
 
     /// Takes `rows` rows of `lane` from `at` in the buffer of the card before (the tokens
     /// themselves on the first card), and returns the token behind each.
-    // TODO(rusty-bends-overhaul): a card appends to a lane only at the lane's end, only rows of
+    // TODO(proof #1217): a card appends to a lane only at the lane's end, only rows of
     // that lane, and never beyond the lane's slot.
     fn take_rows(&mut self, at: usize, lane: usize, start: u64, rows: usize, tokens: &[i32]) -> Result<Vec<i32>, String> {
         let rank = self.rank;
@@ -374,9 +375,13 @@ impl CardStageBackend for Stage {
         }
         let mut fault = self.seen.prefix_fault.lock().unwrap();
         if copying && fault.as_ref().is_some_and(|f| f.rank == self.rank && f.upload == upload) {
-            match fault.take().unwrap().cancel {
+            let fault = fault.take().unwrap();
+            match fault.cancel {
                 Some(cancel) => cancel.store(true, std::sync::atomic::Ordering::Release),
                 None => return Err("injected prefix copy failure".into()),
+            }
+            if fault.short_frame {
+                let _ = data.bytes.pop();
             }
         }
         Ok(data)

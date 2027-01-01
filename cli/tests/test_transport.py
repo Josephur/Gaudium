@@ -60,12 +60,13 @@ class TransportTest(unittest.TestCase):
         client = Client(self.url + '/v1/', api_key=self.test_token)
         chunks = list(client.stream(messages, model='local/text', ghost=True, insight=True,
                                     tools=tools, seed=0, thinking=False, method='default',
-                                    temperature=0, max_tokens=32))
+                                    temperature=0, max_tokens=32, draft_tokens='max:3'))
         self.assertEqual(chunks, [{'gaudium_ghost': {'draft': {'tokens': ['x']}}, 'choices': []}])
         self.assertEqual(self.server.received, ('/v1/chat/completions', f'Bearer {self.test_token}', {
             'messages': messages, 'model': 'local/text', 'stream': True, 'reasoning_format': 'auto',
             'cache_prompt': True, 'timings_per_token': True, 'return_progress': True,
             'gaudium_ghost': True, 'gaudium_insight': True, 'gaudium_method': 'default',
+            'gaudium_draft_tokens': 'max:3',
             'tools': tools, 'seed': 0, 'temperature': 0, 'max_tokens': 32,
             'chat_template_kwargs': {'enable_thinking': False},
         }))

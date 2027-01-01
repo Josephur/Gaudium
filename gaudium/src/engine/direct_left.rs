@@ -8,7 +8,8 @@
 //! Nor may anybody else, and a service manager does: some as soon as the server itself has ended, others
 //! after a time of their own. So a server that is asked to stop outlives its worker ([`outlive`]), for
 //! at most [`STOP`] or `--stop-limit`, which has to be shorter than the manager's time.
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use gaudium_base::process::{Child, ExitStatus};
 use gaudium_base::presence::Presence;
@@ -25,6 +26,12 @@ const FAULT: &str = "gaudium-fault";
 const PANIC: &str = crate::panic_guard::NAME;
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 const PANIC: &str = FAULT;
+/// The process name of a worker whose panic guard exhausted its drain path and entered the
+/// indefinite hold loop with a card still open.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const STUCK: &str = crate::panic_guard::STUCK;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+const STUCK: &str = FAULT;
 /// How long the server waits for a worker that told no error. Longer than [`LEAVES`]: a healthy one still
 /// finishes the step under way, drains the card, closes it and gives its memory back, and a wrong verdict
 /// keeps the card closed until the server starts again.
@@ -32,7 +39,7 @@ const CLOSES: Duration = Duration::from_secs(300);
 /// How long the server looks after one that did, before it says that the worker stays. It looks on then.
 const LEAVES: Duration = Duration::from_secs(30);
 /// How long a stop of the server waits for its worker, all in all (`--stop-limit`). Longer than [`CLOSES`].
-// TODO(rusty-bends-overhaul): the packaged service gives a stop at least 30 s more than this.
+// TODO(proof #1217): the packaged service gives a stop at least 30 s more than this.
 pub const STOP: Duration = Duration::from_secs(320);
 /// How much longer than the stop itself the guard of a panic in Rattle waits for the way out behind it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -42,7 +49,7 @@ pub const STOP_RANGE: std::ops::RangeInclusive<u64> = 5..=86_400;
 
 /// Writes a line to the log. Where nobody reads the log any more `eprintln!` panics, which would end a stop,
 /// or the close of a worker, before its time.
-// TODO(rusty-bends-overhaul): no message on the way of a stop can end it.
+// TODO(proof #1217): no message on the way of a stop can end it.
 pub fn tell(words: std::fmt::Arguments) {
     let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{words}\n"));
 }
@@ -52,7 +59,7 @@ static LIMIT: OnceLock<Duration> = OnceLock::new();
 static STOPS_BY: OnceLock<(Instant, usize)> = OnceLock::new();
 
 /// `--stop-limit`, before the server starts.
-// TODO(rusty-bends-overhaul): the guard of a panic never ends a server before the server's own stop is over.
+// TODO(proof #1217): the guard of a panic never ends a server before the server's own stop is over.
 pub fn set_stop_limit(longest: Duration) {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::set_limit(longest + BEHIND_STOP);
@@ -78,14 +85,14 @@ pub(super) fn closes(asked: Instant) -> Duration {
     closes_by(asked, STOPS_BY.get().map(|&(end, _)| end))
 }
 
-// TODO(rusty-bends-overhaul): no wait for a worker goes on past the end of the server's stop.
+// TODO(proof #1217): no wait for a worker goes on past the end of the server's stop.
 fn closes_by(asked: Instant, stop: Option<Instant>) -> Duration {
     stop.map_or(CLOSES, |end| CLOSES.min(end.saturating_duration_since(asked)))
 }
 
 /// Whether a child has ended for certain: its owner has its status, or the kernel knows no such child of this
 /// process. Any other error tells nothing.
-// TODO(rusty-bends-overhaul): an error of a wait other than ECHILD never counts as the end of a worker.
+// TODO(proof #1217): an error of a wait other than ECHILD never counts as the end of a worker.
 pub(super) fn gone(seen: &io::Result<Option<ExitStatus>>) -> bool {
     const ECHILD: i32 = 10;
     match seen {
@@ -109,7 +116,7 @@ struct Held {
 }
 
 impl Held {
-    // TODO(rusty-bends-overhaul): once `try_wait` observes ECHILD, `self.child.try_wait()` is never called again.
+    // TODO(proof #1217): once `try_wait` observes ECHILD, `self.child.try_wait()` is never called again.
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         const ECHILD: i32 = 10;
         if self.reaped_elsewhere {
@@ -137,19 +144,212 @@ impl Held {
 
 /// A worker that this server started, for its owner. An owner that lets go of one that has not ended for certain
 /// leaves it to this module, which collects it once it has.
-// TODO(rusty-bends-overhaul): every worker is collected exactly once, by its owner or behind it, and the
+// TODO(proof #1217): every worker is collected exactly once, by its owner or behind it, and the
 // guard's duplicate connection descriptor is released before handoff to the collector.
 pub struct Launched {
     /// This start alone, unlike the number of the process, which is used again.
     id: u64,
+    pid: u32,
+    presence: Presence,
     held: Option<Held>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     note: Option<crate::panic_guard::Note>,
 }
 
+/// Non-owning handle for watching a live worker process while waiting on its socket: detects
+/// kernel process exit (`pidfd` `POLLIN`) and fault/panic process names (`FAULT`/`PANIC`) without
+/// imposing any fixed timeout on a healthy slow step.
+#[derive(Clone)]
+pub(crate) struct Peer {
+    pid: u32,
+    presence: Presence,
+}
+
+impl Peer {
+    /// Returns a clear error reason if this worker has already announced a fault/panic by name or
+    /// has exited, or `None` while the worker appears healthy.
+    // TODO(proof #1217): `/proc/<pid>/comm` is read only while `self.presence` confirms
+    // `self.pid` still refers to this unreaped worker (alive or zombie), never a reused PID.
+    pub(crate) fn failed_reason(&self) -> Option<String> {
+        if self.presence.there() {
+            return told_fault(self.pid).map(|why| format!("Direct worker {} {why}", self.pid));
+        }
+        if self.presence.failed() {
+            if let Some(why) = told_fault(self.pid) {
+                return Some(format!("Direct worker {} {why}", self.pid));
+            }
+        }
+        Some(format!("Direct worker {} exited unexpectedly", self.pid))
+    }
+
+    /// Fails immediately if this worker has already faulted or exited.
+    pub(crate) fn check(&self) -> io::Result<()> {
+        match self.failed_reason() {
+            Some(why) => Err(io::Error::other(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits until `socket_fd` has unread bytes/EOF or this worker has faulted or exited.
+    ///
+    /// With `limit: None`, waits indefinitely while the worker is healthy (decided strictly by
+    /// kernel exit events and worker process state, never by a fixed request timeout). With
+    /// `limit: Some(d)`, returns `Ok(false)` if `d` elapses while the worker is still healthy.
+    // TODO(proof #1217): a healthy worker never fails here regardless of step duration;
+    // a worker that enters FAULT/PANIC comm or exits ends the wait once no unread socket bytes
+    // remain.
+    pub(crate) fn wait_readable(&self, socket_fd: i32, limit: Option<Duration>) -> io::Result<bool> {
+        const SLICE_MS: i32 = 50;
+        if crate::signals::wait_readable(socket_fd, 0) {
+            return Ok(true);
+        }
+        let start = limit.map(|_| Instant::now());
+        let pidfd = self.presence.raw_fd();
+        loop {
+            if let Some(why) = self.failed_reason() {
+                if crate::signals::wait_readable(socket_fd, 0) {
+                    return Ok(true);
+                }
+                return Err(io::Error::other(why));
+            }
+            let wait_ms = match (limit, start) {
+                (Some(lim), Some(t0)) => {
+                    let rem = lim.saturating_sub(t0.elapsed());
+                    if rem.is_zero() {
+                        return Ok(false);
+                    }
+                    rem.as_millis().clamp(1, SLICE_MS as u128) as i32
+                }
+                _ => SLICE_MS,
+            };
+            if poll_socket_or_pidfd(socket_fd, pidfd, wait_ms) {
+                return Ok(true);
+            }
+        }
+    }
+}
+
+/// Polls `socket_fd` (and `pidfd` when available) for `timeout_ms`, returning `true` when
+/// `socket_fd` itself reported an event (`fds[0].revents != 0`, including `POLLIN`, `POLLHUP`,
+/// `POLLERR`, or `POLLNVAL`).
+fn poll_socket_or_pidfd(socket_fd: i32, pidfd: Option<i32>, timeout_ms: i32) -> bool {
+    const POLLIN: i16 = 1;
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: std::ffi::c_ulong, timeout: i32) -> i32;
+    }
+    let mut fds = [
+        PollFd { fd: socket_fd, events: POLLIN, revents: 0 },
+        PollFd { fd: pidfd.unwrap_or(-1), events: POLLIN, revents: 0 },
+    ];
+    let nfds = if pidfd.is_some() { 2 } else { 1 };
+    // SAFETY: `fds` has at least `nfds` initialized `PollFd` entries for the duration of `poll`.
+    unsafe { poll(fds.as_mut_ptr(), nfds, timeout_ms) > 0 && fds[0].revents != 0 }
+}
+
+/// Owned `UnixStream` reader that optionally watches a live worker [`Peer`] so every blocking read
+/// wakes promptly if the worker stops behind a fault signal or exits without closing the socket.
+pub(crate) struct PeerSocket {
+    stream: UnixStream,
+    peer: Option<Peer>,
+    nonblocking: bool,
+}
+
+impl PeerSocket {
+    pub(crate) fn new(stream: UnixStream) -> Self {
+        Self { stream, peer: None, nonblocking: false }
+    }
+
+    pub(crate) fn watch(&mut self, peer: Peer) {
+        self.peer = Some(peer);
+    }
+
+    pub(crate) fn peer(&self) -> Option<&Peer> {
+        self.peer.as_ref()
+    }
+
+    pub(crate) fn set_nonblocking(&mut self, nonblocking: bool) -> io::Result<()> {
+        self.stream.set_nonblocking(nonblocking)?;
+        self.nonblocking = nonblocking;
+        Ok(())
+    }
+}
+
+impl Deref for PeerSocket {
+    type Target = UnixStream;
+    fn deref(&self) -> &UnixStream {
+        &self.stream
+    }
+}
+
+impl AsRawFd for PeerSocket {
+    fn as_raw_fd(&self) -> i32 {
+        self.stream.as_raw_fd()
+    }
+}
+
+impl io::Read for PeerSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.nonblocking {
+            if let Some(peer) = &self.peer {
+                peer.wait_readable(self.stream.as_raw_fd(), None)?;
+            }
+        }
+        let n = self.stream.read(buf)?;
+        if n == 0 {
+            if let Some(peer) = &self.peer {
+                if let Some(why) = peer.failed_reason() {
+                    return Err(io::Error::other(why));
+                }
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// Borrowed `UnixStream` reader that optionally watches a live worker [`Peer`] for blocking reads
+/// (e.g. `CardCluster` and `pump_card`).
+pub(crate) struct PeerStream<'a> {
+    stream: &'a UnixStream,
+    peer: Option<Peer>,
+    limit: Option<Duration>,
+}
+
+impl<'a> PeerStream<'a> {
+    pub(crate) fn new(stream: &'a UnixStream, peer: Option<Peer>, limit: Option<Duration>) -> Self {
+        Self { stream, peer, limit }
+    }
+}
+
+impl io::Read for PeerStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(peer) = &self.peer {
+            if !peer.wait_readable(self.stream.as_raw_fd(), self.limit)? {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+        }
+        let n = (&*self.stream).read(buf)?;
+        if n == 0 {
+            if let Some(peer) = &self.peer {
+                if let Some(why) = peer.failed_reason() {
+                    return Err(io::Error::other(why));
+                }
+            }
+        }
+        Ok(n)
+    }
+}
+
 impl Launched {
     fn new(child: Child) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pid = child.id();
+        let presence = Presence::of(&child);
         let held = Held {
             child,
             reaped_elsewhere: false,
@@ -160,10 +360,17 @@ impl Launched {
         };
         Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
+            pid,
+            presence,
             held: Some(held),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             note: None,
         }
+    }
+
+    /// Non-owning watcher handle for this worker process, for waiting on its control socket.
+    pub(crate) fn peer(&self) -> Peer {
+        Peer { pid: self.pid, presence: self.presence.clone() }
     }
 
     /// A process that no server of this test lists.
@@ -264,7 +471,13 @@ impl Worker {
     /// Collects a worker without an owner that has ended.
     fn there(&mut self) -> bool {
         match &mut self.held {
-            Some(held) => !gone(&held.try_wait()),
+            Some(held) => {
+                let seen = held.try_wait();
+                if self.failed && matches!(seen, Ok(Some(_))) {
+                    tell(format_args!("[gaudium] Direct worker {} ended (exit={seen:?})", self.pid));
+                }
+                !gone(&seen)
+            }
             None => self.presence.there(),
         }
     }
@@ -279,7 +492,7 @@ static CLOSING: AtomicUsize = AtomicUsize::new(0);
 /// stays true without a gap across `try_wait()` reap and `Launched::drop` before `teardown_failed` is set.
 static FAILED_CLOSE: AtomicBool = AtomicBool::new(false);
 
-// TODO(rusty-bends-overhaul): a worker leaves this list only once the kernel says that it has ended or was collected.
+// TODO(proof #1217): a worker leaves this list only once the kernel says that it has ended or was collected.
 // What cannot be found out keeps it there.
 fn workers() -> MutexGuard<'static, Vec<Worker>> {
     let mut all = listed();
@@ -319,7 +532,7 @@ fn collect_later(id: u64, look: impl FnOnce() + Send + 'static) {
 }
 
 /// A worker that may open the card has started. It closes the card and ends once `connection` does.
-// TODO(rusty-bends-overhaul): every process that may open the card is in this list until it has left.
+// TODO(proof #1217): every process that may open the card is in this list until it has left.
 pub(crate) fn started(child: Child, connection: BorrowedFd<'_>) -> Launched {
     let mut worker = Launched::new(child);
     worker.note(connection);
@@ -339,7 +552,7 @@ pub(crate) static ONE_SERVER: std::sync::atomic::AtomicBool = std::sync::atomic:
 /// Whether a worker of this server has failed: it says so by its name while it is there, it ended with an error and
 /// its owner does not know yet, or a worker close already failed. For the server's status between two requests and
 /// during teardown before `teardown_failed` is recorded.
-// TODO(rusty-bends-overhaul): a worker that runs or has ended with code 0 has never failed; once a worker fails or
+// TODO(proof #1217): a worker that runs or has ended with code 0 has never failed; once a worker fails or
 // closes with an error, `one_failed` stays true without a gap across reap and drop.
 pub(crate) fn one_failed() -> bool {
     // (the workers of all tests are in one list, and most tests let theirs fail)
@@ -347,7 +560,6 @@ pub(crate) fn one_failed() -> bool {
     if !ONE_SERVER.load(Ordering::Relaxed) {
         return false;
     }
-    let bad = |pid| of(pid, "comm").is_some_and(|c| [FAULT, PANIC].contains(&c.trim_end()));
     // Check `FAILED_CLOSE` while holding `owned()` so `wait_within` reaping a failed child and latching
     // `FAILED_CLOSE` under `owned()` leaves no gap.
     let own = owned();
@@ -355,9 +567,9 @@ pub(crate) fn one_failed() -> bool {
         return true;
     }
     // (the number of a worker is its own until its owner has collected it)
-    let owned_failed = own.iter().any(|(_, pid, p)| if p.there() { bad(*pid) } else { p.failed() });
+    let owned_failed = own.iter().any(|(_, pid, p)| if p.there() { faulted(*pid) } else { p.failed() });
     drop(own);
-    owned_failed || workers().iter().any(|w| w.failed || w.held.is_some() && bad(w.pid))
+    owned_failed || workers().iter().any(|w| w.failed || w.held.is_some() && faulted(w.pid))
 }
 
 /// A worker that was [`started`] with the listener it finds this process by has connected.
@@ -414,9 +626,33 @@ fn of(pid: u32, file: &str) -> Option<String> {
     std::fs::read_to_string(PathBuf::from(format!("/proc/{pid}/{file}"))).ok()
 }
 
-/// Whether the worker `pid` has said that it ends with an error.
-fn told(pid: u32) -> bool {
-    of(pid, "comm").is_some_and(|c| c.trim_end() == FAULT)
+/// Reason text if worker `pid` has announced an error or fault signal by process name.
+pub(super) fn told_fault(pid: u32) -> Option<&'static str> {
+    let comm = of(pid, "comm")?;
+    match comm.trim_end() {
+        FAULT => Some("ended with an error"),
+        PANIC | STUCK => Some("stopped behind a fault signal"),
+        _ => None,
+    }
+}
+
+/// Reason text if worker `pid` is past any clean drain and will not exit cleanly: either it
+/// announced `FAULT` right before exiting with an error, or its panic guard entered `STUCK`
+/// (`hold_the_process`) after exhausting its drain path. Unlike those two, `PANIC` is set at the
+/// start of a panic drain while the card owner thread may still be draining and closing cleanly, so
+/// [`wait_within`] continues waiting while the worker is in `PANIC`.
+fn told_done(pid: u32) -> Option<&'static str> {
+    let comm = of(pid, "comm")?;
+    match comm.trim_end() {
+        FAULT => Some("ended with an error"),
+        STUCK => Some("stopped behind a fault signal"),
+        _ => None,
+    }
+}
+
+/// Whether the worker `pid` has announced an error or fault signal by process name.
+pub(super) fn faulted(pid: u32) -> bool {
+    told_fault(pid).is_some()
 }
 
 /// The state of process `pid` in the kernel's words, for the log only: it cannot always be read, and a process
@@ -430,7 +666,7 @@ fn state(pid: u32) -> String {
 /// Waits until `worker`, `asked` to close, has left cleanly. Otherwise why the card must stay closed: it
 /// left with an error, it told one, nothing can be found out about it, or it is still there after the longest wait.
 /// Never kills it.
-// TODO(rusty-bends-overhaul): only the clean exit of the worker itself gives the card to the next one, and
+// TODO(proof #1217): only the clean exit of the worker itself gives the card to the next one, and
 // the server waits for that exit for a limited time.
 pub(super) fn wait(worker: &mut Launched, asked: Instant) -> Result<(), String> {
     wait_with(worker, asked, closes, LEAVES)
@@ -485,15 +721,21 @@ fn wait_within(worker: &mut Launched, asked: Instant, closes: impl Fn(Instant) -
                 return Err(format!("exit={left:?}"));
             }
         }
-        let told = told(pid);
+        let done_why = told_done(pid);
         if quiet && asked.elapsed() >= leaves {
             quiet = false;
             tell(format_args!("[gaudium] Direct worker {pid} is still closing after {} s; the server waits for it up to {} s", leaves.as_secs(), closes.as_secs()));
         }
-        if told || asked.elapsed() >= closes {
+        if done_why.is_some() || asked.elapsed() >= closes {
             FAILED_CLOSE.store(true, Ordering::Release);
             look_after(worker, leaves);
-            return Err(if told { format!("worker {pid} ended with an error") } else { format!("worker {pid} has not left within {} s", closes.as_secs()) });
+            return Err(match done_why {
+                Some(why) => format!("worker {pid} {why}"),
+                None => match told_fault(pid) {
+                    Some(why) => format!("worker {pid} {why} (has not left within {} s)", closes.as_secs()),
+                    None => format!("worker {pid} has not left within {} s", closes.as_secs()),
+                },
+            });
         }
         std::thread::sleep(Duration::from_millis(if asked.elapsed().as_millis() < 100 { 1 } else { 20 }));
     }
@@ -513,7 +755,7 @@ pub(crate) fn wait_for_test(worker: &mut Launched) -> Result<(), String> {
 
 /// Whether [`wait`] would end now, for a server that reads the worker's last word meanwhile.
 pub(super) fn left_or_told(child: &mut Child) -> bool {
-    !matches!(child.try_wait(), Ok(None)) || told(child.id())
+    !matches!(child.try_wait(), Ok(None)) || told_done(child.id()).is_some()
 }
 
 /// Tells in the log when `worker` has left, or that it stays. The card is closed for good by now, so
@@ -553,7 +795,7 @@ pub(crate) fn outlive() -> bool {
     outlive_until(here, end, LEAVES, (seen, crate::signals::stops_asked), |said| tell(format_args!("[server] {said}")))
 }
 
-// TODO(rusty-bends-overhaul): a server that was asked to stop ends before its worker only at its limit.
+// TODO(proof #1217): a server that was asked to stop ends before its worker only at its limit.
 fn outlive_until(mut here: impl FnMut() -> Vec<u32>, end: Instant, again: Duration, (mut seen, asked): (usize, impl Fn() -> usize), mut say: impl FnMut(String)) -> bool {
     let start = Instant::now();
     let mut told: Option<Instant> = None;
@@ -585,7 +827,7 @@ fn outlive_until(mut here: impl FnMut() -> Vec<u32>, end: Instant, again: Durati
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
-    use std::process::Command;
+    use gaudium_base::process::Command;
 
     const SHORT: Duration = Duration::from_millis(100);
     const LONG: Duration = Duration::from_secs(60);
@@ -596,7 +838,7 @@ mod tests {
 
     /// A listed worker that ends with `code` once its input does, which is with its owner at the latest.
     fn waits_for_its_owner(code: i32) -> Launched {
-        let child = Command::new("bash").args(["-c", &format!("read -r _; exit {code}")]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let child = Command::new("bash").args(["-c", &format!("read -r _; exit {code}")]).stdin(gaudium_base::process::Stdio::piped()).spawn().unwrap();
         let (line, _far) = std::os::unix::net::UnixStream::pair().unwrap();
         started(child, line.as_fd())
     }
@@ -711,6 +953,98 @@ mod tests {
         assert_eq!(failed(id), None);
     }
 
+    /// `PeerSocket` and `PeerStream` decide by worker state (`FAULT`/`PANIC` comm) and kernel
+    /// process-exit events (`pidfd`), never by a fixed sleep/timeout: a healthy slow worker still
+    /// succeeds, while a stuck faulted worker or an exited worker whose socket stayed open ends
+    /// the read promptly.
+    #[test]
+    fn peer_socket_waits_for_healthy_slow_worker_and_fails_promptly_on_fault_or_exit() {
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+        use gaudium_base::process::Stdio;
+
+        // 1. Healthy slow worker (>250 ms, well past the 50 ms poll slice): read succeeds cleanly.
+        let (parent, child_sock) = UnixStream::pair().unwrap();
+        let mut child = Launched::for_test(
+            Command::new("bash")
+                .args(["-c", "sleep 0.25; printf ok"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(OwnedFd::from(child_sock)))
+                .spawn()
+                .unwrap(),
+        );
+        let mut sock = PeerSocket::new(parent);
+        sock.watch(child.peer());
+        let mut got = [0u8; 2];
+        sock.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ok");
+        assert!(child.wait().unwrap().success());
+
+        // 2. Worker enters PANIC / FAULT process comm and stays alive holding the socket open:
+        // both PeerSocket and PeerStream fail promptly without killing the worker.
+        // (`read -r _` is a bash builtin so bash stays in-process without `exec` overwriting
+        // `/proc/self/comm`, and exits cleanly as soon as stdin closes or the child is killed.)
+        for (name, expected) in [
+            (PANIC, "stopped behind a fault signal"),
+            (STUCK, "stopped behind a fault signal"),
+            (FAULT, "ended with an error"),
+        ] {
+            let (parent, child_sock) = UnixStream::pair().unwrap();
+            let mut child = Launched::for_test(
+                Command::new("bash")
+                    .args([
+                        "-c",
+                        &format!("printf '%s' '{name}' > /proc/self/comm; read -r _"),
+                    ])
+                    .stdin(Stdio::from(OwnedFd::from(child_sock)))
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut sock = PeerSocket::new(parent.try_clone().unwrap());
+            sock.watch(child.peer());
+            let mut byte = [0u8; 1];
+            let t0 = Instant::now();
+            let err = sock.read_exact(&mut byte).unwrap_err().to_string();
+            assert!(
+                err.contains(expected) && t0.elapsed() < Duration::from_secs(5),
+                "{name}: err={err:?} elapsed={:?}",
+                t0.elapsed()
+            );
+            let mut stream = PeerStream::new(&parent, Some(child.peer()), None);
+            let err2 = stream.read_exact(&mut byte).unwrap_err().to_string();
+            assert!(err2.contains(expected), "{name}: stream err={err2:?}");
+            // Worker is still alive (never killed by Peer).
+            assert!(matches!(child.try_wait(), Ok(None)));
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        // 3. Worker exits while another descriptor keeps the socket open: pidfd wakes read immediately.
+        let (parent, child_sock) = UnixStream::pair().unwrap();
+        let _keep_socket_open = child_sock.try_clone().unwrap();
+        let mut child = Launched::for_test(
+            Command::new("bash")
+                .args(["-c", "exit 0"])
+                .stdin(Stdio::from(OwnedFd::from(child_sock)))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut sock = PeerSocket::new(parent);
+        sock.watch(child.peer());
+        let mut byte = [0u8; 1];
+        let t0 = Instant::now();
+        let err = sock.read_exact(&mut byte).unwrap_err().to_string();
+        assert!(
+            err.contains("exited unexpectedly") && t0.elapsed() < Duration::from_secs(5),
+            "exited peer: err={err:?} elapsed={:?}",
+            t0.elapsed()
+        );
+        drop(_keep_socket_open);
+        let _ = child.wait();
+    }
+
     /// The kernel gives a number again as soon as the worker that had it is collected.
     #[test]
     fn the_end_of_a_worker_leaves_another_one_of_its_number_listed() {
@@ -817,9 +1151,9 @@ mod tests {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", peer_test_name(), "--quiet"])
             .env(PEER_WORKER, format!("stream|{}|{drain_ms}|{drained_arg}", ready.display()))
-            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(far)))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdin(gaudium_base::process::Stdio::from(std::os::fd::OwnedFd::from(far)))
+            .stdout(gaudium_base::process::Stdio::null())
+            .stderr(gaudium_base::process::Stdio::null())
             .spawn()
             .unwrap();
         wait_for_file(&ready, &mut child, Duration::from_secs(10));
@@ -843,9 +1177,9 @@ mod tests {
                 PEER_WORKER,
                 format!("listener|{}|{}|{drain_ms}|{drained_arg}", sock_path.display(), ready.display()),
             )
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdin(gaudium_base::process::Stdio::null())
+            .stdout(gaudium_base::process::Stdio::null())
+            .stderr(gaudium_base::process::Stdio::null())
             .spawn()
             .unwrap();
         wait_for_file(&ready, &mut child, Duration::from_secs(10));
@@ -867,9 +1201,9 @@ mod tests {
                 PEER_WORKER,
                 format!("listener-delayed|{}|{}|{}", sock_path.display(), ready.display(), go.display()),
             )
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdin(gaudium_base::process::Stdio::null())
+            .stdout(gaudium_base::process::Stdio::null())
+            .stderr(gaudium_base::process::Stdio::null())
             .spawn()
             .unwrap();
         wait_for_file(&ready, &mut child, Duration::from_secs(10));
@@ -989,6 +1323,8 @@ mod tests {
     /// tracked while it drains, and be reaped by the collector.
     #[test]
     fn a_failed_multi_rank_start_releases_every_worker_and_keeps_tracking_until_reaped() {
+        use std::io::{ErrorKind, Read};
+
         let dir = TestDir::new("ranks");
         let mut tracked = Vec::new();
         let r0_drained = dir.path().join("r0.drained");
@@ -1002,13 +1338,17 @@ mod tests {
             // Rank 0: started on listener, accepted and upgraded via `connected`, drains 250 ms on EOF.
             let (l0, mut w0) = spawn_listener_worker(dir.path(), "r0", 250, Some(&r0_drained));
             let (s0, _) = l0.accept().unwrap();
+            // Queue a second connection. Its peer disappears only when the last listener closes.
+            // Another test's child can briefly inherit the listener between fork and exec (#1537).
+            let mut queued = std::os::unix::net::UnixStream::connect(dir.path().join("r0.sock")).unwrap();
+            queued.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             connected(&mut w0, s0.as_fd());
             drop(l0);
-            // Upgrading the note to `s0` must have already closed the listener duplicate.
-            assert!(
-                std::os::unix::net::UnixStream::connect(dir.path().join("r0.sock")).is_err(),
-                "listener stayed reachable after `connected` upgraded the note"
-            );
+            match queued.read_exact(&mut [0]) {
+                Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => {}
+                other => panic!("expected listener teardown after `connected` upgraded the note, got {other:?}"),
+            }
+            drop(queued);
             tracked.push(("rank0-connected-drain", w0.id, w0.id(), Presence::of(&w0)));
             socks.push(s0);
             children.push(w0);
@@ -1178,7 +1518,7 @@ mod tests {
             fill.push(file);
         }
         let mut late = started(late, line.as_fd());
-        assert_eq!((of(early.id(), "status"), told(early.id())), (None, false), "a descriptor was free");
+        assert_eq!((of(early.id(), "status"), faulted(early.id())), (None, false), "a descriptor was free");
         let both = vec![early.id(), late.id()];
         assert_eq!(here(), both);
         assert!(!outlive(), "the server ended beside its workers");

@@ -10,12 +10,13 @@ use super::{
     weights::packed,
     Program,
 };
+use crate::engine::direct_abi;
 use crate::engine::direct_dense;
 use crate::engine::direct_experts::{self, group, Buffers, Layer, Part, Pass, SlotShape, Step};
 use crate::engine::direct_gdn;
 use crate::engine::qwen4::{split_layer, KV_CHUNK};
 use crate::engine::shared::lease::Lease;
-use crate::graph::{DataType as SynDataType, NodeIoView, TensorView};
+use crate::graph::{DataType, NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     kernel::Kernel,
@@ -40,7 +41,7 @@ pub(super) const ROUTE_ARENA: u64 = 1 << 20;
 /// section of a step is its own, so a step may need more. The attention of a wide tile for the
 /// [`front`] of the context takes its words from the same table and may issue more products, and so
 /// does that of a narrow step [`live::behind`] the rows that take groups.
-// TODO(rusty-bends-overhaul): 4 * (descriptors of the step) <= route_bytes(p) <= ROUTE_ARENA, and
+// TODO(proof #1217): 4 * (descriptors of the step) <= route_bytes(p) <= ROUTE_ARENA, and
 // both parities issue the same descriptors.
 pub(super) fn route_bytes(p: &RowsPlan) -> Result<u64> {
     if let Some(&bytes) = p.routes.get() {
@@ -76,7 +77,7 @@ impl Reach {
     }
     /// The positions whose index scores the program computes, in whole activations of the index
     /// product. A step of several lanes, whose cursors differ, always scores them all.
-    // TODO(rusty-bends-overhaul): until <= index(p) <= max_ctx.
+    // TODO(proof #1217): until <= index(p) <= max_ctx.
     fn index(self, p: &RowsPlan) -> u64 {
         if p.batched || p.slot_spec.is_some() {
             return p.max_ctx;
@@ -92,7 +93,7 @@ const INDEX_STEP: u64 = 4 * 4096;
 /// whole activations of the index product (4,096 blocks of 4 positions). The product is planned
 /// over the whole context, and this program leaves out the activations past these positions.
 /// `None`: the context is too short to gain by it.
-// TODO(rusty-bends-overhaul): 0 < front < max_ctx, and a tile that ends at or before `front`
+// TODO(proof #1217): 0 < front < max_ctx, and a tile that ends at or before `front`
 // reads no index score past it: the scores of a row stop at the row's own position.
 fn front(max_ctx: u64) -> Option<u64> {
     let front = (max_ctx / 4).next_multiple_of(INDEX_STEP);
@@ -102,13 +103,13 @@ fn front(max_ctx: u64) -> Option<u64> {
 /// The fronts of a context of `max_ctx` positions that the narrow steps have programs for, the
 /// longest first: each a quarter of the one before ([`front`]). The index product of a step reads
 /// the block keys of all positions of its program, whatever the cursor.
-// TODO(rusty-bends-overhaul): the fronts fall strictly and are whole activations of the product.
+// TODO(proof #1217): the fronts fall strictly and are whole activations of the product.
 fn fronts(max_ctx: u64) -> impl Iterator<Item = u64> {
     std::iter::successors(front(max_ctx), |&at| front(at))
 }
 
 /// Whether the route tables of these widths fit the arena they share.
-// TODO(rusty-bends-overhaul): the sum of route_bytes over the widths of one load <= ROUTE_ARENA.
+// TODO(proof #1217): the sum of route_bytes over the widths of one load <= ROUTE_ARENA.
 pub(super) fn routes_fit(plans: &[RowsPlan]) -> Result<bool> {
     let mut left = ROUTE_ARENA;
     for p in plans {
@@ -122,9 +123,9 @@ pub(super) fn routes_fit(plans: &[RowsPlan]) -> Result<bool> {
 pub(super) const fn step_experts(t: u64, slots: SlotShape) -> Pass {
     Pass { rows: t, routes: 8, experts: 256, slots }
 }
-// TODO(rusty-bends-overhaul): one ID line per row, followed by 40 disjoint expert regions.
+// TODO(proof #1217): one ID line per row, followed by 40 disjoint expert regions.
 pub(super) const fn route_batches(t: u64) -> u64 {
-    // TODO(rusty-bends-overhaul): 8*T assignments across D <= 256 experts
+    // TODO(proof #1217): 8*T assignments across D <= 256 experts
     // need at most D + floor((8*T - D) / C) slots, C = 8 up to 64 rows and 64 above:
     // 288 slots at T = 64, 268 at 128, 284 at 256 and 316 at 512, all in 5 lists of 64.
     step_experts(t, SlotShape::of_rows(t)).lists()
@@ -147,7 +148,7 @@ pub(super) fn hbm_limit_for(cfg: &crate::engine::EngineConfig) -> std::result::R
 /// tier, widest first, the first width whose replay plan shares that layout and packed weights
 /// and with which the route arena and `fits` still admit the whole set. A tier whose widths all fail adds nothing,
 /// so a wider tile never makes a load fail that fits with narrower ones.
-// TODO(rusty-bends-overhaul): every plan in `taken` shares taken[0]'s layout and catalog, each
+// TODO(proof #1217): every plan in `taken` shares taken[0]'s layout and catalog, each
 // tier adds at most one width, and a width stays only if `fits` admitted the set holding it.
 pub(super) fn widen(widths: &mut Widths<'_>,
     taken: &mut Vec<RowsPlan>,
@@ -232,7 +233,7 @@ fn route(t: u64) -> Option<Program> {
 }
 /// The kernel of a shared node in a step of `t` rows over `ctx` positions. Every shared node
 /// of every plan is bound here, so a mode reaches a kernel at all contexts or at none.
-// TODO(rusty-bends-overhaul): for a given (guid, t) the kernel's text is the same at every
+// TODO(proof #1217): for a given (guid, t) the kernel's text is the same at every
 // admitted context, batched or not.
 fn contract(guid: &str, t: u64, ctx: u64, batched: bool) -> Option<Program> {
     if let Some(p) = replay::contract(guid, t) {
@@ -393,9 +394,7 @@ impl Library {
         let mut out = BTreeMap::new();
         for (&name, Image(p, bytes)) in &self.0 {
             let k = if let Some(words) = direct_experts::published(name, width)? {
-                p.spec
-                    .authenticate_u32_slice(Kernel::elf(bytes, ".text")?, words)
-                    .map_err(|e| format!("route publisher {name}: {e}"))?
+                direct_abi::admit_object(name, p.spec, bytes, Some(words))?
             } else if let Some(lanes) = super::fp8::cast_lanes(name) {
                 let k = crate::engine::direct_fp8::cast_plan(lanes)
                     .authenticate(Kernel::binary(bytes)?)
@@ -428,7 +427,7 @@ pub(super) struct Bound<'a> {
 
 /// Whether `n` writes or reads the values of an attention as FP8 codes ([`super::values`]).
 fn codes(n: &NodeIoView<'_>) -> bool {
-    n.inputs.iter().chain(&n.outputs).any(|t| t.name.ends_with("vcache") && t.dtype == SynDataType::Fp8_143)
+    n.inputs.iter().chain(&n.outputs).any(|t| t.name.ends_with("vcache") && t.dtype == DataType::Fp8_143)
 }
 
 impl Bound<'_> {
@@ -531,7 +530,7 @@ impl Bound<'_> {
                 _ => {}
             }
         }
-        // TODO(rusty-bends-overhaul): a replay kernel binds the caches,
+        // TODO(proof #1217): a replay kernel binds the caches,
         // tables and masks of the plan's own context and of no other.
         if replay && !replay::spans(n.guid, &args, self.p.max_ctx) {
             return Err(format!("{} does not span the planned context", n.name).into());
@@ -541,7 +540,7 @@ impl Bound<'_> {
     /// The score sums of a program for the first `positions` positions: the kernel of a context of
     /// that length on the packed products of [`RowsBindings::attention_front`], its rows at the
     /// places the block selection of the whole context reads.
-    // TODO(rusty-bends-overhaul): the sums read exactly the bytes the products wrote, in the layout
+    // TODO(proof #1217): the sums read exactly the bytes the products wrote, in the layout
     // that `score_planes` gives both.
     fn front_scores(&self, n: &NodeIoView<'_>, positions: u64) -> Result<Work> {
         let mut p = if self.p.prompt_only {
@@ -567,7 +566,7 @@ impl Bound<'_> {
         Work::kernel(p, args)
     }
     /// The recurrence of a wide tile, and the bytes that its operations write more than once.
-    // TODO(rusty-bends-overhaul): the operations stay inside the node's own tensors, and only those
+    // TODO(proof #1217): the operations stay inside the node's own tensors, and only those
     // of its work area are written again.
     fn recurrence(&self, n: &NodeIoView<'_>, out: &mut Vec<Work>) -> Result<Span> {
         let ([kq, of_key, ..], [_, _, _]) = (&n.inputs[..], &n.outputs[..]) else { return Err("operands of a recurrence".into()) };
@@ -625,7 +624,7 @@ impl Bound<'_> {
         }
         Ok(())
     }
-    // TODO(rusty-bends-overhaul): a single GEMM owns every N tile of one
+    // TODO(proof #1217): a single GEMM owns every N tile of one
     // projection. The K reduction explicitly consumes two consecutive WDs.
     fn project(&self, a: &str, b: &str, c: &str, k: u64, n: u64) -> Result<Work> {
         let (a, b, c) = (self.t(a)?, self.b.bank(b)?, self.t(c)?);
@@ -654,7 +653,7 @@ impl Bound<'_> {
         };
         Ok(Work::Matrix(op))
     }
-    // TODO(rusty-bends-overhaul): each dense product covers its output rows
+    // TODO(proof #1217): each dense product covers its output rows
     // once; an FP8 product with a channel table is scaled in place after it.
     fn dense_ops(&self, d: &super::planner::Dense, ops: &mut Vec<Work>) -> Result<Option<String>> {
         let t = self.p.rows;
@@ -680,7 +679,7 @@ impl Bound<'_> {
                 if let Some(op) = self.by_rows([a, &w_name, &c_name], 8192, n)? {
                     ops.push(op);
                 } else if t > 64 && t.is_multiple_of(64) {
-                    // TODO(rusty-bends-overhaul): split rows into disjoint M=64 slices
+                    // TODO(proof #1217): split rows into disjoint M=64 slices
                     // so every BF16 Kn dense GEMM remains eligible for SDK mixed_tiles.
                     for j in 0..t / 64 {
                         let a_s = self.t(a)?.subspan(j * 64 * 8192 * 2, 64 * 8192 * 2)?;
@@ -699,7 +698,7 @@ impl Bound<'_> {
         } else if super::planner::by_halves(t, d.shape.k, d.shape.n) {
             self.halves([a, b, c], d.shape.k, d.shape.n, ops)?;
         } else if t >= 32 && (d.shape.k, d.shape.n) == (4096, 2048) {
-            // TODO(rusty-bends-overhaul): split rows only, retaining the same
+            // TODO(proof #1217): split rows only, retaining the same
             // reduction for each row and disjoint full-width stores.
             for j in 0..t / 16 {
                 let a = self.t(a)?.subspan(j * 16 * 4096 * 2, 16 * 4096 * 2)?;
@@ -708,7 +707,7 @@ impl Bound<'_> {
             }
         } else if t >= 64 && t.is_multiple_of(32) && (d.shape.k, d.shape.n) == (2048, 248320)
         {
-            // TODO(rusty-bends-overhaul): disjoint sets of 32 rows each keep
+            // TODO(proof #1217): disjoint sets of 32 rows each keep
             // every readout slice within one 64-WD list (61 tiles) and m <= 64.
             for j in 0..t / 32 {
                 let a = self.t(a)?.subspan(j * 32 * 2048 * 2, 32 * 2048 * 2)?;
@@ -716,7 +715,7 @@ impl Bound<'_> {
                 ops.push(Self::projection(a, self.b.bank(b)?, c, 32, 2048, 248320)?);
             }
         } else if t > 64 && t.is_multiple_of(64) {
-            // TODO(rusty-bends-overhaul): split M > 64 dense BF16 Kn products into
+            // TODO(proof #1217): split M > 64 dense BF16 Kn products into
             // disjoint M = 64 row halves so every multi-tile product stays eligible
             // for SDK prepare_tiled_mixed_pipeline (mixed_tiles requires m <= 64).
             let (k, n) = (d.shape.k, d.shape.n);
@@ -747,7 +746,7 @@ impl Bound<'_> {
     /// reading. One tile takes up to 512 rows of the 256 columns when it may deliver FP32 sums, which
     /// the activation then rounds as the product did. The four stream weights take the weights as the
     /// rows and the tile's rows as the columns.
-    // TODO(rusty-bends-overhaul): each product covers every row once and reduces over the whole K,
+    // TODO(proof #1217): each product covers every row once and reduces over the whole K,
     // and only a prompt-only tile takes a form whose reader expects it.
     fn wide_streams(&self, d: &super::planner::Dense) -> Result<Option<Vec<Work>>> {
         let t = u32::try_from(self.p.rows)?;
@@ -772,7 +771,7 @@ impl Bound<'_> {
 
     /// The product of a tile in whole panels with a weight the load also has by rows: all rows of the
     /// tile in one pass over it.
-    // TODO(rusty-bends-overhaul): the product covers every row and column once and rounds each result
+    // TODO(proof #1217): the product covers every row and column once and rounds each result
     // as the pieces of 64 rows with the weight by columns do.
     fn by_rows(&self, [a, w, c]: [&str; 3], k: u64, n: u64) -> Result<Option<Work>> {
         let t = self.p.rows;
@@ -802,8 +801,10 @@ impl Bound<'_> {
         for i in 0..2 {
             let (a, w, c) = (inputs.subspan(2 * i * t * half, 2 * t * half)?, w.subspan(2 * i * half * n, 2 * half * n)?, parts.subspan(4 * i * t * n, 4 * t * n)?);
             let [m, k, n] = [t, half, n].map(|v| v as u32);
-            let g = Fp32Gemm::new(m, k, n, BLayout::Kn, Bf16Matrix::new(a.address(), a.bytes(), k), Bf16Matrix::new(w.address(), w.bytes(), n), Fp32Matrix::new(c.address(), c.bytes(), n))
-                .map_err(|e| format!("half of K{} N{n}: {e}", 2 * k))?;
+            let g = direct_dense::preserve_qualified_short_rows(
+                Fp32Gemm::new(m, k, n, BLayout::Kn, Bf16Matrix::new(a.address(), a.bytes(), k), Bf16Matrix::new(w.address(), w.bytes(), n), Fp32Matrix::new(c.address(), c.bytes(), n))
+                    .map_err(|e| format!("half of K{} N{n}: {e}", 2 * k))?,
+            );
             ops.push(Work::Matrix(Operation::Fp32(g)));
         }
         let (p, args) = sum::of_two(parts, c)?;
@@ -822,7 +823,7 @@ impl Bound<'_> {
         if (a.bytes(), w.bytes(), c.bytes(), out.bytes()) != (t * k, k * n, 2 * t * n, 2 * t * n) {
             return Err(format!("incorrect FP8 operand extent at {}", d.node).into());
         }
-        // TODO(rusty-bends-overhaul): the products cover every row and column once, and a tile in
+        // TODO(proof #1217): the products cover every row and column once, and a tile in
         // whole panels reads the weight once a panel, not once in 64 rows.
         let rows = u32::try_from(t)?;
         if direct_dense::panel(rows) {
@@ -923,7 +924,7 @@ struct Sequence {
     recurrences: Vec<(std::ops::Range<usize>, Span)>,
 }
 impl Bound<'_> {
-    // TODO(rusty-bends-overhaul): one word per physical MME descriptor.
+    // TODO(proof #1217): one word per physical MME descriptor.
     // A route publisher replaces precisely one contiguous expert subgraph.
     #[cfg(test)]
     fn lower(&self, storage: Span) -> Result<Sequence> {
@@ -1043,7 +1044,7 @@ impl Bound<'_> {
                             }
                             hoisted.insert(mo);
                         }
-                        // TODO(rusty-bends-overhaul): every descriptor of a step has its own route
+                        // TODO(proof #1217): every descriptor of a step has its own route
                         // entry, all inside the panel's table.
                         let end = u64::from(cursor) + u64::from(batches * width.words());
                         if 4 * end > storage.bytes() {
@@ -1334,7 +1335,7 @@ pub(super) struct SteerBind {
 }
 
 impl SteerBind {
-    // TODO(rusty-bends-overhaul): steering spans are exact-sized, cache-line aligned, pairwise
+    // TODO(proof #1217): steering spans are exact-sized, cache-line aligned, pairwise
     // disjoint, and disjoint from the step's model, scratch, IDs and route storage.
     fn check(self, rows: u64, b: &RowsBindings<'_>, storage: Span, id_lines: Span) -> Result<()> {
         let row_bytes = STEER_ROW_BYTES.checked_mul(rows).ok_or("steering rows overflow")?;
@@ -1426,7 +1427,7 @@ impl SteerArena {
         Self::total_bytes_for(max_rows, 1)
     }
 
-    // TODO(rusty-bends-overhaul): `dir`, `doses`, `prefill_dose` (when slots > 1), `input`, and
+    // TODO(proof #1217): `dir`, `doses`, `prefill_dose` (when slots > 1), `input`, and
     // `discard` partition `span` without overlap, all cache-line aligned, and exact-sized.
     pub(super) fn cut_for(layer: usize, span: Span, max_rows: u64, slots: u32) -> Result<Self> {
         let total = Self::total_bytes_for(max_rows, slots)?;
@@ -1532,7 +1533,7 @@ fn steer_program(rows_per_slot: u32, slots: u32) -> Result<Program> {
     })
 }
 
-// TODO(rusty-bends-overhaul): matrix groups are independent within a level.
+// TODO(proof #1217): matrix groups are independent within a level.
 // The pinned SDK verifies all accesses, including overlapping producers.
 fn edges(ops: &[Work]) -> Vec<Vec<usize>> {
     let mut edges = Vec::with_capacity(ops.len());
@@ -1567,7 +1568,7 @@ impl Section<'_> {
 }
 
 impl Sequence {
-    // TODO(rusty-bends-overhaul): split only at layer boundaries so every
+    // TODO(proof #1217): split only at layer boundaries so every
     // section owns complete expert groups and preserves shared route offsets.
     fn sections(&self, plan: &RowsPlan) -> Result<Vec<Section<'_>>> {
         let n = self.ops.len();
@@ -1610,7 +1611,7 @@ impl Sequence {
             if end <= start || end - start > 4096 {
                 return Err("invalid target section size".into());
             }
-            // TODO(rusty-bends-overhaul): layer-local scratch may be reused
+            // TODO(proof #1217): layer-local scratch may be reused
             // beyond this interval only after all operations here have drained.
             if drained.is_some()
                 && self.labels[start..end].iter().any(|label| {
@@ -1661,7 +1662,7 @@ impl Sequence {
     /// `cores` the attention core of every layer too: from the index scores to the attention sums,
     /// which is all that differs between two [`Reach`]es of a step. The rest of the step is then
     /// loaded once for all of them.
-    // TODO(rusty-bends-overhaul): the parts of a section are its operations in order, each once,
+    // TODO(proof #1217): the parts of a section are its operations in order, each once,
     // a core or a recurrence holds no routed product, and the rest of the step is the same for
     // every reach.
     fn split(&self, plan: &RowsPlan, cores: bool) -> Result<Vec<Section<'_>>> {
@@ -1746,7 +1747,7 @@ impl<'a> Section<'a> {
     /// reads what both its own program and an earlier one wrote, so a part ends where no later
     /// operation reads across, or, within a product too long for one part, at any of its rows: then
     /// what reads the whole product starts another part.
-    // TODO(rusty-bends-overhaul): the parts hold every operation once and in order, none is empty,
+    // TODO(proof #1217): the parts hold every operation once and in order, none is empty,
     // no operation reads bytes of two parts of which one is its own, no part writes a byte twice, and
     // only a section without a routed product is cut.
     fn pieces(&self, tiles: u32) -> Vec<Section<'a>> {
@@ -1802,7 +1803,7 @@ impl<'a> Section<'a> {
     /// `build`s this section as one program or, an attention core, in as many as it takes: a
     /// program without routed products publishes once. `tiles` ([`PIECE_TILES`]) shrinks until
     /// every part fits, and the cores of a step share it. Programs built in vain go to `undo`.
-    // TODO(rusty-bends-overhaul): only the programs of one whole pass over the parts are returned.
+    // TODO(proof #1217): only the programs of one whole pass over the parts are returned.
     fn in_pieces<C, T>(
         &self,
         cx: &mut C,
@@ -1836,7 +1837,7 @@ impl<'a> Section<'a> {
 impl Section<'_> {
     fn controls(&self) -> Vec<Vec<usize>> {
         let mut mandatory = edges(self.ops);
-        // TODO(rusty-bends-overhaul): a publisher that reads and writes nothing of the products
+        // TODO(proof #1217): a publisher that reads and writes nothing of the products
         // before it still follows every kernel and expert train they follow. What reads those
         // products waits for them by their data.
         if self.beside {
@@ -1856,7 +1857,7 @@ impl Section<'_> {
             }
         }
         // The lists of a grouped expert pass overlap.
-        // TODO(rusty-bends-overhaul): the first step of a pass still follows what stands before it
+        // TODO(proof #1217): the first step of a pass still follows what stands before it
         // and what stands behind the pass its last step.
         let mut at = 0;
         let expert = |l: &String| l.split_once("_mw_").map(|(layer, _)| layer.to_string());
@@ -1867,7 +1868,7 @@ impl Section<'_> {
             }
             at += run.len();
         }
-        // TODO(rusty-bends-overhaul): cap the direct predecessor set of a
+        // TODO(proof #1217): cap the direct predecessor set of a
         // consumer of >64 independent writes (128/256 embedding rows or
         // 128/256/512 attention planes). The 32 chains cover every writer
         // without changing reduction order, keeping fan-in <= 32 <= 64.
@@ -1886,7 +1887,7 @@ impl Section<'_> {
             }
             start += g.len();
         }
-        // TODO(rusty-bends-overhaul): the row panels of one indexer product
+        // TODO(proof #1217): the row panels of one indexer product
         // run in INDEX_CHAINS chains, one after another in each, so that many
         // descriptors of it are in flight. Panels of several tiles run in one.
         let long: BTreeSet<&str> = self.labels.iter().zip(self.ops).filter(|(_, op)| !matches!(op, Work::Matrix(Operation::Fp32(m)) if m.tile_count() == 1))
@@ -1912,7 +1913,7 @@ fn panel(label: &str) -> Option<&str> {
     (product.ends_with("_qsa_dot") && index.bytes().all(|b| b.is_ascii_digit())).then_some(product)
 }
 
-// TODO(rusty-bends-overhaul): the model, the slab, the ID lines and the
+// TODO(proof #1217): the model, the slab, the ID lines and the
 // route words are disjoint, aligned spans of one checked HBM range.
 fn step_spans(p: &RowsPlan, routes: u64) -> Result<[Span; 4]> {
     let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
@@ -2163,7 +2164,7 @@ mod tests {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): an FP8 step lowers every FP8 product, cast
+    // TODO(proof #1217): an FP8 step lowers every FP8 product, cast
     // and expert layer once, on the same schedule for both parities.
     #[test]
     fn fp8_rows_lower_products_casts_and_experts() -> Result<()> {

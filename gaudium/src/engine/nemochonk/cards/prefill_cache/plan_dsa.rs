@@ -1,7 +1,9 @@
+//! The sparse attention of a prompt tile: its index scan and its attention.
+
 use super::mask::{stage_cache, Control};
 use super::compile::{append_dsa_steps, emit_mixer_write_boundary};
 use super::layout::{
-    push_compute, push_ctx_compute, FullSparseScanSite, NextReadSpec, PlannedPrefillDag, PrefillCtrlLayout,
+    push_compute, FullSparseScanSite, NextReadSpec, PlannedPrefillDag, PrefillCtrlLayout,
     PrefillDagKind, PrefillProgramKey,
 };
 use super::options::PrefillOptions;
@@ -107,7 +109,7 @@ pub(super) fn emit_sparse_mqa_mixer(
     // Sub-chunk Sparse MQA at <= PREFILL_MIXER_CHUNK_ROWS (1,024) so large-tile MoE prefill
     // (2,048 / 4,096) keeps attention/indexer scratch & DAG sizes identical to T=1,024 while
     // updating idx_k_cache / kv_cache and causal masks sequentially via `coff = c0` (bit-exact).
-    // TODO(rusty-bends-overhaul): sub-chunks partition 0..sub_rows contiguously; chunk c writes
+    // TODO(proof #1217): sub-chunks partition 0..sub_rows contiguously; chunk c writes
     // KV/indexer slots [cursor + c0 .. cursor + c0 + chunk_rows) before attending and before chunk c+1.
     let mut c0 = 0u32;
     while c0 < sub_rows {
@@ -184,7 +186,7 @@ impl AttnWork {
     /// Every key without a selection when all fit (`GAUDIUM_NEMO_DSA_DENSE_SHORT`), else the exact
     /// mask over the stored keys of a short context (`GAUDIUM_NEMO_DSA_CONTIG_KV`), else the
     /// gathered keys, all in waves of [`DSA_ATTN_WAVE_Q`] rows.
-    // TODO(rusty-bends-overhaul): exactly one way applies and its scratch fits what the tile leaves;
+    // TODO(proof #1217): exactly one way applies and its scratch fits what the tile leaves;
     // without both settings every tile gathers its keys. The first two clear the cache behind all
     // rows of their tile, so a tile with padded rows, whose commit wrote only the real ones, gathers.
     pub(super) fn plan(geom: DsaGeometry, keys: u32, rows: u32, padded: bool, sc: &mut ScratchBump) -> Result<Self, String> {
@@ -348,7 +350,6 @@ pub(super) fn emit_sparse_mqa_mixer_chunk(
             in_iq: s_iq,
             in_weff: s_weff,
             opos_sp: s_out_pos,
-            work_span: phase_work,
             cache,
             ctrl_s_cur_4: ctrl.s_cur_4,
         };
@@ -436,7 +437,7 @@ pub(super) fn emit_sparse_mqa_mixer_chunk(
                     append_dsa_steps(launcher, on_pinned, &part.steps, &[], &mut nodes)?;
                     dags.push(PlannedPrefillDag {
                         // The masked path just committed the index and scales as opaque words.
-                        // TODO(rusty-bends-overhaul): keep that copy separate from the typed SRAM
+                        // TODO(proof #1217): keep that copy separate from the typed SRAM
                         // scan. Only an adjacent index prep may join its first panel.
                         first_sram_panel: part.first_panel && idx_commit.is_empty(),
                         reach: part.reach,
@@ -539,7 +540,7 @@ pub(super) fn emit_sparse_mqa_mixer_chunk(
 
 /// The queries and weights an index scan reads, the steps that lead up to them and the last one,
 /// which also stores the keys of the `rows` rows. `out` holds the queries and weights, or else `sc`.
-// TODO(rusty-bends-overhaul): it writes only the index keys of its own rows.
+// TODO(proof #1217): it writes only the index keys of its own rows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn index_prep(
     geom: DsaGeometry,
@@ -593,7 +594,7 @@ fn scans_together(geom: DsaGeometry, active_keys: u32, rows: u32) -> bool {
 
 impl FullSparseScanSite {
     /// The queries, their weights and the positions of `rows` rows from `from` on.
-    // TODO(rusty-bends-overhaul): every part stays within the rows of its site.
+    // TODO(proof #1217): every part stays within the rows of its site.
     fn rows(&self, geom: DsaGeometry, from: u32, rows: u32) -> Result<[Span; 3], String> {
         let el = if geom.is_fp8_indexer() { 1 } else { 2 };
         let part = |s: Span, row_bytes: u64| {
@@ -711,35 +712,4 @@ fn scan_parts(
         parts.push(ScanPart { steps, reuse, first_panel: false, reach: None });
     }
     Ok(parts)
-}
-
-/// The programs of an index scan apart from the program that prepares its queries. They alone
-/// depend on the context length, so another length builds them again and shares the rest.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_index_scan(
-    launcher: &dyn PinnedLauncher,
-    on_pinned: &mut dyn FnMut(&Pinned) -> Result<(), String>,
-    geom: DsaGeometry,
-    sram: Option<Span>,
-    options: PrefillOptions,
-    site: FullSparseScanSite,
-    ctx_bucket: u32,
-    dags: &mut Vec<PlannedPrefillDag>,
-) -> Result<(), String> {
-    let keys = ctx_bucket.min(site.cache.max_len);
-    let stream_keys = keys.next_multiple_of(DSA_STREAM_TILE_K).min(site.cache.max_len);
-    let streams = sram.is_some() && prefer_sram_stream(geom, stream_keys, site.chunk_rows);
-    let mut sc = ScratchBump::new(site.work_span);
-    let parts = if !streams && scans_together(geom, keys, site.chunk_rows) {
-        let (steps, reuse) = scan_together(geom, keys, &site, &mut sc)?;
-        vec![ScanPart { steps, reuse, first_panel: false, reach: None }]
-    } else {
-        scan_parts(geom, sram, options, keys, &site, sc, &[])?
-    };
-    for (i, part) in parts.into_iter().enumerate() {
-        let mut nodes = Vec::new();
-        append_dsa_steps(launcher, on_pinned, &part.steps, &[], &mut nodes)?;
-        push_ctx_compute(dags, nodes, part.reuse, (i == 0).then_some(site), part.reach);
-    }
-    Ok(())
 }

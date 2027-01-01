@@ -152,7 +152,7 @@ pub struct NcParams {
 }
 
 /// Validates a layer count is at least 1 and at most `max_layers`.
-// TODO(rusty-bends-overhaul): prove every accepted trunk, vision, and MTP layer count satisfies 1 <= n <= max_layers.
+// TODO(proof #1217): prove every accepted trunk, vision, and MTP layer count satisfies 1 <= n <= max_layers.
 #[inline(always)]
 pub(super) fn check_layers(n: u64, max_layers: u64) -> Result<u64, u8>
     ensures bounded { (v : ℕ) → result ≡ Ok v → (1 ≤ v) × (v ≤ max_layers) }
@@ -257,7 +257,7 @@ fn read_nemochonk(
 }
 
 /// Parses and validates NemoChonk `params.json` with proven layer bounds against `max_layers`.
-// TODO(rusty-bends-overhaul): prove `gr_nemochonk_params` never panics and bounds trunk, vision, and MTP layers by `max_layers`.
+// TODO(proof #1217): prove `gr_nemochonk_params` never panics and bounds trunk, vision, and MTP layers by `max_layers`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_nemochonk_params(
     b: &[u8],

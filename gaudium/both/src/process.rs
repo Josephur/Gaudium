@@ -121,6 +121,12 @@ impl Command {
         self
     }
 
+    /// The program as `new` took it, for tests that check which one a command starts.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn get_program(&self) -> &OsStr {
+        self.command.get_program()
+    }
+
     /// The variables that were set or removed one by one, as the standard library's command gives them.
     pub fn get_envs(&self) -> std::process::CommandEnvs<'_> {
         self.command.get_envs()
@@ -240,7 +246,7 @@ impl Command {
         drop(input);
         drop(writers);
         let [stdout, stderr] = output;
-        // TODO(rusty-bends-overhaul): a launch never signals a target that has started.
+        // TODO(proof #1217): a launch never signals a target that has started.
         let mut child = Child {
             pid,
             state: State::Running(Arc::new(handle)),
@@ -269,6 +275,7 @@ impl Command {
     }
 }
 
+#[derive(Debug)]
 pub struct Output {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
@@ -326,7 +333,7 @@ impl Child {
         }
     }
 
-    // TODO(rusty-bends-overhaul): only the handle of the launch ever carries a signal.
+    // TODO(proof #1217): only the handle of the launch ever carries a signal.
     fn signal(&self, signal: i32) -> io::Result<()> {
         match &self.state {
             State::Running(handle) => linux::signal(handle, signal),
@@ -351,7 +358,7 @@ impl Child {
         self.signal(linux::SIGTERM)
     }
 
-    // TODO(rusty-bends-overhaul): an exit or a loss is final, and both release the handle.
+    // TODO(proof #1217): an exit or a loss is final, and both release the handle.
     fn reap(&mut self, block: bool) -> io::Result<Option<ExitStatus>> {
         let found = match &self.state {
             State::Exited(status) => return Ok(Some(*status)),

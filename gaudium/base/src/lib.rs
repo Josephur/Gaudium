@@ -18,11 +18,13 @@ pub mod heap_meter;
 pub mod host_clock;
 pub mod hostmem;
 pub mod hw_block;
+pub mod kernel_hash;
 pub mod log_behind;
 pub mod logit_row;
 pub mod own_files;
 pub mod prefix_park;
 pub mod rattle_bounds;
+pub mod sha256;
 pub mod signals;
 pub mod tls;
 pub mod tls_cert;
@@ -42,6 +44,6 @@ pub use gaudium_both::panic_guard;
 ))]
 pub use gaudium_both::{trial_panic, TRIAL_PANICS};
 pub use gaudium_files::{base64, json, safetensors};
-#[cfg(not(feature = "rusty-bends"))]
-pub use gaudium_snapshot::snapshot_hooks;
-pub use gaudium_snapshot::verified;
+pub use gaudium_decisions as decisions;
+/// The old name of [`decisions`], for branches that still use it.
+pub use gaudium_decisions as verified;

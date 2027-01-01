@@ -21,7 +21,7 @@
 //! The parking arena is part of the load's device plan, planned last: it takes what the context
 //! and everything else leave, up to the size asked for, and nothing when nothing is left.
 //!
-//! Every decision is the verified core's (`verified/prefix_park.bend`): where a piece lies in a
+//! Every decision is the decision crate's (`gaudium/decisions/src/prefix_park.rs`): where a piece lies in a
 //! slot and a slot in the arena, which position is parked and when, which slot is taken, which
 //! tiles a copy may skip, which entry a request is restored from, and the life of an entry.
 //!
@@ -33,8 +33,7 @@
 use super::prefix_cache::{shared_rows, ImageId, PrefixCache};
 use super::*;
 use crate::prefix_park::Config;
-pub use crate::synapse::device::HbmCopyStats;
-use crate::verified::{
+use crate::decisions::{
     hc_piece_len, hc_ring_floor, hc_save_ok, pc_boundary, pc_grant_checked, pc_request_may_reuse,
     pk_is_free, pk_may_plan_layout, pk_may_read, pk_must_park,
     pk_park_pick, pk_piece_off, pk_piece_ok,
@@ -45,6 +44,23 @@ use crate::verified::{
 };
 
 pub use crate::engine::shared::park::{ParkPlan, ParkReport};
+
+/// What one copy between two places of the card's memory did.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HbmCopyStats {
+    /// On the network DMA engines (else ordinary device-to-device copies).
+    pub edma: bool,
+    pub bytes: u64,
+    pub ranges: u64,
+    pub commands: u64,
+    /// Draining the device's streams before the copy.
+    pub drain_s: f64,
+    /// Encoding and handing over the commands.
+    pub submit_s: f64,
+    /// Waiting for the copy to end.
+    pub wait_s: f64,
+    pub wall_s: f64,
+}
 
 /// The geometry of an engine's K/V rows, state and rings, as a load knows it before it
 /// allocates.
@@ -225,7 +241,7 @@ impl SlotLayout {
     /// Offset in a slot of the drafter's rings.
     #[cfg(test)]
     pub fn ring_off(&self) -> u64 {
-        crate::verified::pk_ring_off(self.plan.runs, self.plan.cap_tiles, self.plan.piece, self.plan.state_bytes)
+        crate::decisions::pk_ring_off(self.plan.runs, self.plan.cap_tiles, self.plan.piece, self.plan.state_bytes)
     }
 }
 
@@ -603,7 +619,7 @@ impl ParkTier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verified::pk_may_plan;
+    use crate::decisions::pk_may_plan;
 
     fn geometry() -> ParkGeometry {
         // 32 caches of 4 heads, 512-byte rows, tiles of 512 rows, as the served model's trunk
@@ -622,7 +638,6 @@ mod tests {
         Config {
             bytes: (gb * (1u64 << 30) as f64) as u64,
             rows,
-            copy: Default::default(),
         }
     }
 

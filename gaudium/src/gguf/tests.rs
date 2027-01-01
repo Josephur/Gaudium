@@ -774,7 +774,7 @@ fn parallel_decode_matches_single_thread() {
 
 #[test]
 fn verified_padding_lands_on_the_alignment() {
-    // pins the padding formula the reader uses (the law only bounds it)
+    // pins the padding formula the reader uses
     for a in [1u64, 2, 8, 32, 64, 4096] {
         for x in 0..300u64 {
             let p = v::gg_pad(x, a);
@@ -1241,7 +1241,7 @@ fn a_file_set_up_for_longer_texts_says_so_in_the_model_description() {
 #[test]
 fn qwen35_mtp_head_comes_from_the_model_or_a_matching_file_beside_it() {
     use super::qwen35;
-    use crate::verified::QgHead;
+    use crate::decisions::QgHead;
     let dir = temp_dir("qwen35mtp");
     let full = dir.join("model-full.gguf");
     let bare = dir.join("model-bare.gguf");
@@ -1526,7 +1526,7 @@ fn qwen35_moe_gguf_matches_the_checkpoint() {
     );
 
     let (gs, head) = qwen35::open_store(&gguf, false).unwrap();
-    assert!(crate::verified::qgm_has_head(head), "the GGUF carries its MTP block");
+    assert!(crate::decisions::qgm_has_head(head), "the GGUF carries its MTP block");
     let cs = SafetensorsStore::open(&dir).unwrap();
     let last = b.n_experts - 1;
     let sampled = |n: &str| match n.split_once(".mlp.experts.") {
@@ -1659,4 +1659,24 @@ fn a_gguf_drafter_gives_the_server_its_block_width() {
     for p in [dir, ck, none] {
         fs::remove_dir_all(&p).unwrap();
     }
+}
+
+#[test]
+fn zero_shard_split_filename_returns_loader_error() {
+    let dir = temp_dir("zero_shard_split");
+    let mut b = Builder::new();
+    b.kv_str("general.architecture", "qwen3");
+    let bytes = b.build();
+
+    for name in ["model-00001-of-00000.gguf", "model-00000-of-00000.gguf"] {
+        let p = dir.join(name);
+        fs::write(&p, &bytes).unwrap();
+        let e = Gguf::open(&p).unwrap_err();
+        assert!(
+            e.to_string().contains("0 shards"),
+            "expected zero-shard loader error for {name}, got: {e}"
+        );
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
 }

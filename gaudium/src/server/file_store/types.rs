@@ -15,7 +15,7 @@ impl Owner {
 
     /// The holder of `key`.
     pub fn of_key(key: &str) -> Owner {
-        let digest = crate::synapse::recipe_cache::sha256_hex(key.as_bytes());
+        let digest = crate::sha256::sha256_hex(key.as_bytes());
         Owner(format!("key:{}", &digest[..32]))
     }
 

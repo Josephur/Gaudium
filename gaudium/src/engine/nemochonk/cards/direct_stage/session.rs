@@ -11,7 +11,7 @@ pub(crate) const ASYNC_BORDERS_ENV: &str = "GAUDIUM_NEMO_ASYNC_BORDERS";
 
 /// The border buffers per direction that `value` of [`ASYNC_BORDERS_ENV`] asks for. One is the
 /// default: two cost every step two on-card copies per hop, and a single user's steps never overlap.
-// TODO(rusty-bends-overhaul): the answer is 1 or 2, and 2 only for the value `1`.
+// TODO(proof #1217): the answer is 1 or 2, and 2 only for the value `1`.
 pub fn border_buffers_wanted(value: Option<&str>) -> Result<u32, String> {
     match value {
         None | Some("0") => Ok(1),
@@ -33,7 +33,7 @@ pub(crate) fn border_buffers_from_env() -> Result<u32, String> {
 /// `arena.border_tx` (`buffer_id = 0`) eliminates ALL compute/DMA/RDMA aliasing on both banks
 /// while leaving all cached programs (`prefill_cache`, `decode_stage_join`, `decode_cache`)
 /// completely unchanged with zero command-page duplication.
-// TODO(rusty-bends-overhaul): all planned border bank slices are pairwise disjoint, 128-byte
+// TODO(proof #1217): all planned border bank slices are pairwise disjoint, 128-byte
 // aligned (`CACHE_LINE`), fit strictly inside `0..total_bytes`, and are validated with `checked_hbm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BorderBanksLayout {
@@ -146,7 +146,7 @@ pub struct LiveCardSession {
 
 impl LiveCardSession {
     /// Resolves `(ResidentBuffer, capacity_bytes)` for a checked `CardSpan::buffer_id`.
-    // TODO(rusty-bends-overhaul): buffer_id 0 maps strictly to arena_buf and buffer_id 1 maps
+    // TODO(proof #1217): buffer_id 0 maps strictly to arena_buf and buffer_id 1 maps
     // strictly to border_banks_buf; every PDMA read/write verifies offset + bytes <= capacity.
     fn resolve_buffer(&self, span: CardSpan) -> Result<ResidentBuffer, String> {
         let (buf, base) = match span.buffer_id {
@@ -200,9 +200,7 @@ impl LiveCardSession {
         dags: &[&PreparedDag],
     ) -> Result<(), String> {
         let ticket = self.sram_guard.begin_submit(program_name, sram_ranges)?;
-        let timing = self.timing.as_mut().filter(|_| {
-            program_name.starts_with("cached_decode_") || program_name.starts_with("cached_mtp_")
-        });
+        let timing = self.timing.as_mut().filter(|t| timed_submission(program_name, t.v2));
         let res = match timing {
             Some(t) => t.submit(&mut self.session, program_name, dags, streamed),
             None => submit(&mut self.session, dags, streamed),
@@ -361,9 +359,7 @@ impl KernelBank {
         }
         let text = Object::elf(&raw, ".text")
             .map_err(|e| format!("extract .text from {file}: {e}"))?;
-        let auth = spec
-            .authenticate(text)
-            .map_err(|e| format!("authenticate {file}: {e}"))?;
+        let auth = crate::engine::direct_abi::admit(file, *spec, text, None)?;
         let handle = session
             .stage_kernel(&auth)
             .map_err(|e| PrepareError::kernel(file, &e.to_string()))?;
@@ -543,11 +539,31 @@ fn submit(session: &mut DagSession, dags: &[&PreparedDag], streamed: bool) -> Re
 pub(super) struct SequenceTiming {
     pub(super) rank: usize,
     pub(super) marks: bool,
+    pub(super) v2: bool,
     pub(super) last_return: Option<Instant>,
 }
 
+// Preserve existing exact-format window numbering. V2 also counts packed
+// verification and the cached expert calls within a prompt tile.
+fn timed_submission(name: &str, v2: bool) -> bool {
+    name.starts_with("cached_decode_") || name.starts_with("cached_mtp_")
+        || (v2 && (name.starts_with("packed_decode_") || name.starts_with("wide_moe_cached_")))
+}
+
+#[test]
+fn v2_timing_counts_cached_experts_and_packed_steps_only_in_v2_windows() {
+    for v2 in [false, true] {
+        assert!(timed_submission("cached_decode_s2_T1", v2));
+        assert!(timed_submission("cached_mtp_chain_d3", v2));
+        assert_eq!(timed_submission("packed_decode_s1_M2_T8", v2), v2);
+        assert_eq!(timed_submission("wide_moe_cached_blk3_T1024", v2), v2);
+        assert!(!timed_submission("wide_moe_uncached_blk3_T1024", v2));
+        assert!(!timed_submission("cached_prefill_plain_s0_T1024", v2));
+    }
+}
+
 impl SequenceTiming {
-    // TODO(rusty-bends-overhaul): a selected sequence executes once, in order, inside the ordinary SRAM guard. Never replay after a partial capture.
+    // TODO(proof #1217): a selected sequence executes once, in order, inside the ordinary SRAM guard. Never replay after a partial capture.
     fn submit(&mut self, s: &mut DagSession, name: &str, dags: &[&PreparedDag], streamed: bool) -> Result<(), String> {
         use crate::engine::direct_trace::{capture, mark_step, Split};
         let start = Instant::now();

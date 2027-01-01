@@ -7,7 +7,7 @@ use super::*;
 /// written to `S_ckpt` / `cs_ckpt` (flags: per-row checkpoints, final `S_out` / `cs_out` skipped).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_linear_layer_ckpt(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -42,7 +42,7 @@ pub(super) fn append_linear_layer_ckpt(
 /// batched step).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_gdn_ckpt_core(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     qkvz: TensorId,
     ba: TensorId,
@@ -59,16 +59,16 @@ pub(crate) fn append_gdn_ckpt_core(
     let hvp = spec.gdn_hvp();
 
     let conv_w =
-        gb.get_or_add_persistent_tensor(format!("{wpfx}conv_w"), SynDataType::Float, &[qkv, 4]);
+        gb.get_or_add_persistent_tensor(format!("{wpfx}conv_w"), DataType::Float, &[qkv, 4]);
     let conv_b =
-        gb.get_or_add_persistent_tensor(format!("{wpfx}conv_b"), SynDataType::Float, &[qkv]);
-    let cs_in = gb.add_persistent_tensor(format!("{spfx}cs_in"), SynDataType::Float, &[qkv, 3, ns]);
-    let cs_out = gb.add_persistent_tensor(format!("{spfx}cs_out"), SynDataType::Float, &[qkv, 3]);
+        gb.get_or_add_persistent_tensor(format!("{wpfx}conv_b"), DataType::Float, &[qkv]);
+    let cs_in = gb.add_persistent_tensor(format!("{spfx}cs_in"), DataType::Float, &[qkv, 3, ns]);
+    let cs_out = gb.add_persistent_tensor(format!("{spfx}cs_out"), DataType::Float, &[qkv, 3]);
     let cs_ckpt =
-        gb.add_persistent_tensor(format!("{spfx}cs_ckpt"), SynDataType::Float, &[qkv, 3, t]);
-    let q = gb.add_intermediate(format!("{spfx}q"), SynDataType::Float, &[dl, hv, t]);
-    let k = gb.add_intermediate(format!("{spfx}k"), SynDataType::Float, &[dl, hv, t]);
-    let v = gb.add_intermediate(format!("{spfx}v"), SynDataType::Float, &[dl, hv, t]);
+        gb.add_persistent_tensor(format!("{spfx}cs_ckpt"), DataType::Float, &[qkv, 3, t]);
+    let q = gb.add_intermediate(format!("{spfx}q"), DataType::Float, &[dl, hv, t]);
+    let k = gb.add_intermediate(format!("{spfx}k"), DataType::Float, &[dl, hv, t]);
+    let v = gb.add_intermediate(format!("{spfx}v"), DataType::Float, &[dl, hv, t]);
     gb.add_node(
         "gaudium_gdn_prep",
         format!("{spfx}gdn_prep"),
@@ -77,11 +77,11 @@ pub(crate) fn append_gdn_ckpt_core(
         &u32_params(&[2 | 16]),
     );
 
-    let a_log = gb.get_or_add_persistent_tensor(format!("{wpfx}A_log"), SynDataType::Float, &[hvp]);
+    let a_log = gb.get_or_add_persistent_tensor(format!("{wpfx}A_log"), DataType::Float, &[hvp]);
     let dt_bias =
-        gb.get_or_add_persistent_tensor(format!("{wpfx}dt_bias"), SynDataType::Float, &[hvp]);
-    let eg = gb.add_intermediate(format!("{spfx}eg"), SynDataType::Float, &[hvp, t]);
-    let beta = gb.add_intermediate(format!("{spfx}beta"), SynDataType::Float, &[hvp, t]);
+        gb.get_or_add_persistent_tensor(format!("{wpfx}dt_bias"), DataType::Float, &[hvp]);
+    let eg = gb.add_intermediate(format!("{spfx}eg"), DataType::Float, &[hvp, t]);
+    let beta = gb.add_intermediate(format!("{spfx}beta"), DataType::Float, &[hvp, t]);
     gb.add_node(
         "gaudium_gdn_gate",
         format!("{spfx}gdn_gate"),
@@ -92,17 +92,17 @@ pub(crate) fn append_gdn_ckpt_core(
 
     let s_in = gb.add_persistent_tensor(
         format!("{spfx}S_in"),
-        SynDataType::Float,
+        DataType::Float,
         &[64, 256, hv, ns],
     );
     let s_out =
-        gb.add_persistent_tensor(format!("{spfx}S_out"), SynDataType::Float, &[64, 256, hv]);
+        gb.add_persistent_tensor(format!("{spfx}S_out"), DataType::Float, &[64, 256, hv]);
     let s_ckpt = gb.add_persistent_tensor(
         format!("{spfx}S_ckpt"),
-        SynDataType::Float,
+        DataType::Float,
         &[64, 256, hv, t],
     );
-    let o = gb.add_intermediate(format!("{spfx}o"), SynDataType::Float, &[dl, hv, t]);
+    let o = gb.add_intermediate(format!("{spfx}o"), DataType::Float, &[dl, hv, t]);
     // [step] the same rows through the kernel build with vector-loaded gate scalars when the
     // step family carries it (bit-identical outputs)
     let gdn_guid = if fast_rows {
@@ -119,15 +119,15 @@ pub(crate) fn append_gdn_ckpt_core(
     );
 
     let norm_w =
-        gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), SynDataType::Float, &[dl]);
+        gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), DataType::Float, &[dl]);
     if super::super::can_fuse_gdn_post_fp8(gb, spec, spfx, wpfx) {
         let cs = gb.get_or_add_persistent_tensor(
             format!("{wpfx}core_cs"),
-            SynDataType::Float,
+            DataType::Float,
             &[1],
         );
         let core_xq =
-            gb.add_intermediate(format!("{spfx}core_xq"), SynDataType::Fp8_143, &[hv * dl, t]);
+            gb.add_intermediate(format!("{spfx}core_xq"), DataType::Fp8_143, &[hv * dl, t]);
         gb.add_node(
             "gaudium_gdn_post_fp8",
             format!("{spfx}gdn_post"),
@@ -137,7 +137,7 @@ pub(crate) fn append_gdn_ckpt_core(
         );
         return core_xq;
     }
-    let core = gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t]);
+    let core = gb.add_intermediate(format!("{spfx}core"), DataType::Bf16, &[hv * dl, t]);
     gb.add_node(
         "gaudium_gdn_post",
         format!("{spfx}gdn_post"),
@@ -148,24 +148,10 @@ pub(crate) fn append_gdn_ckpt_core(
     core
 }
 
-/// Neutral speculative step graph for `t` verify rows over `nch` KV chunks.
-pub(crate) fn build_spec_step_graph_ir(
-    spec: &ModelSpec,
-    lmax: u64,
-    nch: u64,
-    t: u64,
-    ns: u64,
-    drafter: Option<&dspine::DSpineCfg>,
-    elf_hashes: &[(String, String)],
-) -> NeutralGraph {
-    build_spec_step_graph_as_ir(spec, lmax, nch, t, ns, drafter, elf_hashes, false)
-}
-
 /// Builds the speculative step graph for `t` verify rows over `nch` KV chunks.
 ///
 /// `ns` = slots of the DeltaNet state rings (the widest step's rows), `drafter` = the device
 /// drafter appended after the accept (None: verify + accept only, the host supplies `ids`).
-#[cfg(test)]
 pub fn build_spec_step_graph(
     spec: &ModelSpec,
     lmax: u64,
@@ -175,7 +161,7 @@ pub fn build_spec_step_graph(
     drafter: Option<&dspine::DSpineCfg>,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    build_spec_step_graph_as_ir(spec, lmax, nch, t, ns, drafter, elf_hashes, false).into()
+    build_spec_step_graph_as(spec, lmax, nch, t, ns, drafter, elf_hashes, false)
 }
 
 /// [`build_spec_step_graph`], or (`sampled`) the step of a sampled request: every verify row
@@ -193,20 +179,6 @@ pub fn build_spec_step_graph_as(
     elf_hashes: &[(String, String)],
     sampled: bool,
 ) -> GraphBuilder {
-    build_spec_step_graph_as_ir(spec, lmax, nch, t, ns, drafter, elf_hashes, sampled).into()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_spec_step_graph_as_ir(
-    spec: &ModelSpec,
-    lmax: u64,
-    nch: u64,
-    t: u64,
-    ns: u64,
-    drafter: Option<&dspine::DSpineCfg>,
-    elf_hashes: &[(String, String)],
-    sampled: bool,
-) -> NeutralGraph {
     let kind = if drafter.is_some() { "ds" } else { "vf" };
     let fam = if sampled { "s" } else { "" };
     // [step] the replay form of the DeltaNet verify rows is a family of its own (other kernel,
@@ -225,7 +197,7 @@ pub(crate) fn build_spec_step_graph_as_ir(
     // [step] checkpoint form with the vector-scalar row kernel (same family name: same graph
     // but for the kernel, which the fingerprint records)
     let gdn_fast = elf_hashes.iter().any(|(k, _)| k == GDNV_ELF);
-    let mut gb = NeutralGraph::new(format!("g_spec_{kind}{fam}_T{t}_C{nch}"));
+    let mut gb = GraphBuilder::new(format!("g_spec_{kind}{fam}_T{t}_C{nch}"));
     // The checkpointing DeltaNet layer builder below does not go through the K=0 layer builders
     // that select the weight precision, so select it for the whole step graph here.
     gb.set_fp8_weights(spec.fp8_weights);
@@ -235,13 +207,13 @@ pub(crate) fn build_spec_step_graph_as_ir(
 
     let table = gb.get_or_add_persistent_tensor(
         "embed_table",
-        SynDataType::Bf16,
+        DataType::Bf16,
         &[spec.hidden, spec.vocab],
     );
-    let ids = gb.add_persistent_tensor("ids", SynDataType::Int32, &[t]);
-    let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
-    let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
-    let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
+    let ids = gb.add_persistent_tensor("ids", DataType::Int32, &[t]);
+    let cursor = gb.add_persistent_tensor("cursor", DataType::Int32, &[1]);
+    let rope_c = gb.get_or_add_persistent_tensor("rope_c", DataType::Float, &[128, lmax]);
+    let rope_s = gb.get_or_add_persistent_tensor("rope_s", DataType::Float, &[128, lmax]);
     // [gate] a gated step (greedy family of a DSpine drafter with `gate`): `a_in` = [the state
     // slot, the valid rows, ..] (`dspine::GATE_WORDS`), and the recurrent kernels skip the rows
     // past the valid ones
@@ -249,14 +221,14 @@ pub(crate) fn build_spec_step_graph_as_ir(
     let slot = if spec.n_linear_layers() > 0 {
         Some(gb.add_persistent_tensor(
             "a_in",
-            SynDataType::Int32,
+            DataType::Int32,
             &[if gate { dspine::GATE_WORDS } else { 1 }],
         ))
     } else {
         None
     };
 
-    let mut x = gb.add_persistent_tensor("x0", SynDataType::Bf16, &[spec.hidden, t]);
+    let mut x = gb.add_persistent_tensor("x0", DataType::Bf16, &[spec.hidden, t]);
     gb.op_gather_bf16("embed", table, ids, x, 1);
 
     let mut h_pre: Option<TensorId> = None;
@@ -329,24 +301,24 @@ pub(crate) fn build_spec_step_graph_as_ir(
         };
         crate::engine::sampler::append_sampler(&mut gb, logits, spec.vocab, t, &at, "tokens")
     } else {
-        let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, t]);
+        let tokens = gb.add_persistent_tensor("tokens", DataType::Int32, &[1, t]);
         gb.op_argmax_bf16("argmax", logits, tokens, 0);
         tokens
     };
 
     // chain tables: parent[t] = t - 1, depth[t] = t (bound to the shared iota buffers)
-    let parent = gb.get_or_add_persistent_tensor("sp_parent", SynDataType::Int32, &[t]);
-    let depth = gb.get_or_add_persistent_tensor("sp_depth", SynDataType::Int32, &[t]);
+    let parent = gb.get_or_add_persistent_tensor("sp_parent", DataType::Int32, &[t]);
+    let depth = gb.get_or_add_persistent_tensor("sp_depth", DataType::Int32, &[t]);
     // [gate] the accept of a gated step takes no draft from a row that was not computed, and
     // its accepted row goes to the drafter's walk, which writes `a_out` = [it, the valid rows]
     let a_out = gb.add_persistent_tensor(
         if gate { dspine::GATE_ACCEPTED } else { "a_out" },
-        SynDataType::Int32,
+        DataType::Int32,
         &[1],
     );
-    let cursor_out = gb.add_persistent_tensor("cursor_out", SynDataType::Int32, &[1]);
-    let emitted = gb.add_persistent_tensor("emitted", SynDataType::Int32, &[t]);
-    let fix_out = gb.add_persistent_tensor("fix_out", SynDataType::Int32, &[2]);
+    let cursor_out = gb.add_persistent_tensor("cursor_out", DataType::Int32, &[1]);
+    let emitted = gb.add_persistent_tensor("emitted", DataType::Int32, &[t]);
+    let fix_out = gb.add_persistent_tensor("fix_out", DataType::Int32, &[2]);
     if gate {
         let a_in = slot.expect("a gated step is a hybrid model's");
         gb.add_node(

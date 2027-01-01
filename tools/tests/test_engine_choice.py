@@ -28,10 +28,26 @@ class Building(unittest.TestCase):
     def ask(self, *args):
         return subprocess.run([sys.executable, "-B", TOOL, *args], capture_output=True, text=True, timeout=60)
 
-    def test_cargo_stays_the_default_until_the_card_qualification(self):
-        """Change this test in the pull request that holds the results of issue #974."""
-        self.assertEqual(self.ask("builder").stdout, "cargo\n")
-        self.assertEqual(self.ask("command").stdout, "cargo build --release --locked --features release\n")
+    def test_native_is_the_default_and_cargo_one_option_away(self):
+        self.assertEqual(self.ask("builder").stdout, "native\n")
+        self.assertEqual(shlex.split(self.ask("command").stdout), [str(ROOT / "tools/rattle/native"), "gaudium"])
+        self.assertEqual(self.ask("command", "--builder", "cargo").stdout,
+                         "cargo build --release --locked --features release\n")
+
+    def test_a_plain_build_without_the_compiler_names_the_other_build(self):
+        for home, options, missing in ((None, [], "RATTLE_HOME and --sdk"), ("", ["--sdk", "S"], "RATTLE_HOME"),
+                                       ("/rattle", ["--no-cache"], "--sdk")):
+            env = {k: v for k, v in engine.os.environ.items() if k != "RATTLE_HOME"}
+            if home is not None:
+                env["RATTLE_HOME"] = home
+            with self.subTest(missing=missing), patch.dict(engine.os.environ, env, clear=True):
+                done = self.ask("build", *options)
+                self.assertEqual((done.returncode, done.stdout), (1, ""))
+                self.assertIn(f"needs {missing}: ", done.stderr)
+                self.assertIn("build --builder cargo", done.stderr)
+        with patch.dict(engine.os.environ, {"RATTLE_HOME": "/rattle"}):
+            for options in (["--sdk", "S"], ["--sdk=S"]):
+                engine.check_inputs(options)
 
     def test_the_native_builder_is_the_driver_with_its_options(self):
         with tempfile.TemporaryDirectory(prefix="check out ") as folder:
@@ -44,7 +60,7 @@ class Building(unittest.TestCase):
                                        "--no-cache"], capture_output=True, text=True, timeout=60)
                 self.assertEqual(shlex.split(done.stdout), [
                     str(driver / "tools/rattle/native"), "gaudium", "--sdk", "S D", "--no-cache"], done.stderr)
-        done = self.ask("command", "--sdk", "SDK")
+        done = self.ask("command", "--builder", "cargo", "--sdk", "SDK")
         self.assertEqual(done.returncode, 1)
         self.assertIn("only the native builder", done.stderr)
 
@@ -161,8 +177,27 @@ class Staging(unittest.TestCase):
         self.run_tool("use", self.release, "cargo")
         self.assertEqual(self.active(), self.cargo.read_bytes())
 
-    def test_cargo_is_what_stage_chooses_by_itself(self):
+    def test_native_is_what_stage_chooses_by_itself(self):
+        self.refuse("no native executable was given.*--use cargo", "stage", self.release, "--cargo", self.cargo)
         self.run_tool("stage", self.release, "--cargo", self.cargo, "--native", self.native)
+        self.assertEqual(self.active(), self.native.read_bytes())
+
+    def test_a_system_with_an_older_glibc_is_named(self):
+        for name in ("native", "cargo"):
+            with self.subTest(name):
+                good = getattr(self, name)
+                path = self.program(name, "")
+                path.write_text("#!/bin/sh\nfor v in 2.4 2.38 2.34; do echo \"$0: /lib/libc.so.6: version "
+                                "\\`GLIBC_$v' not found (required by $0)\" >&2; done\n"
+                                "echo \"$0: /lib/libc.so.6: weak version \\`GLIBC_2.39' not found (required by $0)\" >&2\nexit 1\n")
+                if name == "native":
+                    self.record(path)
+                self.refuse(rf"the {name} executable needs glibc 2\.38 or later, and this system has glibc \d")
+                self.assertEqual(path, good)
+                self.program(name, f"0.0.3 ({COMMIT}{', OpenRattle, unproved link' if name == 'native' else ''})")
+        # A weak version is a warning of the loader, and the program runs.
+        self.cargo.write_text(self.cargo.read_text().replace("echo", "echo \"$0: libc.so.6: weak version \\`GLIBC_2.39' not found\" >&2\necho", 1))
+        self.stage(use="cargo")
         self.assertEqual(self.active(), self.cargo.read_bytes())
 
     def test_a_native_executable_needs_the_cargo_one_of_its_commit(self):
@@ -170,7 +205,7 @@ class Staging(unittest.TestCase):
             self.run_tool("stage", self.release, "--native", self.native)
         self.cargo = self.program("cargo", "0.0.3 (ba9876543210)")
         self.refuse("different commits")
-        self.run_tool("stage", self.release, "--cargo", self.cargo)
+        self.run_tool("stage", self.release, "--cargo", self.cargo, "--use", "cargo")
         self.refuse("no native executable is staged", "use", self.release, "native")
 
     def test_a_processor_below_the_level_is_refused_before_the_program_runs(self):
@@ -217,7 +252,7 @@ class Staging(unittest.TestCase):
         self.refuse("is not the cargo executable .* again", "status", self.release)
         self.run_tool("use", self.release, "cargo")
         self.assertIn("engine: cargo", self.run_tool("status", self.release))
-        self.refuse("already has a choice", "stage", self.release, "--cargo", self.cargo)
+        self.refuse("already has a choice", "stage", self.release, "--cargo", self.cargo, "--use", "cargo")
         self.refuse("lost or damaged", "status", self.root / "cargo")
 
     def test_a_first_stage_that_is_killed_leaves_a_way_back(self):

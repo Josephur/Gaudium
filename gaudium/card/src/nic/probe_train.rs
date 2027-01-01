@@ -124,7 +124,7 @@ fn occurrences(text: &[u8], mark: &[u8]) -> Vec<(usize, usize)> {
 
 /// The labels of every reply token: row `g` is the hidden state that read token `g`, so its
 /// "uncertain" label is about token `g + 1`, the one it gave.
-// TODO(rusty-bends-overhaul): a token that carries a mark (fence, reasoning tag) has no
+// TODO(proof #1217): a token that carries a mark (fence, reasoning tag) has no
 // code/reasoning label; a language label is never set on a token inside a fence.
 pub fn label_reply(r: &Reply<'_>) -> Vec<Labels> {
     let n = r.pieces.len();
@@ -392,7 +392,7 @@ pub enum Outcome {
 
 /// Scores signed-byte weights on `rows` with the integers the card computes: `None` when a
 /// product leaves the core's 32 bits, or one class is missing.
-// TODO(rusty-bends-overhaul): every scored product fits the firmware's i32 result.
+// TODO(proof #1217): every scored product fits the firmware's i32 result.
 pub fn score(data: &Data, rows: &[u32], label: usize, weights: &[i8], unit: f64, bias: f64) -> Option<Score> {
     if weights.len() != data.hidden || rows.is_empty() {
         return None;
@@ -560,7 +560,7 @@ pub fn probe_set(model: &str, layer: u64, hidden: u64, x_base: i32, outcomes: &[
             _ => None,
         })
         .collect();
-    (!probes.is_empty()).then(|| ProbeSet { model: model.to_string(), layer, hidden, x_base, probes })
+    (!probes.is_empty()).then(|| ProbeSet { model: model.to_string(), layer, hidden, x_base, fingerprint: None, probes })
 }
 
 #[cfg(test)]

@@ -445,7 +445,7 @@ pub(crate) struct ResidentTable {
 
 impl ResidentTable {
     /// How many leading chunks fit within `target_bytes` (charging exact base-page mapped sizes).
-    // TODO(rusty-bends-overhaul): target chunk count never charges more mapped bytes than target_bytes and never exceeds total chunks.
+    // TODO(proof #1217): target chunk count never charges more mapped bytes than target_bytes and never exceeds total chunks.
     pub(crate) fn chunks_for_budget(
         total_rows: u64,
         row_width: usize,
@@ -693,7 +693,7 @@ impl ResidentTable {
 
 impl Drop for ResidentTable {
     fn drop(&mut self) {
-        // TODO(rusty-bends-overhaul): stopping the background loader and joining its thread happens before any chunk AnonMap is unmapped.
+        // TODO(proof #1217): stopping the background loader and joining its thread happens before any chunk AnonMap is unmapped.
         {
             let _g = self.inner.stop_lock.lock().unwrap();
             self.inner.stop.store(true, Ordering::Release);
@@ -729,7 +729,7 @@ impl GroupTable {
         Self { seen, dtype, chunk_rows, row_width }
     }
 
-    // TODO(rusty-bends-overhaul): a row comes whole from its own place in a chunk that is there, or not at all.
+    // TODO(proof #1217): a row comes whole from its own place in a chunk that is there, or not at all.
     #[inline]
     fn try_read_row(&self, row: u64, dst: &mut [u8]) -> bool {
         let Some(chunk) = self.seen.chunk((row / self.chunk_rows) as usize) else { return false };

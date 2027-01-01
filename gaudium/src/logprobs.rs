@@ -26,16 +26,16 @@ use std::sync::{Arc, Mutex};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::logit_row::Row;
 use crate::sampler::{row_support, DevSampleParams, F_GREEDY};
-use crate::verified;
+use crate::decisions;
 
 /// Most alternatives one token may report (the request range of `top_logprobs`).
 pub fn max_top() -> u64 {
-    verified::lp_top_cap()
+    decisions::lp_top_cap()
 }
 
 /// Is a request's `top_logprobs` accepted?
 pub fn top_ok(n: u64) -> bool {
-    verified::lp_top_ok(n)
+    decisions::lp_top_ok(n)
 }
 
 /// One emitted token's log-probability and its most likely alternatives (highest logit first,
@@ -89,7 +89,7 @@ impl RowFile {
         (f.forced, f.read) = (forced, 0);
     }
 
-    // TODO(rusty-bends-overhaul): of a request only the first `forced` rows are handed to the file, in
+    // TODO(proof #1217): of a request only the first `forced` rows are handed to the file, in
     // order; the count is the number of whole rows handed over; no row follows one that failed.
     fn write(&self, row: impl Iterator<Item = u16>) {
         use std::io::Write;
@@ -107,7 +107,7 @@ impl RowFile {
     /// Ends a request that emitted `emitted` tokens, at least its forced ones. A row read twice or not at
     /// all would shift the ones behind it, so there has to be one for every token. The number of rows
     /// written since the file was made.
-    // TODO(rusty-bends-overhaul): Ok only if the request wrote exactly one row for each forced position.
+    // TODO(proof #1217): Ok only if the request wrote exactly one row for each forced position.
     pub fn finish(&self, emitted: u64) -> Result<u64, String> {
         let (forced, read) = {
             let f = self.0.lock().unwrap();
@@ -139,7 +139,7 @@ impl StagedRows {
         Self::beside_with(destination, |from, to| std::fs::hard_link(from, to))
     }
 
-    // TODO(rusty-bends-overhaul): staging refuses folders without hard links before any card run
+    // TODO(proof #1217): staging refuses folders without hard links before any card run
     // and removes its temporary file if the link check fails.
     fn beside_with(
         destination: &Path,
@@ -182,7 +182,7 @@ impl StagedRows {
     }
 
     /// Publish a complete, flushed stream. A concurrent writer keeps its file.
-    // TODO(rusty-bends-overhaul): Publication leaves an existing destination intact and makes only flushed rows visible.
+    // TODO(proof #1217): Publication leaves an existing destination intact and makes only flushed rows visible.
     pub fn publish(self, destination: &Path) -> Result<(), String> {
         if self.rows.flush()? == 0 {
             return Err("no rows were scored".into());
@@ -257,7 +257,7 @@ thread_local! {
         std::cell::RefCell::new(vec![0; 1 << 16].try_into().expect("one count per bit pattern"));
 }
 
-// TODO(rusty-bends-overhaul): every value above minus infinity that occurs is listed once with its
+// TODO(proof #1217): every value above minus infinity that occurs is listed once with its
 // count, in strictly descending order (+0 before -0); minus infinity and NaN never are.
 /// The values above minus infinity that `each` counts, the largest first, with their counts.
 fn values(each: impl FnOnce(&mut Counts)) -> Vec<(u16, u32)> {
@@ -338,7 +338,7 @@ pub fn row_logprobs_u16(
         out.logprob = scaled(v) - lse;
     }
     // the alternatives: the highest values that hold the first `want` tokens
-    let want = verified::lp_top_count(top, support);
+    let want = decisions::lp_top_count(top, support);
     let mut seen = 0;
     let least = values.iter().find(|&&(_, n)| {
         seen += u64::from(n);
@@ -362,7 +362,7 @@ pub fn row_logprobs_u16(
 /// directly from the FP32 scores (treating `-0.0` as `0.0` so ties break strictly by smaller token
 /// ID, matching on-card FP32 argmax). Sampled rows (`temperature > 0`) use the BF16 sampler
 /// distribution and therefore round once to BF16 and delegate to [`row_logprobs_u16`].
-// TODO(rusty-bends-overhaul): greedy FP32 logprobs exclude -inf/NaN, order top alternatives by
+// TODO(proof #1217): greedy FP32 logprobs exclude -inf/NaN, order top alternatives by
 // descending FP32 logit then ascending token ID, and preserve `lp_top_count`.
 pub fn row_logprobs_f32(
     row: &[f32],
@@ -414,7 +414,7 @@ pub fn row_logprobs_f32(
         return out;
     }
 
-    let want = verified::lp_top_count(top, support) as usize;
+    let want = decisions::lp_top_count(top, support) as usize;
     let mut heap = BinaryHeap::<WorstFirst>::with_capacity(want);
     let mut sum = 0.0f64;
     let m64 = m as f64;
@@ -705,27 +705,27 @@ mod tests {
         }
     }
 
-    /// Today's host ring (the laws bound it; the layout itself is pinned here): one slot per
+    /// Pin the host ring layout. It has one slot per
     /// launch parity, as many rows as the widest launch, slot 1 right after slot 0.
     #[test]
     fn host_ring_layout_today() {
         let rb = 248_320 * 2; // one BF16 row of the Qwen3.8 vocabulary
-        assert_eq!(verified::lp_ring_rows(0), 1, "no drafter: one-row steps");
-        assert_eq!(verified::lp_ring_rows(16), 16);
-        let cap = verified::lp_ring_rows(16);
-        let ring = verified::lp_ring_bytes(cap, rb);
+        assert_eq!(decisions::lp_ring_rows(0), 1, "no drafter: one-row steps");
+        assert_eq!(decisions::lp_ring_rows(16), 16);
+        let cap = decisions::lp_ring_rows(16);
+        let ring = decisions::lp_ring_bytes(cap, rb);
         assert_eq!(ring, 2 * 16 * rb);
         assert!(ring < 16 << 20, "about 15 MiB for a 16-row verify block");
-        assert_eq!(verified::lp_slot_start(0, cap, rb), 0);
-        assert_eq!(verified::lp_slot_start(1, cap, rb), 16 * rb);
+        assert_eq!(decisions::lp_slot_start(0, cap, rb), 0);
+        assert_eq!(decisions::lp_slot_start(1, cap, rb), 16 * rb);
         // a copy goes into either parity's slot when it fits, never into a third one
-        assert!(verified::lp_slot_ok(0, 16, cap) && verified::lp_slot_ok(1, 1, cap));
-        assert!(!verified::lp_slot_ok(2, 1, cap));
-        assert!(!verified::lp_slot_ok(0, 17, cap));
+        assert!(decisions::lp_slot_ok(0, 16, cap) && decisions::lp_slot_ok(1, 1, cap));
+        assert!(!decisions::lp_slot_ok(2, 1, cap));
+        assert!(!decisions::lp_slot_ok(0, 17, cap));
         // the device side: the copy's bytes, not its rows, are compared with the buffer
-        assert!(verified::lp_src_fits(16, rb, 16 * rb));
-        assert!(!verified::lp_src_fits(16, rb, 16 * rb - 1));
-        assert!(!verified::lp_src_fits(2, rb, rb));
+        assert!(decisions::lp_src_fits(16, rb, 16 * rb));
+        assert!(!decisions::lp_src_fits(16, rb, 16 * rb - 1));
+        assert!(!decisions::lp_src_fits(2, rb, rb));
     }
 
     #[test]

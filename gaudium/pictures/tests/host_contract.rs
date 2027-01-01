@@ -1,3 +1,5 @@
+//! Tests of the heap meter, the limits of a PDF file and an orderly stop, as the native build runs them.
+//!
 //! One process for signal dispositions. Compile this file as an integration
 //! test with Cargo or as the entry point of the native OpenRattle host check.
 use gaudium_base::heap_meter::{reading, Meter, Metered};
@@ -7,7 +9,7 @@ use std::hint::black_box;
 #[global_allocator]
 static ALLOCATOR: Meter = Meter;
 
-// TODO(rusty-bends-overhaul): a successful resize keeps the original owner.
+// TODO(proof #1217): a successful resize keeps the original owner.
 // A failed request changes neither the original block nor its charge.
 fn nested_allocations() {
     assert!(reading().is_none());

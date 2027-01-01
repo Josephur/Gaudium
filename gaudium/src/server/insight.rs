@@ -37,7 +37,8 @@ const FULL_HEAT: f64 = 8.0;
 
 /// Does this server offer readouts at all (for some model)?
 pub fn offered() -> bool {
-    options::get().radar || options::get().asks_probes() || options::get().asks_steer()
+    let o = options::configured();
+    o.radar || o.asks_probes() || o.asks_steer()
 }
 
 /// Why model `id` has no steering on a server that asked for it (no file is named for it), before
@@ -113,7 +114,7 @@ pub fn steering_json(st: &Steering, family: ModelFamily) -> String {
 /// What `/props` says of steering for model `id`, whose load left `off`: the patch with its
 /// layers, calibration, rule and live control; or why the model is served without it.
 fn steer_json(off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> String {
-    let o = options::get();
+    let o = options::configured();
     if !o.asks_steer() {
         return "{\"enabled\":false}".to_string();
     }
@@ -130,7 +131,7 @@ fn steer_json(off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> Str
 /// when the engine of `family` does not apply the projection and the
 /// resolved control enables steering (`ctl.enabled == true`). Explicitly turning steering off
 /// (`{"enabled": false}`) stays accepted on every engine with `--steer`.
-// TODO(rusty-bends-overhaul): any per-request gaudium_steer enabling steering on an engine where
+// TODO(proof #1217): any per-request gaudium_steer enabling steering on an engine where
 // `apply_status_for` is `wired: false` is rejected with a clear error, while disabling steering
 // (`ctl.enabled == false`) is accepted on every steered engine.
 fn steer_ask_with(
@@ -152,7 +153,7 @@ fn steer_ask_with(
     if !apply.wired && ctl.enabled {
         return Err(format!("{STEER_FIELD}: steering is not applied on this engine ({})", apply.why));
     }
-    // TODO(rusty-bends-overhaul): any per-request gaudium_steer pins all three resolved fields
+    // TODO(proof #1217): any per-request gaudium_steer pins all three resolved fields
     // (enabled, mode, alpha) once so resumed runs (e.g. thinking-budget cut) keep the same values.
     Ok(Some(Ask {
         enabled: Some(ctl.enabled),
@@ -208,18 +209,12 @@ const NOT_CALIBRATED: &str = "this model's probes are made when it first loads (
 /// What `/props` says of the mind reader for model `id`, whose load left `off`: the layer and,
 /// for each probe of the model's own file, what it tells apart and what it was measured to be
 /// worth on held-out prompts; or why the model was loaded without it.
-fn mind_reader_json(off: Option<&[Unavailable]>, id: &str) -> String {
-    let o = options::get();
-    if !o.asks_probes() {
-        return "{\"enabled\":false}".to_string();
-    }
-    if off_reason(off, options::PROBES_FLAG).is_some() {
-        return feature_json(true, off, options::PROBES_FLAG);
-    }
-    let Some(set) = crate::nic::probes::of_model(Some(id)) else {
-        let why = if o.probes_for(Some(id)).is_some_and(|p| options::probes_auto(&p)) { NOT_CALIBRATED } else { NO_PROBES };
-        return format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(why));
-    };
+/// Why a model with `--mind-reader <id>=off` has no mind reader.
+const PROBES_OFF_WHY: &str = "turned off for this model (--mind-reader <model id>=off)";
+/// Why a model whose mind reader was switched off on the model screen has none.
+const PROBES_DISABLED_WHY: &str = "turned off for this model";
+
+fn format_mind_reader_enabled(set: &crate::nic::probes::ProbeSet) -> String {
     let probes: Vec<String> = set
         .probes
         .iter()
@@ -237,7 +232,50 @@ fn mind_reader_json(off: Option<&[Unavailable]>, id: &str) -> String {
             )
         })
         .collect();
-    format!("{{\"enabled\":true,\"layer\":{},\"probes\":[{}]}}", set.layer, probes.join(","))
+    let origin = if set.fingerprint.is_none() { ",\"origin\":\"unknown\"" } else { "" };
+    format!("{{\"enabled\":true,\"layer\":{}{origin},\"probes\":[{}]}}", set.layer, probes.join(","))
+}
+
+#[cfg(test)]
+fn mind_reader_json(off: Option<&[Unavailable]>, id: &str) -> String {
+    let disabled = options::selected_disabled_for(id);
+    mind_reader_json_for(options::configured(), options::for_disabled(disabled), off, id, disabled)
+}
+
+fn mind_reader_json_for(
+    configured: &options::Options,
+    effective: &options::Options,
+    off: Option<&[Unavailable]>,
+    id: &str,
+    disabled: u8,
+) -> String {
+    if !configured.asks_probes() && !configured.probes_off_for(id) {
+        return "{\"enabled\":false}".to_string();
+    }
+    if disabled & 4 != 0 {
+        if configured.probes_off_for(id) {
+            return format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(PROBES_OFF_WHY));
+        }
+        if off_reason(off, options::PROBES_FLAG).is_some() {
+            return feature_json(true, off, options::PROBES_FLAG);
+        }
+        return format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(PROBES_DISABLED_WHY));
+    }
+    if !configured.asks_probes() {
+        return "{\"enabled\":false}".to_string();
+    }
+    if off_reason(off, options::PROBES_FLAG).is_some() {
+        return feature_json(true, off, options::PROBES_FLAG);
+    }
+    let Some(set) = crate::nic::probes::of_options(effective, Some(id)) else {
+        let why = if effective.probes_for(Some(id)).is_some_and(|p| options::probes_auto(&p)) {
+            NOT_CALIBRATED
+        } else {
+            NO_PROBES
+        };
+        return format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(why));
+    };
+    format_mind_reader_enabled(&set)
 }
 
 /// Why `flag`, asked for, is off for a model whose load left `off` (`None`: the model has not been
@@ -258,39 +296,76 @@ fn feature_json(asked: bool, off: Option<&[Unavailable]>, flag: &str) -> String 
 /// The `insight` member of `/props` for a model whose load left `off` (led by a comma), or
 /// nothing on a server without a feature. `decided`: false until the model has been loaded in
 /// this process (its load decides whether a feature asked for runs on it).
+#[cfg(test)]
 pub fn props_member(off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> String {
-    let observe = family == ModelFamily::NemoChonk && options::get().observatory;
-    if !offered() && !observe {
+    props_member_for(off, id, family, options::selected_disabled_for(id))
+}
+
+/// [`props_member`] evaluated against model `id`'s own `disabled` tap mask rather than whichever
+/// model is resident on the card right now.
+pub fn props_member_for(
+    off: Option<&[Unavailable]>,
+    id: &str,
+    family: ModelFamily,
+    disabled: u8,
+) -> String {
+    let configured = options::configured();
+    let effective = options::for_disabled(disabled);
+    let observe = family == ModelFamily::NemoChonk && configured.observatory;
+    let start_off = configured
+        .probes_by_model
+        .iter()
+        .any(|(m, p)| m == id && options::probes_off(p));
+    if !offered() && !start_off && !observe {
         return String::new();
     }
     let observer = if observe {
-        format!(",\"observatory\":{}", feature_json(true, off, options::OBSERVATORY_FLAG))
+        format!(
+            ",\"observatory\":{}",
+            feature_json(effective.observatory, off, options::OBSERVATORY_FLAG)
+        )
     } else {
         String::new()
     };
     format!(
         ",\"insight\":{{\"request_field\":\"{REQUEST_FIELD}\",\"decided\":{},\"radar\":{},\"mind_reader\":{},\"steer\":{}{observer}}}",
         off.is_some(),
-        feature_json(options::get().radar, off, options::RADAR_FLAG),
-        mind_reader_json(off, id),
+        feature_json(effective.radar, off, options::RADAR_FLAG),
+        mind_reader_json_for(configured, effective, off, id, disabled),
         steer_json(off, id, family)
     )
 }
 
 /// Does the mind reader or steering run for model `id` (their panels need the reply's token
 /// texts)?
-pub fn wants_tokens(off: Option<&[Unavailable]>, id: &str) -> bool {
-    (options::get().probes_for(Some(id)).is_some() && off_reason(off, options::PROBES_FLAG).is_none()) || steering_of(off, id).is_some()
+pub fn wants_tokens_for(off: Option<&[Unavailable]>, id: &str, disabled: u8) -> bool {
+    (options::for_disabled(disabled).probes_for(Some(id)).is_some()
+        && off_reason(off, options::PROBES_FLAG).is_none())
+        || steering_of(off, id).is_some()
 }
 
 /// Does the request ask for the readouts, and does the server offer one for this model (whose
 /// load left `off`)?
+#[cfg(test)]
 pub fn asked(val: &JsonValue, off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> bool {
-    let observer = family == ModelFamily::NemoChonk && options::get().observatory
+    asked_for(val, off, id, family, options::selected_disabled_for(id))
+}
+
+pub fn asked_for(
+    val: &JsonValue,
+    off: Option<&[Unavailable]>,
+    id: &str,
+    family: ModelFamily,
+    disabled: u8,
+) -> bool {
+    let effective = options::for_disabled(disabled);
+    let observer = family == ModelFamily::NemoChonk
+        && effective.observatory
         && off_reason(off, options::OBSERVATORY_FLAG).is_none();
-    let radar = options::get().radar && off_reason(off, options::RADAR_FLAG).is_none();
-    // (`wants_tokens`: the mind reader or steering runs for the model)
-    (radar || observer || wants_tokens(off, id)) && val.get(REQUEST_FIELD).and_then(JsonValue::as_bool) == Some(true)
+    let radar = effective.radar && off_reason(off, options::RADAR_FLAG).is_none();
+    // (`wants_tokens_for`: the mind reader or steering runs for the model)
+    (radar || observer || wants_tokens_for(off, id, disabled))
+        && val.get(REQUEST_FIELD).and_then(JsonValue::as_bool) == Some(true)
 }
 
 
@@ -720,6 +795,43 @@ mod tests {
     fn a_model_without_probes_of_its_own_says_so() {
         // (the options are the process's: none here, so the mind reader is not asked for)
         assert_eq!(mind_reader_json(None, "m"), "{\"enabled\":false}");
+        let raw = crate::nic::probes::tests::file(24, 1);
+        let unfp = crate::nic::probes::ProbeSet::parse(&raw).unwrap();
+        assert!(unfp.fingerprint.is_none());
+        let json_unfp = format_mind_reader_enabled(&unfp);
+        assert!(json_unfp.contains("\"origin\":\"unknown\""), "{json_unfp}");
+        let with_fp = crate::nic::probes::ProbeSet::parse(
+            &raw.replacen('{', "{\"calibration\":{\"fingerprint\":\"abc123\"},", 1),
+        )
+        .unwrap();
+        assert_eq!(with_fp.fingerprint.as_deref(), Some("abc123"));
+        let json_fp = format_mind_reader_enabled(&with_fp);
+        assert!(!json_fp.contains("\"origin\""), "{json_fp}");
+
+        // per-model mind reader states report each model's own switch (start option or model page)
+        let cfg = options::Options {
+            probes_file: Some(options::PROBES_AUTO.into()),
+            probes_by_model: vec![("b".into(), options::PROBES_OFF.into())],
+            ..options::Options::default()
+        };
+        let eff_on = options::Options {
+            probes_file: Some(options::PROBES_AUTO.into()),
+            probes_by_model: vec![("b".into(), options::PROBES_ON.into())],
+            ..options::Options::default()
+        };
+        let eff_off = options::Options::default();
+        assert_eq!(
+            mind_reader_json_for(&cfg, &eff_off, None, "b", 4),
+            format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(PROBES_OFF_WHY))
+        );
+        assert_eq!(
+            mind_reader_json_for(&cfg, &eff_off, None, "a", 4),
+            format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(PROBES_DISABLED_WHY))
+        );
+        assert_eq!(
+            mind_reader_json_for(&cfg, &eff_on, None, "b", 0),
+            format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(NOT_CALIBRATED))
+        );
     }
 
     #[test]

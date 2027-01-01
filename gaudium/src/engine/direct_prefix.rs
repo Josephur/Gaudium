@@ -116,7 +116,7 @@ pub(super) struct Partly<'a> {
 
 impl Partly<'_> {
     /// `(live, kept)` of the spans inside `within`, and of the others.
-    // TODO(rusty-bends-overhaul): every span is in one of the two, with its place in the order of all.
+    // TODO(proof #1217): every span is in one of the two, with its place in the order of all.
     fn split(&self, place: Span) -> Result<[Vec<(Span, Span)>; 2]> {
         let (from, to) = (self.within.address(), self.within.address() + self.within.bytes());
         let (inside, others) = moves(self.live, place)?.into_iter().partition(|(a, _)| a.address() >= from && a.address() + a.bytes() <= to);
@@ -145,7 +145,7 @@ impl LiveState for Partly<'_> {
 }
 
 /// What `make` prepares in `space` of each of `items`, in order.
-// TODO(rusty-bends-overhaul): a failure first gives back all that was prepared before it, each once, also
+// TODO(proof #1217): a failure first gives back all that was prepared before it, each once, also
 // behind one that could not be given back.
 pub(super) fn each<S, I, T>(
     space: &mut S,
@@ -189,7 +189,7 @@ pub(super) fn preparation_context(
 /// What `make` prepares of the slots `0 .. ask`, as many as the command space has room for, and
 /// how the first one that has no place there failed. `make` gives back what a slot it cannot
 /// finish took.
-// TODO(rusty-bends-overhaul): the slots are the first ones, all whole; a want of command space
+// TODO(proof #1217): the slots are the first ones, all whole; a want of command space
 // never fails the load, and any other failure does.
 pub(super) fn as_many<S, T>(
     space: &mut S,
@@ -214,7 +214,7 @@ pub(super) fn as_many<S, T>(
 /// (the SDK plans into a smaller run and reports the overflow as a packet length; planning changes no
 /// session state). The caller says before such an error how many `pages available)` there were.
 /// Not where the program that found no room left others behind ([`preparation_failed`]).
-// TODO(rusty-bends-overhaul): a failed rollback never permits a shortage fallback.
+// TODO(proof #1217): a failed rollback never permits a shortage fallback.
 pub(super) fn short_of_pages(e: &str) -> bool {
     !left_something(e)
         && (e.contains(&PacketError::CommandSpace.to_string())
@@ -223,7 +223,7 @@ pub(super) fn short_of_pages(e: &str) -> bool {
 }
 
 /// `made`, where its `check` passed. Nobody else holds it yet, so any other is given back here.
-// TODO(rusty-bends-overhaul): what fails its check is given back once, and a release that fails never hides why.
+// TODO(proof #1217): what fails its check is given back once, and a release that fails never hides why.
 fn checked<S, T>(space: &mut S, made: T, check: Result<()>, undo: impl FnOnce(&mut S, T) -> Result<()>) -> Result<T> {
     match check {
         Ok(()) => Ok(made),
@@ -256,7 +256,7 @@ pub(super) fn both_ways(
 }
 
 /// `(live, kept)` of every live span, the kept ones one after another in `place`.
-// TODO(rusty-bends-overhaul): the kept spans tile `place` exactly, in order, and none overlaps a
+// TODO(proof #1217): the kept spans tile `place` exactly, in order, and none overlaps a
 // live span.
 pub(super) fn moves(live: &[Span], place: Span) -> Result<Vec<(Span, Span)>> {
     Ok(pieces(live, place, 1)?.remove(0).into_iter().map(|[a, b]| (a, b)).collect())
@@ -560,7 +560,7 @@ fn plan_into_in_rust(
 /// Rust control for the shared checked two-sided prefix transfer planner.
 /// Used directly when `rattle` is disabled, when `GAUDIUM_RATTLE=rust`, in `GAUDIUM_RATTLE=both`
 /// comparison, and after `before_a_card()` closes OpenRattle for a process that opens a card.
-// TODO(rusty-bends-overhaul): every accepted transfer has checked offsets, pitched extents
+// TODO(proof #1217): every accepted transfer has checked offsets, pitched extents
 // `(rows - 1) * pitch + width < 2^32` inside `within` on both sides, `1 <= rows <= 64`,
 // `rows * width <= 256 MiB`, and contiguous payload `<= 32 MiB`; illegal moves always fail.
 fn plan_in_rust(within: [Region; 2], moves: &[MovePair]) -> std::result::Result<Vec<PlannedTransfer>, PlanError> {
@@ -682,7 +682,7 @@ impl Transfer {
 /// pitched transfer of up to [`PITCHED_ROWS`] rows and [`PITCHED_BYTES`], an extent below 4 GiB on each side
 /// (inside `within`, the live and the kept allocation); a run contiguous on both sides is one
 /// linear transfer of at most [`LARGEST_COPY`] bytes, and a move longer than that is split.
-// TODO(rusty-bends-overhaul): the transfers copy every byte of every move once and no other
+// TODO(proof #1217): the transfers copy every byte of every move once and no other
 // byte: each one's rows are exactly a run of consecutive moves (or pieces of one move), and
 // each extent lies inside its allocation.
 #[cfg_attr(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"), track_caller)]
@@ -710,7 +710,7 @@ pub(super) fn transfers(moves: &[(Span, Span)], within: [Span; 2]) -> Result<Vec
 /// The transfers in programs, in order: a program holds at most [`COPIES_PER_PROGRAM`] of them,
 /// and none whose extent overlaps another's on either side (each program drains before the
 /// next starts). Returns the index of each program's first transfer.
-// TODO(rusty-bends-overhaul): every transfer is in exactly one program, in order, and no two
+// TODO(proof #1217): every transfer is in exactly one program, in order, and no two
 // transfers of one program overlap on either side.
 pub(super) fn program_starts(transfers: &[Transfer]) -> Vec<usize> {
     let mut starts = Vec::new();
@@ -736,7 +736,7 @@ pub(super) fn pages(transfers: &[Transfer]) -> usize {
 /// Programs of all `moves`, from the first span of each to the second, for spans that nothing else of
 /// them writes: one, or as many as [`counted`] asks for. (Rows of buffers that lie between one another
 /// are read together here, which [`programs`] keeps apart.)
-// TODO(rusty-bends-overhaul): no two moves write one byte, and none writes a byte another one reads.
+// TODO(proof #1217): no two moves write one byte, and none writes a byte another one reads.
 pub(super) fn one_way(session: &mut DagSession, moves: &[(Span, Span)], within: [Span; 2]) -> Result<Vec<PreparedDag>> {
     let (all, depth) = (transfers(moves, within)?, session.completion_depth());
     each(session, counted(&all, depth), |s, part| program(s, part, true), |s, p| release(s, [p]))
@@ -744,7 +744,7 @@ pub(super) fn one_way(session: &mut DagSession, moves: &[(Span, Span)], within: 
 
 /// The transfers in parts of one program each. The card counts what a program has done in a group of
 /// `depth`, and one that would reach it is refused.
-// TODO(rusty-bends-overhaul): every transfer is in one part, in order, and each part has fewer than `depth`.
+// TODO(proof #1217): every transfer is in one part, in order, and each part has fewer than `depth`.
 fn counted(transfers: &[Transfer], depth: u32) -> std::slice::Chunks<'_, Transfer> {
     transfers.chunks((depth as usize).saturating_sub(1).max(1))
 }
@@ -810,7 +810,7 @@ impl Rows {
     }
 
     /// Bytes of one chunk of each cache.
-    // TODO(rusty-bends-overhaul): every cache is `chunks` cache-line aligned chunks of one size
+    // TODO(proof #1217): every cache is `chunks` cache-line aligned chunks of one size
     // that holds a whole number of bytes per row, and no two caches overlap.
     pub(super) fn chunk_each(&self) -> Result<Vec<u64>> {
         let each = chunk_sizes(self)?;
@@ -899,7 +899,7 @@ pub(super) fn park_plan(
 /// beside `base` bytes of the rest of the plan in `usable` HBM (`None`: what is asked). `None`:
 /// nothing is parked. Parking gives way to the context: when not even one slot fits, the load of
 /// `what` parks nothing and the log has the numbers.
-// TODO(rusty-bends-overhaul): an ask never refuses a load; only a plan a worker was told and
+// TODO(proof #1217): an ask never refuses a load; only a plan a worker was told and
 // cannot build does.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn park_from(
@@ -916,7 +916,7 @@ pub(super) fn park_from(
     Ok(match (told, ask) {
         (Some((0, _)), _) | (None, None) => None,
         (Some((n, slot_rows)), _) => {
-            let all = crate::prefix_park::Config { bytes: u64::MAX, rows: slot_rows, copy: Default::default() };
+            let all = crate::prefix_park::Config { bytes: u64::MAX, rows: slot_rows };
             let p = park_plan(&all, rows, tile, state_bytes, kept, 0, None)?;
             if p.slot_rows() != slot_rows || n > p.slots {
                 return Err("the parking plan a worker was told is not its layout's".into());
@@ -953,7 +953,7 @@ const LARGEST_COPY: u64 = 32 << 20;
 
 /// `[from, to]` of the rows of chunk `c` of every cache in parking slot `slot` of the arena
 /// `arena` laid out by `at`, which holds `tiles_per_chunk` tiles of a chunk.
-// TODO(rusty-bends-overhaul): a chunk's rows of the caches of run `r` go one after another to the
+// TODO(proof #1217): a chunk's rows of the caches of run `r` go one after another to the
 // slot's place of the run's tiles `c * tiles_per_chunk ..`, which follow one another inside the
 // slot's row area; no two places overlap, and none overlaps a cache.
 fn chunk_pieces(at: &SlotLayout, arena: Span, rows: &Rows, slot: usize, c: u64) -> Result<Vec<[Span; 2]>> {
@@ -1018,7 +1018,7 @@ pub(super) fn park_pages(rows: &Rows, live: &[Span], plan: ParkPlan, arena: Span
 
 /// `(from, to)` linear copies of `pieces` (`[device, slot]`) out to the slot (`save`) or back,
 /// of at most [`LARGEST_COPY`] bytes each.
-// TODO(rusty-bends-overhaul): the copies cover each piece once, in order, and none is longer
+// TODO(proof #1217): the copies cover each piece once, in order, and none is longer
 // than the qualified copy.
 fn split_copies(pieces: &[[Span; 2]], save: bool) -> Result<Vec<(Span, Span)>> {
     let mut copies = Vec::new();
@@ -1165,7 +1165,7 @@ struct DirectSite<'a> {
 /// of them moves more rows than asked only at the two ends: below `from`, rows the two places
 /// already share (`pk_save_first`, `pk_restore_from`), and past `to`, rows nothing that the copy
 /// describes reads (a prefill writes them again before a later row reads them).
-// TODO(rusty-bends-overhaul): the chunks cover the tiles, and start no later than `from`'s chunk.
+// TODO(proof #1217): the chunks cover the tiles, and start no later than `from`'s chunk.
 fn chunk_range(tile: u64, chunk_rows: u64, from: u64, to: u64) -> std::ops::Range<usize> {
     let tiles = (chunk_rows / tile.max(1)).max(1);
     (from / tiles) as usize..to.div_ceil(tiles) as usize
@@ -1277,7 +1277,7 @@ pub(super) fn slot_bytes(live: &[Span]) -> u64 {
     live.iter().map(|s| s.bytes()).sum()
 }
 
-// TODO(rusty-bends-overhaul): the slots are disjoint parts of the pool, no slot overlaps the
+// TODO(proof #1217): the slots are disjoint parts of the pool, no slot overlaps the
 // live state, and a slot's pieces cover the live spans once, in order.
 fn pieces(live: &[Span], pool: Span, count: u64) -> Result<Vec<Vec<[Span; 2]>>> {
     let bytes = slot_bytes(live);
@@ -1307,7 +1307,7 @@ fn pieces(live: &[Span], pool: Span, count: u64) -> Result<Vec<Vec<[Span; 2]>>> 
 const PIPELINED_COPIES: usize = 2;
 
 /// The copies of `pieces` (live to kept: `save`) as the nodes of each pipelined program, in order.
-// TODO(rusty-bends-overhaul): every piece is in exactly one program, in order, and no program
+// TODO(proof #1217): every piece is in exactly one program, in order, and no program
 // holds more copies than the eDMA pipeline has counters.
 fn copy_nodes(pieces: &[[Span; 2]], save: bool) -> Result<Vec<Vec<Node>>> {
     let node = |&[live, kept]: &[Span; 2]| {
@@ -1372,7 +1372,7 @@ pub(crate) fn note(line: String) {
 /// as do, down to none, and the log says how many and why. A plan that does not fit even without
 /// them has none, so its caller's refusal states the least the load can need. `plan(n)`: the
 /// plan's bytes with `n` positions.
-// TODO(rusty-bends-overhaul): the result is the ask when its plan fits or the card is unknown;
+// TODO(proof #1217): the result is the ask when its plan fits or the card is unknown;
 // otherwise it is the most positions, at most the ask, whose plan fits the usable bytes, and 0
 // when none does. A context that fits without kept positions is never refused for them.
 pub(crate) fn fit_kept(
@@ -1441,7 +1441,7 @@ impl Kept {
 /// parking for the append-only `rows`. Kept positions and parking give way to the context, asked
 /// for or not ([`fit_kept`], [`park_from`]); a load of `what` is refused only when the rest of its
 /// plan does not fit.
-// TODO(rusty-bends-overhaul): `base` plus the kept bytes fits the card whenever `base` does, and
+// TODO(proof #1217): `base` plus the kept bytes fits the card whenever `base` does, and
 // a worker told its parent's counts plans the same bytes.
 pub(super) fn plan_kept(
     what: &str,
@@ -1474,7 +1474,7 @@ pub(super) fn plan_kept(
 /// What a prompt block that drained the rows `from .. to` does with the positions `plan` keeps in
 /// tiles of `tile` rows: the slot to copy the state into (a position at the block's end, when the
 /// block is `eligible`), and the slots of the positions it went by or cannot keep, to drop.
-// TODO(rusty-bends-overhaul): a position is kept only at the end of an eligible block, every
+// TODO(proof #1217): a position is kept only at the end of an eligible block, every
 // position a block covers is either kept or dropped, and a position past the block is untouched.
 pub(super) fn block_captures(plan: &Plan, tile: u64, from: u64, to: u64, eligible: bool) -> (Option<usize>, Vec<usize>) {
     let tile = tile.max(1);
@@ -1496,7 +1496,7 @@ pub(super) fn block_captures(plan: &Plan, tile: u64, from: u64, to: u64, eligibl
 
 /// The next position behind row `pos` that `plan` keeps in tiles of `tile` rows: a prompt block
 /// that ends past it loses it ([`block_captures`]). A plan with [`Plan::stops`] ends one there too.
-// TODO(rusty-bends-overhaul): no position and no stop of the plan lies strictly between `pos` and the
+// TODO(proof #1217): no position and no stop of the plan lies strictly between `pos` and the
 // result.
 pub(super) fn next_capture(plan: &Plan, tile: u64, pos: u64) -> Option<u64> {
     plan.captures.iter().filter_map(|&(k, _)| k.checked_mul(tile.max(1))).filter(|&at| at > pos).chain((plan.stops > 0).then(|| (pos + 1).next_multiple_of(plan.stops))).min()
@@ -1505,21 +1505,21 @@ pub(super) fn next_capture(plan: &Plan, tile: u64, pos: u64) -> Option<u64> {
 /// The row at which a prompt has the state of the kept position `p`, where no prompt tile ends inside
 /// one of `blocks`: `(first row, rows)` of images whose rows see one another. For a position inside one
 /// it is that one's first row: the rows from there to `p` run again.
-// TODO(rusty-bends-overhaul): a cut of every prompt that holds these blocks ends at this row.
+// TODO(proof #1217): a cut of every prompt that holds these blocks ends at this row.
 pub(super) fn stop_row(p: usize, blocks: &[(usize, usize)]) -> usize {
     blocks.iter().find(|&&(first, n)| first < p && p < first + n).map_or(p, |b| b.0)
 }
 
 /// The kept position whose state a prompt read up to `row` has, of those `tile` rows apart; `row`
 /// itself where it is none.
-// TODO(rusty-bends-overhaul): the inverse of `stop_row` on the multiples of `tile`.
+// TODO(proof #1217): the inverse of `stop_row` on the multiples of `tile`.
 pub(super) fn position_at(row: usize, blocks: &[(usize, usize)], tile: usize) -> usize {
     let p = row.next_multiple_of(tile.max(1));
     if stop_row(p, blocks) == row { p } else { row }
 }
 
 /// Bytes of one chunk of each cache of `rows`, which may differ in size.
-// TODO(rusty-bends-overhaul): every cache is `chunks` cache-line aligned chunks of one size.
+// TODO(proof #1217): every cache is `chunks` cache-line aligned chunks of one size.
 fn chunk_sizes(rows: &Rows) -> Result<Vec<u64>> {
     if rows.caches.is_empty() || rows.chunk_rows == 0 {
         return Err("no K/V rows".into());
@@ -1717,7 +1717,7 @@ impl Snapshots {
     /// Between two steps, while the card is idle; the next one writes to the rows from `row` on
     /// (`u64::MAX`: to all of them). A slice of a prompt on its way to host memory goes there when it is
     /// due, and what the step writes over of it in any case.
-    // TODO(rusty-bends-overhaul): no row and no slot is written while a prompt on its way to host memory
+    // TODO(proof #1217): no row and no slot is written while a prompt on its way to host memory
     // lacks it.
     pub(super) fn before_step(&mut self, session: &mut DagSession, row: u64, guard: Guard) -> Result<()> {
         let Some(host) = self.host.as_mut().filter(|h| h.has_behind()) else { return Ok(()) };
@@ -1795,7 +1795,7 @@ impl Snapshots {
         may_park: bool,
         guard: Guard,
     ) -> Result<Option<(u64, u64)>> {
-        // TODO(rusty-bends-overhaul): a prompt that is read ahead takes no parking slot, and goes on from
+        // TODO(proof #1217): a prompt that is read ahead takes no parking slot, and goes on from
         // nothing but what is on the card.
         let (ahead, wanted) = (reuse == Reuse::Ahead, reuse.keeps());
         let Self { table, slots, park, host, reach, .. } = self;
@@ -1835,7 +1835,7 @@ impl Snapshots {
     /// takes longer than reading its rows, costs nothing the card holds: what came of it are true rows of
     /// this prompt, each behind its checksum, so the `own` rows stay what they are and the prompt is read
     /// from there.
-    // TODO(rusty-bends-overhaul): the table holds a restored position only behind the last
+    // TODO(proof #1217): the table holds a restored position only behind the last
     // block's checksum and the copy into its slot.
     pub(super) fn restore_saved(
         &mut self,
@@ -1884,7 +1884,7 @@ impl Snapshots {
 
     /// Plan a request and bring the state of its resume position back. A prompt on disk comes back when
     /// it covers more than the card and host memory hold.
-    // TODO(rusty-bends-overhaul): only an exact strict prefix is reused, and at least one row of
+    // TODO(proof #1217): only an exact strict prefix is reused, and at least one row of
     // the prompt runs again: the first pick needs its readout.
     pub(super) fn begin(
         &mut self,
@@ -1984,7 +1984,7 @@ impl Snapshots {
     /// for the request that asks again. The live state must still be the one at `rows`, unless
     /// `consistent` is false (then no live state is copied, while an already-held authorized
     /// boundary keeps its lookahead row). Returns the slot the state went into.
-    // TODO(rusty-bends-overhaul): a slot becomes readable only behind its finished copy.
+    // TODO(proof #1217): a slot becomes readable only behind its finished copy.
     pub(super) fn stopped(
         &mut self,
         session: &mut DagSession,
@@ -2508,8 +2508,8 @@ mod tests {
                 state_bytes: 128,
                 ring_bytes: 0,
             };
-            let one = park_tier_plan(&crate::prefix_park::Config { bytes: u64::MAX, rows: slot_rows, copy: Default::default() }, &g, 1, kept, 0, None).unwrap();
-            let asked = crate::prefix_park::Config { bytes: park_slots * one.slot_bytes, rows: slot_rows, copy: Default::default() };
+            let one = park_tier_plan(&crate::prefix_park::Config { bytes: u64::MAX, rows: slot_rows }, &g, 1, kept, 0, None).unwrap();
+            let asked = crate::prefix_park::Config { bytes: park_slots * one.slot_bytes, rows: slot_rows };
             let plan = match park_slots {
                 0 => ParkPlan { slots: 0, ..one },
                 _ => park_tier_plan(&asked, &g, 1, kept, 0, None).unwrap(),
@@ -3033,7 +3033,7 @@ mod tests {
         let live = [arena.persistent(8192, CACHE_LINE).unwrap(), arena.persistent(4096, CACHE_LINE).unwrap()];
         let rows = Rows { caches: caches.clone(), chunks: 4, chunk_rows: 1024, compact: None };
         assert_eq!(rows.chunk_bytes().unwrap(), (chunk, 64));
-        let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1500, copy: Default::default() };
+        let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1500 };
         let plan = park_plan(&ask, &rows, 256, slot_bytes(&live), 4, 0, None).unwrap();
         assert_eq!(plan.slot_rows(), 2048, "rows asked, in whole chunks");
         assert_eq!(plan.runs, 3);
@@ -3079,7 +3079,7 @@ mod tests {
         let chunk = [64 * 1024u64, 64 * 1024, 16 * 1024, 4 * 1024];
         let caches: Vec<Span> = chunk.iter().map(|n| arena.persistent(4 * n, CACHE_LINE).unwrap()).collect();
         let rows = Rows { caches: caches.clone(), chunks: 4, chunk_rows: 1024, compact: None };
-        let ask = crate::prefix_park::Config { bytes: 1 << 20, rows: 1500, copy: Default::default() };
+        let ask = crate::prefix_park::Config { bytes: 1 << 20, rows: 1500 };
         let plan = park_plan(&ask, &rows, 128, 4096, 4, 0, None).unwrap();
         let all: u64 = chunk.iter().sum();
         assert_eq!((plan.runs, plan.slot_rows(), plan.slot_bytes), (1, 2048, 2 * all + 4096));
@@ -3794,7 +3794,7 @@ mod tests {
     #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn direct_prefix_executes_openrattle_before_card_open_and_falls_back_after() {
-        use std::process::Command;
+        use gaudium_base::process::Command;
 
         for mode in ["rattle", "both", "rust"] {
             let out = Command::new(std::env::current_exe().unwrap())

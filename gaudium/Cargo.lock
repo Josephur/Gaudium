@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "g2cf-exec"
 version = "0.1.0"
-source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=e7b6d68ac5bbf65f82eee6e6caf3c4fbd301b339#e7b6d68ac5bbf65f82eee6e6caf3c4fbd301b339"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=61c11cdd161bb11da4f1c74d009bbfd5dde7e3cc#61c11cdd161bb11da4f1c74d009bbfd5dde7e3cc"
 dependencies = [
  "g2cf-mme-desc",
  "g2cf-proto",
@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "g2cf-mme-desc"
 version = "0.1.0"
-source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=e7b6d68ac5bbf65f82eee6e6caf3c4fbd301b339#e7b6d68ac5bbf65f82eee6e6caf3c4fbd301b339"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=61c11cdd161bb11da4f1c74d009bbfd5dde7e3cc#61c11cdd161bb11da4f1c74d009bbfd5dde7e3cc"
 dependencies = [
  "g2cf-proto",
 ]
@@ -22,7 +22,7 @@ dependencies = [
 [[package]]
 name = "g2cf-proto"
 version = "0.1.0"
-source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=e7b6d68ac5bbf65f82eee6e6caf3c4fbd301b339#e7b6d68ac5bbf65f82eee6e6caf3c4fbd301b339"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=61c11cdd161bb11da4f1c74d009bbfd5dde7e3cc#61c11cdd161bb11da4f1c74d009bbfd5dde7e3cc"
 
 [[package]]
 name = "gaudium"
@@ -37,7 +37,6 @@ dependencies = [
  "gaudium-rattle",
  "gaudium-text",
  "gaudium-video",
- "rusty-bends-build",
 ]
 
 [[package]]
@@ -45,12 +44,10 @@ name = "gaudium-base"
 version = "0.0.3"
 dependencies = [
  "g2cf-exec",
- "g2cf-mme-desc",
- "g2cf-proto",
  "gaudium-both",
+ "gaudium-decisions",
  "gaudium-files",
  "gaudium-rattle",
- "gaudium-snapshot",
 ]
 
 [[package]]
@@ -64,10 +61,15 @@ dependencies = [
 name = "gaudium-card"
 version = "0.0.3"
 dependencies = [
- "g2cf-exec",
- "g2cf-mme-desc",
- "g2cf-proto",
  "gaudium-base",
+]
+
+[[package]]
+name = "gaudium-decisions"
+version = "0.0.3"
+dependencies = [
+ "gaudium-both",
+ "gaudium-rattle",
 ]
 
 [[package]]
@@ -92,22 +94,13 @@ name = "gaudium-rattle"
 version = "0.0.3"
 
 [[package]]
-name = "gaudium-snapshot"
-version = "0.0.3"
-dependencies = [
- "gaudium-both",
- "gaudium-rattle",
- "rusty-bends-build",
-]
-
-[[package]]
 name = "gaudium-text"
 version = "0.0.3"
 dependencies = [
  "gaudium-both",
+ "gaudium-decisions",
  "gaudium-files",
  "gaudium-rattle",
- "gaudium-snapshot",
 ]
 
 [[package]]
@@ -119,7 +112,3 @@ dependencies = [
  "gaudium-pictures",
  "gaudium-rattle",
 ]
-
-[[package]]
-name = "rusty-bends-build"
-version = "1.0.0"

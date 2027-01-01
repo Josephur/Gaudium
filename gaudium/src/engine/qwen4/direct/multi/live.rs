@@ -1,3 +1,5 @@
+//! The served Qwen4 load on its card: the session, its programs, the lanes and the requests.
+
 mod block;
 mod calibrate;
 mod confidence;
@@ -23,6 +25,7 @@ use super::super::planner::{Commit, RING, WIDTHS};
 use super::batch::WidePrompt;
 use super::*;
 use crate::engine::{direct_close::{both, Failed}, direct_experts::reports, shared::lease::STOPPED_BETWEEN_PROGRAMS};
+use crate::{decisions, engine::direct_refusal::{left_something, CODE_WINDOW_REFUSALS}};
 use crate::engine::{direct_trace, direct_vit::{qwen_vl::{Early, Site}, room::{Room, Running}}};
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
@@ -64,7 +67,7 @@ pub(super) struct Planned {
 
 impl Planned {
     /// `section` of a step of `rows` rows.
-    // TODO(rusty-bends-overhaul): a part holds whole passes, one for each of its layers.
+    // TODO(proof #1217): a part holds whole passes, one for each of its layers.
     pub(super) fn of(rows: u64, section: &Section<'_>) -> Self {
         let stock = section.ops.iter().map(Work::stock).sum();
         Self { pass: step_experts(rows, SlotShape::of_rows(rows)), passes: section.layers, trimmed: section.trimmed(), stock }
@@ -72,7 +75,7 @@ impl Planned {
 
     /// Refuses the report of a part that ran other descriptors than its plan has. `used`: the rows of the
     /// step that are not padding.
-    // TODO(rusty-bends-overhaul): a report passes only with exactly the part's own descriptors and as many
+    // TODO(proof #1217): a report passes only with exactly the part's own descriptors and as many
     // routed ones as its expert passes can take ([`Pass::ran_padded`]), whether the part was timed or not.
     pub(super) fn check(&self, used: usize, r: &Ran) -> Result<()> {
         if r.mme_passthrough != self.stock || !self.pass.ran_padded(self.passes.into(), (self.trimmed.into(), used), r.mme_patched.into(), r.mme_skipped.into()) {
@@ -183,7 +186,7 @@ enum Cores {
 impl Cores {
     /// For the prompt width `p` of a load that reads `positions` in place, in tiles that commit their
     /// state or do not.
-    // TODO(rusty-bends-overhaul): without a program that gathers, no position of the context needs one.
+    // TODO(proof #1217): without a program that gathers, no position of the context needs one.
     fn of(p: &RowsPlan, commit: bool, positions: u64) -> Self {
         match (commit && positions >= p.max_ctx, p.prompt_only || commit && positions > 0) {
             (true, _) => Self::InPlace { apart: p.prompt_only },
@@ -231,7 +234,7 @@ impl<'a> Pair<'a> {
     /// steps run one at a time, so the pairs share the kernels, the routes and the scratch.
     /// `steers` is empty when steering is off, length 1 for a single shared binding, or `owns.len()`
     /// for per-lane bindings.
-    // TODO(rusty-bends-overhaul): all pairs are prepared or none stays, and a pair writes nothing of
+    // TODO(proof #1217): all pairs are prepared or none stays, and a pair writes nothing of
     // another lane's.
     #[allow(clippy::too_many_arguments)]
     fn of_lanes(
@@ -325,7 +328,7 @@ impl<'a> Pair<'a> {
     ) -> Result<Self> {
         let t = p.rows;
         let width = rows::Rows::new(t.min(8).try_into()?)?;
-        // TODO(rusty-bends-overhaul): own each section before readback, so
+        // TODO(proof #1217): own each section before readback, so
         // failing either parity also unwinds the partially built parity.
         let mut pairs = [Vec::new(), Vec::new()];
         let mut cores = Vec::new();
@@ -347,7 +350,7 @@ impl<'a> Pair<'a> {
                     return Err("route offset drift".into());
                 }
                 counts = Some(curr);
-                // TODO(rusty-bends-overhaul): stock positions are cleared and checked
+                // TODO(proof #1217): stock positions are cleared and checked
                 // before either parity can be selected or any kernel reaches hardware.
                 let clear = vec![0; storage.bytes() as usize];
                 s.upload(storage, &clear)?;
@@ -409,7 +412,7 @@ impl<'a> Pair<'a> {
 
     /// Prepares the attention cores of the even program once more for each of `reaches`, as long
     /// as there are command pages, and returns how many forms found room.
-    // TODO(rusty-bends-overhaul): a form is added whole or not at all, and holds one part for every
+    // TODO(proof #1217): a form is added whole or not at all, and holds one part for every
     // core of the program, on the same buffers.
     fn add_forms(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reaches: &[Reach]) -> Result<usize> {
         let p = self.plan;
@@ -471,13 +474,16 @@ impl<'a> Pair<'a> {
     }
 
     /// Prepares the step once more for the first `until` positions of the context, in both
-    /// parities, and returns whether there were command pages for it.
-    // TODO(rusty-bends-overhaul): a front is added whole or not at all, computes what the step of
+    /// parities, and returns whether there was room for its commands and the code of its kernels.
+    // TODO(proof #1217): a front is added whole or not at all, computes what the step of
     // the whole context does for every tile that ends inside it, and publishes its routes into
     // words of its own, which its own observer reads where the load has a `watch`.
     #[allow(clippy::too_many_arguments)]
     fn add_front(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, watch: Option<&taps::Observation>, steer: Option<SteerBind>) -> Result<bool> {
-        let Some(Made { programs, words, published }) = self.step_to(s, code, lease, buf, lib, reach, steer)? else { return Ok(false) };
+        // ([`Self::serve_all`] cannot do without the same programs, so the want of a code window is only
+        // passed over here)
+        let made = if_room(self.step_to(s, code, lease, buf, lib, reach, steer, None))?.flatten();
+        let Some(Made { programs, words, published }) = made else { return Ok(false) };
         match watch.map(|w| w.program(s, self.plan.rows, 1 + self.fronts.len(), words, &published)).transpose() {
             Ok(observer) => {
                 self.fronts.push(Front { reach, programs, observer });
@@ -494,8 +500,9 @@ impl<'a> Pair<'a> {
     }
 
     /// Prepares the programs of the whole context again, in the pages of the ones there are, so that
-    /// they serve every position.
-    // TODO(rusty-bends-overhaul): afterwards the pair serves every step inside the context, and its
+    /// they serve every position. They write into the route words of those: the arena of the words gives nothing
+    /// back, and what the front that found no room took may have been the last of it.
+    // TODO(proof #1217): afterwards the pair serves every step inside the context, and its
     // observer reads the words these programs write, or the load fails.
     #[allow(clippy::too_many_arguments)]
     fn serve_all(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, watch: Option<&taps::Observation>, steer: Option<SteerBind>) -> Result<()> {
@@ -506,7 +513,7 @@ impl<'a> Pair<'a> {
         let old = std::mem::take(&mut self.programs);
         let lens = old.each_ref().map(Vec::len);
         super::cleanup::release_all(old.into_iter().flatten().map(|part| part.program).chain(self.observer.take()), |p| s.release(p))?;
-        let made = self.step_to(s, code, lease, buf, lib, reach, steer)?.ok_or("no command pages for the reply steps of the whole context")?;
+        let made = self.step_to(s, code, lease, buf, lib, reach, steer, Some(self.storage))?.ok_or("no command pages for the reply steps of the whole context")?;
         (self.programs, self.storage, self.published) = (made.programs, made.words, made.published);
         self.observer = watch.map(|w| w.program(s, self.plan.rows, 0, self.storage, &self.published)).transpose()?;
         if self.programs.each_ref().map(Vec::len) != lens {
@@ -516,15 +523,17 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
-    /// The programs of [`Self::add_front`] (`None`: no command pages for them).
+    /// The programs of [`Self::add_front`] (`None`: no command pages or route words for them). `own`: the
+    /// route words of a step that is prepared again.
     #[allow(clippy::too_many_arguments)]
-    fn step_to(&self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, steer: Option<SteerBind>) -> Result<Option<Made>> {
+    fn step_to(&self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, steer: Option<SteerBind>, own: Option<ResidentBuffer>) -> Result<Option<Made>> {
         let p = self.plan;
         if self.cores.contains(&true) || !self.forms.is_empty() || p.prompt_only {
             return Err("a front belongs to a step in whole programs of both parities".into());
         }
         // (an arena without room for the route words refuses and stays as it is)
-        let Ok(storage) = s.alloc_compact_routes(reach_route_bytes(p, reach)?) else { return Ok(None) };
+        let words = route_words(own, |b| b.bytes(), reach_route_bytes(p, reach)?, |bytes| s.alloc_compact_routes(bytes))?;
+        let Some(storage) = words else { return Ok(None) };
         let clear = vec![0; storage.bytes() as usize];
         s.upload(storage, &clear)?;
         if s.download(storage)? != clear {
@@ -590,13 +599,13 @@ impl<'a> Pair<'a> {
     }
 
     /// The program that shows the observatory the experts of the step from `pos`.
-    // TODO(rusty-bends-overhaul): it reads the words that the parts [`Self::parts`] picks for `pos` wrote.
+    // TODO(proof #1217): it reads the words that the parts [`Self::parts`] picks for `pos` wrote.
     fn observer(&self, pos: usize) -> Option<&PreparedDag> {
         self.front(pos).map_or(self.observer.as_ref(), |front| front.observer.as_ref())
     }
 
     /// The parts of a step of `t` rows from `pos` that reads the cache in place up to `edge`.
-    // TODO(rusty-bends-overhaul): every part of the program runs once and in order, a core in the
+    // TODO(proof #1217): every part of the program runs once and in order, a core in the
     // shortest form that serves the step, all its parts of the one form.
     fn parts(&self, parity: usize, pos: usize, edge: usize) -> Result<Vec<&Part>> {
         if let Some(front) = self.front(pos) {
@@ -638,7 +647,7 @@ impl<'a> Pair<'a> {
 }
 
 /// The forms the wide tile `p` could still get beside its own program and the `loaded` ones.
-// TODO(rusty-bends-overhaul): never one that is there already, and none for a context of one chunk.
+// TODO(proof #1217): never one that is there already, and none for a context of one chunk.
 fn shorter(p: &RowsPlan, commit: bool, positions: u64, loaded: usize) -> Vec<Reach> {
     // (the first of them is the pair's own where that reads in place)
     let own = usize::from(matches!(Cores::of(p, commit, positions), Cores::InPlace { .. }));
@@ -651,18 +660,24 @@ fn own_span(buf: Buffers, p: &RowsPlan) -> Result<Span> {
 }
 
 /// The instruction windows a session holds, by their bytes. Each takes 16 command pages for as long
-/// as the session lives, and the forms of a step launch the same kernels.
-#[derive(Default)]
-struct Code(Vec<(Vec<u8>, StagedKernel)>);
+/// as the session lives, and the forms of a step launch the same kernels. The windows a part had before it
+/// found no room stay here too, for the parts behind it.
+struct Code<W = StagedKernel>(Vec<(Vec<u8>, W)>);
 
 impl Code {
-    // TODO(rusty-bends-overhaul): two kernels share a window exactly when their bytes are equal.
     fn stage(&mut self, s: &mut DagSession, k: &Authenticated<'_>) -> Result<StagedKernel> {
-        let image = k.image();
+        self.window(k.image(), || s.stage_kernel(k))
+    }
+}
+
+impl<W: Copy> Code<W> {
+    /// The window that holds `image`: the one there is, or the one that `stage` makes.
+    // TODO(proof #1217): two kernels share a window exactly when their bytes are equal.
+    fn window(&mut self, image: Vec<u8>, stage: impl FnOnce() -> Result<W>) -> Result<W> {
         if let Some((_, held)) = self.0.iter().find(|(bytes, _)| *bytes == image) {
             return Ok(*held);
         }
-        let staged = s.stage_kernel(k)?;
+        let staged = stage()?;
         self.0.push((image, staged));
         Ok(staged)
     }
@@ -705,7 +720,7 @@ fn stage_into<'x>(
 }
 
 /// The `parts` of a program in order, with `form` in place of its cores, whose parts `core` marks.
-// TODO(rusty-bends-overhaul): the parts that are no core's stay, and core n becomes form[n].
+// TODO(proof #1217): the parts that are no core's stay, and core n becomes form[n].
 fn with_cores<'p, T>(parts: &'p [T], core: &[bool], form: Option<&'p [Vec<T>]>) -> Vec<&'p T> {
     let Some(form) = form else { return parts.iter().collect() };
     let (mut out, mut at, mut form) = (Vec::new(), 0, form.iter());
@@ -718,7 +733,7 @@ fn with_cores<'p, T>(parts: &'p [T], core: &[bool], form: Option<&'p [Vec<T>]>) 
 }
 
 /// The parts of core `n`, of those of a program that `core` marks.
-// TODO(rusty-bends-overhaul): the cores taken one by one are those `with_cores` replaces, in order.
+// TODO(proof #1217): the cores taken one by one are those `with_cores` replaces, in order.
 fn nth_core<'p, T>(parts: &'p [T], core: &[bool], n: usize) -> Option<&'p [T]> {
     let mut at = 0;
     let runs = core.chunk_by(PartialEq::eq).map(|run| {
@@ -1097,7 +1112,7 @@ impl Lane {
         !self.odd && self.slot == 0
     }
 
-    // TODO(rusty-bends-overhaul): only committed inputs advance PLE and
+    // TODO(proof #1217): only committed inputs advance PLE and
     // cursor. The previous step's row, never the proposal width, selects conv/PLE state.
     fn advance(&mut self, t: &[i32], count: usize) -> Result<()> {
         if count == 0
@@ -1119,7 +1134,7 @@ impl Lane {
 }
 /// Whether a program for the first `until` positions may run `t` rows from `pos`: it reads no key
 /// and writes no score past `until`.
-// TODO(rusty-bends-overhaul): no program runs a step that ends past its limit, and the program of
+// TODO(proof #1217): no program runs a step that ends past its limit, and the program of
 // the whole context serves every step inside the context.
 fn serves(until: u64, pos: usize, t: usize) -> bool {
     pos.checked_add(t).is_some_and(|end| end as u64 <= until)
@@ -1139,7 +1154,7 @@ pub(super) fn shared_live_mask(used_per_seat: impl IntoIterator<Item = usize>, t
 /// logits (NaN or +/-Inf). Rows where `full_row(row)` holds are read across their full `2 * VOCAB`
 /// BF16 span; other rows (parked/idle slots and trailing unused rows) are read across only their
 /// first `CACHE_LINE` bytes.
-// TODO(rusty-bends-overhaul): when on-card argmax returns 0 (`NO_PICK`), every row matching `of`
+// TODO(proof #1217): when on-card argmax returns 0 (`NO_PICK`), every row matching `of`
 // is inspected — full `2 * VOCAB` bytes when `full_row(row)` holds (catching partial non-finite
 // rows on active requests) and the first `CACHE_LINE` bytes otherwise (catching non-finite values
 // copied into `Values` by parked/idle/unused rows without a 500 KiB read per healthy idle slot).
@@ -1212,7 +1227,7 @@ impl Session<'_, '_> {
     /// the card picked behind each of its rows. `logits`: their scores, one row behind the other.
     /// Rows where `full_row` holds are read across all `VOCAB` logits; other rows are checked via
     /// their first `CACHE_LINE` bytes.
-    // TODO(rusty-bends-overhaul): every row is looked at whose copies the next step may find in the
+    // TODO(proof #1217): every row is looked at whose copies the next step may find in the
     // place of the values: of a step of up to 8 rows a lane all, whoever asked for them (full
     // `2 * VOCAB` for `live` active-request rows; first `CACHE_LINE` for parked/idle/unused rows).
     fn not_finite(
@@ -1256,13 +1271,13 @@ impl Session<'_, '_> {
         {
             return Err("invalid state cursor or token".into());
         }
-        // TODO(rusty-bends-overhaul): nothing reads the state of the recurrence between a wide tile
+        // TODO(proof #1217): nothing reads the state of the recurrence between a wide tile
         // and the copy of it.
         if l.prev as u64 > RING && !l.settled() {
             return Err("a wide prompt tile whose states were not copied".into());
         }
         let wide = pair.plan.prompt_only;
-        // TODO(rusty-bends-overhaul): a prompt-only tile starts at slot 0, and all of its rows are
+        // TODO(proof #1217): a prompt-only tile starts at slot 0, and all of its rows are
         // prompt rows.
         if wide && (!l.settled() || valid != Some(t)) {
             return Err("a wide prompt tile starts from a settled even state".into());
@@ -1291,7 +1306,7 @@ impl Session<'_, '_> {
         };
         super::super::finite(&[&ple])?;
         let prepared = start.map(|_| Instant::now());
-        // TODO(rusty-bends-overhaul): the embedding rows are the one part of its scratch a step reads
+        // TODO(proof #1217): the embedding rows are the one part of its scratch a step reads
         // before it writes it, and a step of another width writes over them (`super::audit`): no
         // step of another width runs between this upload and the step.
         self.buf.put(self.s, span("L1_ple_emb")?, &ple)?;
@@ -1320,7 +1335,7 @@ impl Session<'_, '_> {
             values.before(self.s, pair.plan, self.room.loans())?;
         }
         let active_rows = valid.unwrap_or(t);
-        // TODO(rusty-bends-overhaul): the reader ends inside the step, also when a program fails.
+        // TODO(proof #1217): the reader ends inside the step, also when a program fails.
         let (done, ahead) = crate::threads::scope(|scope| {
             let reader = next.map(|tokens| {
                 let mut ctx = l.ctx.clone();
@@ -1349,7 +1364,7 @@ impl Session<'_, '_> {
             }
         }
         let readback = uploaded.map(|_| Instant::now());
-        // TODO(rusty-bends-overhaul): a tile without a vocabulary product never holds the prompt's
+        // TODO(proof #1217): a tile without a vocabulary product never holds the prompt's
         // last row, so no caller uses its tokens.
         let tokens = if wide { vec![0; t] } else { words(&self.buf.read(self.s, span("tokens")?)?)? };
         if tokens.len() != t || tokens.iter().any(|x| !(0..248320).contains(x)) {
@@ -1381,7 +1396,7 @@ impl Session<'_, '_> {
 /// A line for every prompt width of `asked` that `plans` lack though they hold no wider one of its
 /// tier, and one for a tile in the smaller workspace. `refused` is what a load with a width would
 /// have planned.
-// TODO(rusty-bends-overhaul): every width asked for is in the plans, narrower than one of its tier
+// TODO(proof #1217): every width asked for is in the plans, narrower than one of its tier
 // that is, or named here.
 fn left_out(asked: &[&[u64]], plans: &[RowsPlan], refused: &BTreeMap<u64, u64>, ctx: u64, limit: u64) -> Vec<String> {
     let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);
@@ -1407,7 +1422,7 @@ impl Session<'_, '_> {
     /// One step of `pair`, whose slots have `t` rows each: the card's greedy token behind every row of
     /// a lane, and none of a parked slot, which writes its rows where `seats` has it, or before the end
     /// of the context; and the step, which lasts until its rows are read.
-    // TODO(rusty-bends-overhaul): every lane reads and writes the side of `odd`, every row ends inside
+    // TODO(proof #1217): every lane reads and writes the side of `odd`, every row ends inside
     // its lane's context, and the step commits nothing: `Lane::advance` does.
     fn step_shared(&mut self, pair: &Pair<'_>, seats: &mut [Seat<'_>], t: usize, odd: bool) -> Result<(Vec<Vec<i32>>, Running)> {
         self.lease.verify()?;
@@ -1466,7 +1481,7 @@ impl Session<'_, '_> {
         // (a slot that no lane has is no part of the step)
         for (j, seat) in seats.iter_mut().enumerate().take(pair.plan.lanes() as usize) {
             let own = |name: &str| span(&format!("s{j}_{name}"));
-            // TODO(rusty-bends-overhaul): a parked slot's rows end inside the context, before the last
+            // TODO(proof #1217): a parked slot's rows end inside the context, before the last
             // 64 of which a request may go on, and it replays nothing.
             let (pos, slot) = match seat {
                 Seat::Lane(l, ..) => (l.pos, l.slot),
@@ -1506,7 +1521,7 @@ impl Session<'_, '_> {
         }
         let lines = words(&self.buf.read(self.s, pair.bindings.lane_tokens()?)?)?;
         let all: Vec<i32> = lines.chunks_exact(CACHE_LINE as usize / 4).flat_map(|line| &line[..t.min(line.len())]).copied().collect();
-        // TODO(rusty-bends-overhaul): what a slot without a lane has among the tokens and scores is of no
+        // TODO(proof #1217): what a slot without a lane has among the tokens and scores is of no
         // step, and nothing looks at it.
         let used = pair.plan.lanes() as usize * t;
         if all.len() != seats.len() * t || all[..used].iter().any(|x| !(0..VOCAB as i32).contains(x)) {
@@ -1517,7 +1532,7 @@ impl Session<'_, '_> {
         // trailing unused row still soils `Values` and spoils its lane: read the full `2 * VOCAB`
         // row for `live` active-request rows and only the first `CACHE_LINE` (128 B) for
         // parked/unused rows.
-        // TODO(rusty-bends-overhaul): every row of `step_shared` is checked on `pick == 0` so
+        // TODO(proof #1217): every row of `step_shared` is checked on `pick == 0` so
         // `Values` stays finite, with full-row reads restricted to `live` active-request rows.
         self.not_finite = self.not_finite(&all, span("logits")?, |row| row < used, |row| {
             live.get(row).copied().unwrap_or(false)
@@ -1570,7 +1585,7 @@ impl Chosen {
         let mut plans = [1, 2, 4, 8].into_iter().map(|t| widths.plan((t, false))).collect::<std::result::Result<Vec<_>, _>>()?;
         // The order in which rows are added decides the last bits of a reply, a prompt tile only how fast
         // it is read: room for the first comes before the tiles.
-        // TODO(rusty-bends-overhaul): it never makes a load fail that fits without it.
+        // TODO(proof #1217): it never makes a load fail that fits without it.
         let ordered = ordered_scratch(&mut plans, None)?;
         let room = if planned(&plans, ARENAS[1], ordered)? <= limit { ordered } else { 0 };
         let planned = |plans: &[RowsPlan], arena| planned(plans, arena, room);
@@ -1704,7 +1719,7 @@ impl Setup {
         } else {
             None
         };
-        // TODO(rusty-bends-overhaul): a load that fits without a prompt block fits: the block is
+        // TODO(proof #1217): a load that fits without a prompt block fits: the block is
         // left out when its workspace does not.
         let taken = |b: &block::Objects| {
             let srows = steer_max(&plans, Some(b));
@@ -1716,7 +1731,7 @@ impl Setup {
         }
         let steer_rows = steer_max(&plans, block.as_ref());
         let room = block.as_ref().map_or(0, |b| b.scratch).max(ordered);
-        // TODO(rusty-bends-overhaul): a load that fits without the copies fits: they are left out
+        // TODO(proof #1217): a load that fits without the copies fits: they are left out
         // when they do not.
         let names = rows_twice(&plans)?;
         if !names.is_empty() {
@@ -1756,7 +1771,7 @@ impl Setup {
 
     /// The files of this load: the model's, opened here, and the drafter's, which the plan opened. The load
     /// owns them from now on, so they close behind the last weight while this plan goes on serving.
-    // TODO(rusty-bends-overhaul): a load copies the drafter from the very files its plan was checked against.
+    // TODO(proof #1217): a load copies the drafter from the very files its plan was checked against.
     pub(in crate::engine::qwen4::direct) fn files(&mut self, model: &Path) -> Result<WeightFiles> {
         let mut files = WeightFiles::open(model, [])?;
         files.drafters.extend(self.draft.as_mut().map(speculate::Plans::take_files).transpose()?);
@@ -1765,7 +1780,7 @@ impl Setup {
 
     /// Refuses this load if host or cgroup memory cannot satisfy its weight/drafter/vision stages
     /// plus any `lane_media` shelf, before loading host vision or opening the card.
-    // TODO(rusty-bends-overhaul): every `Setup`-based Direct Qwen4 load calls `check_host` once
+    // TODO(proof #1217): every `Setup`-based Direct Qwen4 load calls `check_host` once
     // through `direct_load::host::check` before host vision load or device acquisition.
     pub(in crate::engine::qwen4::direct) fn check_host(
         &self,
@@ -1788,7 +1803,7 @@ impl Setup {
     /// The same one-lane plan with another number of kept positions and what parks beside them. The
     /// graphs, widths, kernels and arena [`Self::build`] chose depend only on whether any position is
     /// kept, so just the memory is planned again.
-    // TODO(rusty-bends-overhaul): the result equals a plan built with these counts.
+    // TODO(proof #1217): the result equals a plan built with these counts.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::qwen4::direct) fn recount(
         &mut self,
@@ -1863,7 +1878,7 @@ impl Setup {
         };
         // The verify widths first: the prompt widths join after every program the load needs
         // ([`Resident::add_prompt_widths`]).
-        let (mut pairs, mut code) = (vec![], Code::default());
+        let (mut pairs, mut code) = (vec![], Code(vec![]));
         // (lanes that decode apart have verify widths of their own)
         for (p, lib) in self.plans.iter().zip(&self.libraries).filter(|(p, _)| self.lanes.is_none() && !prompt_only(p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
@@ -1989,7 +2004,7 @@ fn ordered_scratch(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>) 
 /// the kernels of every width. The narrow steps of `plans` and of its `lanes` add them in groups
 /// (`multi::groups`), the prompt tiles read them in place, whatever tiles there are. Only a load
 /// without the scratch for that (`scratch` bytes) adds all rows in the order of the gather, and says so.
-// TODO(rusty-bends-overhaul): every step of a load adds a row in the same order, and two loads whose
+// TODO(proof #1217): every step of a load adds a row in the same order, and two loads whose
 // position returned is not 0 do too.
 fn kernels(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>, pins: &Path, prefill_commit: bool, scratch: u64, steer_layer: Option<usize>) -> Result<(u64, Vec<Library>)> {
     let max_ctx = plans.first().ok_or("missing target widths")?.max_ctx;
@@ -2075,7 +2090,7 @@ const ARENAS: [u64; 2] = [
 
 /// The command arena of a load: the larger one when prompt widths need it (`wide`) and the whole
 /// plan (`planned`, by arena) still fits `limit`.
-// TODO(rusty-bends-overhaul): the larger arena is chosen only when the plan with it fits the
+// TODO(proof #1217): the larger arena is chosen only when the plan with it fits the
 // limit, so a plan that fits with the smaller one is never refused for its arena.
 fn command_arena(wide: bool, limit: u64, planned: impl Fn(u64) -> Result<u64>) -> Result<u64> {
     let [large, small] = ARENAS;
@@ -2115,7 +2130,7 @@ impl Memory {
         steer: (u64, u32),
     ) -> Result<Self> {
         use super::super::decode::{reserved, scal_lines};
-        use crate::verified::HbmCat::*;
+        use crate::decisions::HbmCat::*;
         let layout = &plans.first().ok_or("missing target widths")?.layout;
         let banks = packed::catalog(&plans[0])?;
         for p in &plans[1..] {
@@ -2145,7 +2160,7 @@ impl Memory {
         let lane = if slots == 0 { 0 } else { kept::RECORD as u64 };
         let prefix = slots.checked_mul(slot).and_then(|n| n.checked_add(lane)).ok_or("Direct prefix cache overflow")?;
         let park = parked.bytes(layout, plans[0].max_ctx, slot)?;
-        // TODO(rusty-bends-overhaul): reserved model, largest target step,
+        // TODO(proof #1217): reserved model, largest target step,
         // draft, shortlist and zero storage cover each allocation once, including page rounding.
         let nic = taps.map_or(0, DirectPlan::hbm_bytes);
         // (of several lanes the observatory reads the rows alone, and copies them where `nic` has room)
@@ -2290,7 +2305,7 @@ fn step_fronts(max_ctx: u64) -> impl Iterator<Item = u64> {
 /// Extra attention forms whose kernels a narrow step needs. Its whole context can end partway
 /// through an index plane even though its fronts end on whole planes. One front per additional
 /// layout suffices, since the grid is bound separately at each launch.
-// TODO(rusty-bends-overhaul): the whole step and these forms cover both score texts used by its fronts.
+// TODO(proof #1217): the whole step and these forms cover both score texts used by its fronts.
 pub(super) fn step_forms(p: &RowsPlan, positions: u64) -> Result<Vec<Reach>> {
     let mut forms = Vec::new();
     if positions > 0 {
@@ -2310,7 +2325,7 @@ pub(super) fn step_forms(p: &RowsPlan, positions: u64) -> Result<Vec<Reach>> {
 /// has fronts: the steps behind the shortest of [`step_fronts`], whose rows take none, so they stay as
 /// narrow as without groups. `None`: every step, as in a load of several lanes, whose steps have no
 /// fronts.
-// TODO(rusty-bends-overhaul): every step that a front does not serve starts at or behind the
+// TODO(proof #1217): every step that a front does not serve starts at or behind the
 // position up to which rows take groups.
 pub(super) fn behind(p: &RowsPlan) -> Option<Reach> {
     let front = step_fronts(p.max_ctx).last().filter(|_| p.groups_until() > 0 && !p.is_whole())?;
@@ -2320,7 +2335,7 @@ pub(super) fn behind(p: &RowsPlan) -> Option<Reach> {
 /// beside the fronts it has. Where a shorter one serves every step that may hold such a row, this one
 /// serves the steps behind it alone and takes none, as the program of the whole context does
 /// ([`behind`]): on the card that is 2 % of a step.
-// TODO(rusty-bends-overhaul): every step that starts before `groups` is served by a front with groups.
+// TODO(proof #1217): every step that starts before `groups` is served by a front with groups.
 fn front_to(until: u64, groups: u64, rows: u64, mut has: impl Iterator<Item = Reach>) -> Reach {
     let behind = groups > 0 && has.any(|r| !r.behind && !r.in_place && r.until < until && r.until >= groups + rows);
     Reach { until, in_place: false, behind }
@@ -2334,9 +2349,45 @@ fn prompt_only(rows: u64) -> bool {
 const NO_PAGES: &str = "insufficient free shared HBM command pages";
 /// Whether a program failed only for want of shared command pages
 /// (`direct_prefix::short_of_pages`), and all behind it was released.
-// TODO(rusty-bends-overhaul): a load never goes on behind programs that could not be released.
+// TODO(proof #1217): a load never goes on behind programs that could not be released.
 fn short_of_pages(e: &str) -> bool {
     !e.contains(super::cleanup::ALSO) && crate::engine::direct_prefix::short_of_pages(e)
+}
+/// Whether programs found no room beside all others: neither their commands, nor the code of their
+/// kernels, which goes to the top of the command pages.
+/// The session says both before it changes anything. An upload, a check or a release that failed ends the load
+/// ([`decisions::part_left_out`], proved in `safety/load_parts.rt`).
+fn no_room(e: &str) -> bool {
+    let window = CODE_WINDOW_REFUSALS.iter().any(|why| e.contains(why));
+    decisions::part_left_out(short_of_pages(e), window, left_something(e))
+}
+/// What was made of a part that a load can do without, `None` where it found no room ([`no_room`]). For
+/// such parts only: a load that lacks the code of a program it needs is refused.
+fn if_room<T>(made: Result<T>) -> Result<Option<T>> {
+    match made {
+        Ok(made) => Ok(Some(made)),
+        Err(e) if no_room(&e.to_string()) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The prompt block of a load, as [`block::Block::prepare`] `made` it: `None` where its route words, its commands
+/// or the code of its kernels found no room. Every prompt is then read tile by tile.
+fn block_if_room<T>(rows: u64, made: Result<Option<T>>) -> Result<Option<T>> {
+    let made = if_room(made).map_err(|e| format!("Direct prompt block of {rows} rows: {e}"))?;
+    Ok(made.flatten())
+}
+
+/// The route words of a step that needs `needed` bytes of them: its `own`, where it is prepared again, or those
+/// that `take` gets from the arena (`None`: the arena is full). [`decisions::route_words_to_take`], proved in
+/// `safety/load_parts.rt`.
+fn route_words<W>(own: Option<W>, bytes: impl Fn(&W) -> u64, needed: u64, take: impl FnOnce(u64) -> Result<W>) -> Result<Option<W>> {
+    let more = decisions::route_words_to_take(own.as_ref().map_or(0, bytes), needed, own.is_some());
+    let more = more.ok_or("the route words of a step do not hold it a second time")?;
+    match own {
+        Some(own) => Ok(Some(own)),
+        None => block::optional_routes(take(more)),
+    }
 }
 
 impl<'a, 'b> Resident<'a, 'b> {
@@ -2350,7 +2401,7 @@ impl<'a, 'b> Resident<'a, 'b> {
     /// context whose programs grow with it then has what saves most, instead of failing. `own`: the steps of
     /// several lanes that write alone, as wanted; `of_lanes` adds those and the lanes' readers, and is told
     /// the prompt widths loaded so far. Returns all of them.
-    // TODO(rusty-bends-overhaul): a part is loaded only if every program of it prepared, and leaves none
+    // TODO(proof #1217): a part is loaded only if every program of it prepared, and leaves none
     // behind otherwise; every loaded width settles its lane or none.
     fn add_parts(&mut self, setup: &'b Setup, lanes: Option<[&[u64]; 2]>, of_lanes: &mut dyn FnMut(&mut Self, &[u64], order::Part) -> Result<()>) -> Result<Vec<u64>> {
         let widths: Vec<u64> = setup.plans.iter().map(|p| p.rows).filter(|&t| prompt_only(t)).collect();
@@ -2407,7 +2458,7 @@ impl<'a, 'b> Resident<'a, 'b> {
     /// do not hold it. With the GDN prefill commit a width needs its even program only ([`settle`]). The
     /// steps of up to 8 rows add the first [`Setup::in_place`] positions as a tile that reads them in
     /// place does, so a tile without the program for that is not loaded.
-    // TODO(rusty-bends-overhaul): a width that is left out leaves no program behind. One that is loaded
+    // TODO(proof #1217): a width that is left out leaves no program behind. One that is loaded
     // beside steps with groups holds a form that reaches `Session::in_place`: no tile above 8 rows
     // gathers a row before it.
     fn add_width(&mut self, setup: &'b Setup, t: u64) -> Result<bool> {
@@ -2488,7 +2539,7 @@ impl<'a, 'b> Resident<'a, 'b> {
     /// The narrow steps once more, each for the first positions `reach` gives it: a load for a long
     /// context then writes a short conversation as fast as a load for a short one. Every width or none,
     /// so that a drafted step costs what a plain one does.
-    // TODO(rusty-bends-overhaul): afterwards every narrow width has the front `reach` gives it, or
+    // TODO(proof #1217): afterwards every narrow width has the front `reach` gives it, or
     // none has and their programs are released.
     fn add_front(&mut self, setup: &Setup, reach: impl Fn(&Pair<'_>) -> Result<Reach>) -> Result<bool> {
         let s = &mut self.session;
@@ -2527,8 +2578,9 @@ impl<'a, 'b> Resident<'a, 'b> {
         Ok(all)
     }
 
-    /// The prompt block, behind everything else: a load without the command pages for it reads its
-    /// prompts tile by tile.
+    /// The prompt block, behind every program a load needs: a load without room for its commands or the code
+    /// of its kernels reads its prompts tile by tile. Its programs are gone then. The route words and the windows
+    /// it had by then stay taken, no more of either than a block that loads takes.
     fn add_block(&mut self, setup: &Setup, loaded: &[u64]) -> Result<()> {
         let Some(own) = &setup.block else { return Ok(()) };
         let Some(tile) = own.tile(&setup.plans, loaded) else {
@@ -2539,23 +2591,22 @@ impl<'a, 'b> Resident<'a, 'b> {
         s.lease.verify()?;
         let before = s.s.free_command_pages();
         let rows = own.rows();
-        match block::Block::prepare(s, tile, own, matches!(self.draft, Proposer::Flash(_))) {
-            Ok(block) => {
-                s.block = Some(block);
-                let free = s.s.free_command_pages();
-                eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: {} command pages, {free} free", before.saturating_sub(free));
-            }
-            Err(e) if short_of_pages(&e.to_string()) => {
-                eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: no room in the command pages ({before} free), left out");
-            }
-            Err(e) => return Err(format!("Direct prompt block of {rows} rows: {e}").into()),
+        let made = block::Block::prepare(s, tile, own, matches!(self.draft, Proposer::Flash(_)));
+        s.block = block_if_room(rows, made)?;
+        let free = s.s.free_command_pages();
+        let taken = before.saturating_sub(free);
+        if s.block.is_some() {
+            eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: {taken} command pages, {free} free");
+        } else {
+            eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: no room in the command pages ({before} free), left out ({taken} pages hold code of its kernels)");
         }
         Ok(())
     }
 
     /// The forms of the widest tile that leave out the chunks a step does not reach yet, last of all and
-    /// only into command pages nothing else took.
-    // TODO(rusty-bends-overhaul): every step has a form without them.
+    /// only into command pages nothing else took. Where the code of their kernels has no room either, the
+    /// load goes on without them.
+    // TODO(proof #1217): every step has a form without them.
     fn add_short_forms(&mut self, setup: &Setup) -> Result<()> {
         let s = &mut self.session;
         let Some(pair) = s.pairs.iter_mut().find(|p| p.plan.prompt_only).filter(|_| s.near) else { return Ok(()) };
@@ -2565,7 +2616,8 @@ impl<'a, 'b> Resident<'a, 'b> {
             return Ok(());
         }
         let before = s.s.free_command_pages();
-        let n = pair.add_forms(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], &short)?;
+        // (the kernels are staged before the first form, so without room for one there is no form)
+        let n = if_room(pair.add_forms(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], &short))?.unwrap_or(0);
         let list = short[..n].iter().map(|r| r.until.to_string()).collect::<Vec<_>>().join(", ");
         let free = s.s.free_command_pages();
         eprintln!("[gaudium] Qwen4 Direct prompt attention: {n} of {} shorter wide-tile programs ({list}): {} command pages, {free} free", short.len(), before.saturating_sub(free));
@@ -2900,6 +2952,132 @@ mod setup_tests {
             assert_eq!(short_of_pages(&e.to_string()), short, "{e}");
         }
         assert!([1, 2, 4, 8].iter().all(|&t| !prompt_only(t)) && prompt_only(32) && prompt_only(64));
+    }
+
+    /// The programs a load can do without stay away where the session has no room for their commands or
+    /// for the code of their kernels, and only there.
+    #[test]
+    fn an_optional_part_stays_away_only_where_it_finds_no_room() {
+        let full = [CODE_WINDOW_REFUSALS[0], CODE_WINDOW_REFUSALS[1], NO_PAGES];
+        for why in full {
+            assert!(if_room::<()>(Err(why.into())).unwrap().is_none(), "{why}");
+            assert!(if_room::<()>(Err(format!("T8 front 262144: {why}").into())).unwrap().is_none(), "{why}");
+            // a want of room behind which something was not given back ends the load with both reasons
+            let undone = |undo| if_room(super::super::cleanup::finish::<()>(Err(why.into()), "release incomplete front", undo));
+            assert!(undone(Ok(())).unwrap().is_none());
+            let lost = undone(Err("a program is lost".into())).unwrap_err().to_string();
+            assert!(lost.starts_with(why) && lost.contains("a program is lost"), "{lost}");
+            assert!(if_room::<()>(Err(format!("{why} (close: the card is lost)").into())).is_err());
+        }
+        let broken = [
+            "TPC kernel code readback mismatch",
+            "stale kernel code reservation",
+            "shared pool code underflow",
+            "DAG session tainted by previous hardware or transfer error",
+            "upload kernel code: DMA timed out",
+            "invalid packet length or count",
+            "parity changes the schedule",
+            STOPPED_BETWEEN_PROGRAMS,
+        ];
+        for why in broken {
+            assert_eq!(if_room::<()>(Err(why.into())).unwrap_err().to_string(), why);
+        }
+        assert_eq!(if_room(Ok(3)).unwrap(), Some(3));
+        // (the programs a load needs have no such way out: the refusal reaches the load, and gives the card back)
+        for why in CODE_WINDOW_REFUSALS {
+            assert!(!short_of_pages(why) && !short_of_pages(&format!("Direct prompt width T64: {why}")), "{why}");
+        }
+    }
+
+    /// A prompt block that finds room for some of its kernels only: the load goes on without it, the windows it
+    /// had by then serve the parts behind it, and nothing is staged twice. A block that fails for any other
+    /// reason, or leaves something behind, ends the load.
+    #[test]
+    fn a_prompt_block_without_room_for_its_code_is_left_out() {
+        // a session with `room` windows left, which refuses the next one before it changes anything
+        struct Pool { room: usize, made: usize }
+        impl Pool {
+            fn stage(&mut self, code: &mut Code<usize>, kernels: &[u8], why: &str) -> Result<Vec<usize>> {
+                let windows = kernels.iter().map(|&k| code.window(vec![k], || {
+                    self.room = self.room.checked_sub(1).ok_or(why)?;
+                    self.made += 1;
+                    Ok(self.made)
+                }));
+                windows.collect()
+            }
+        }
+        const TILE: [u8; 2] = [1, 2];
+        const BLOCK: [u8; 4] = [2, 3, 4, 5];
+        for why in CODE_WINDOW_REFUSALS {
+            for room in 0..=3 {
+                let (mut pool, mut code) = (Pool { room: 2 + room, made: 0 }, Code(vec![]));
+                let tile = pool.stage(&mut code, &TILE, why).unwrap();
+                let block = block_if_room(2048, pool.stage(&mut code, &BLOCK, why).map(Some)).unwrap();
+                assert_eq!(block.is_some(), room == 3, "{room} windows");
+                // what it had stays, and no more than a block that loads takes
+                assert_eq!((pool.room, pool.made, code.0.len()), (0, 2 + room, 2 + room));
+                // the tiles have their code, and a part behind it takes none for what is there
+                assert_eq!(pool.stage(&mut code, &TILE, why).unwrap(), tile);
+                assert_eq!(pool.stage(&mut code, &BLOCK[..1 + room], why).unwrap().len(), 1 + room);
+                assert_eq!(pool.made, 2 + room);
+            }
+        }
+        assert_eq!(block_if_room::<()>(2048, Ok(None)).unwrap(), None);
+        assert_eq!(block_if_room::<()>(2048, Err(format!("prepare block: {NO_PAGES}").into())).unwrap(), None);
+        for why in [
+            "TPC kernel code readback mismatch",
+            "route words of a prompt block differ",
+            "a prompt block without its workspace or its state copies",
+            "block of 2048 rows, launch 3: unexpected completion plan: []",
+            "DAG session tainted by previous hardware or transfer error",
+            "kernel digest mismatch",
+            STOPPED_BETWEEN_PROGRAMS,
+        ] {
+            let e = block_if_room::<()>(2048, Err(why.into())).unwrap_err().to_string();
+            assert_eq!(e, format!("Direct prompt block of 2048 rows: {why}"));
+        }
+        for why in CODE_WINDOW_REFUSALS.into_iter().chain([NO_PAGES]) {
+            let lost = super::super::cleanup::finish(Err(why.into()), "release a prompt block", Err("a program is lost".into()));
+            let e = block_if_room::<()>(2048, lost).unwrap_err().to_string();
+            assert!(e.contains(why) && e.contains("a program is lost"), "{e}");
+        }
+    }
+
+    /// The front that the steps of the whole context stand behind took the last route words and found no room
+    /// for its code. Those steps are prepared again over the whole context, in the words they have.
+    #[test]
+    fn steps_prepared_again_need_no_words_beside_those_a_lost_front_took() -> Result<()> {
+        let ctx = 1 << 20;
+        for spec in [crate::engine::qwen4::tests::spec_35b(), super::super::super::decode::resolved_fp8_spec(true)] {
+            for rows in [1, 2, 4, 8] {
+                let mut p = RowsPlan::build_replay_ctx(&spec, rows, ctx)?;
+                p.group(in_place::positions(ctx))?;
+                let p = &p;
+                assert!(behind(p).is_some(), "T{rows} needs a front");
+                let front = Reach { until: step_fronts(ctx).last().unwrap(), ..Reach::whole(p) };
+                let [table, short, whole] = [route_bytes(p)?, reach_route_bytes(p, front)?, reach_route_bytes(p, Reach::whole(p))?];
+                let [model, scratch, id_lines, space] = step_spans(p, ROUTE_ARENA)?;
+                let mut arena = Arena::hbm(space.address(), table + short)?;
+                let mut take = |bytes| Ok(arena.persistent(bytes, CACHE_LINE)?);
+                let own = route_words(None, |s: &Span| s.bytes(), table, &mut take)?.unwrap();
+                let lost = route_words(None, |s: &Span| s.bytes(), short, &mut take)?.unwrap();
+                assert!(!own.overlaps(lost));
+                // nothing is left, so a second table for the whole context finds no place
+                assert!(route_words(None, |s: &Span| s.bytes(), whole, &mut take)?.is_none(), "T{rows}");
+                let again = route_words(Some(own), |s| s.bytes(), whole, |_| Err("a step prepared again took words".into()))?;
+                assert_eq!(again, Some(own));
+                for odd in [false, true] {
+                    let step = Bound { p, b: p.bind(model, scratch)?, odd, id_lines, prefill_commit: true }.lower_paired(own, Reach::whole(p))?;
+                    let words: u64 = step.ops.iter().map(|op| u64::from(op.wds())).sum();
+                    assert!(4 * words <= own.bytes(), "T{rows} odd={odd}");
+                }
+                assert!(route_words(Some(own), |_| whole - CACHE_LINE, whole, |_| unreachable!()).is_err());
+            }
+        }
+        // any other failure of the arena ends the load
+        let broken = route_words::<()>(None, |_| 0, 128, |_| Err("DAG session tainted by previous hardware or transfer error".into()));
+        assert!(broken.is_err());
+        Ok(())
     }
 
     #[test]

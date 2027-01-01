@@ -1,60 +1,10 @@
-# Flight recorder (`--flight-recorder`)
+# Files of the flight recorder
 
-> **Not available now.** The recorder read the counters of the graph engines' launches, which are removed. A
-> start with `--flight-recorder` or `--flight-recorder-nic` and one model is refused
-> ([#1133](https://github.com/Josephur/Gaudium/issues/1133), [#1127](https://github.com/Josephur/Gaudium/issues/1127)).
-> A server with several models takes the option but records nothing
-> ([#1135](https://github.com/Josephur/Gaudium/issues/1135)). `tools/flight_recorder.py` still reads old
-> files. [Rapid](rapid.md) measures the steps of a Direct engine. The text below describes the recorder as it was built.
+`--flight-recorder` wrote the progress of each launch of the vendor's graph runtime to a file: which engine classes were
+signalling, how far a launch had got, and the gaps between launches. No engine uses that runtime any more, and the option
+is retired. [Rapid](rapid.md) measures the steps of a Direct engine.
 
-An opt-in diagnostic that records the card's progress **inside** each launch: which engine
-classes are signalling, how far a launch has got, and the gaps between launches. It is off by
-default and is meant for diagnosis, not for serving: where a decode step's time goes per layer
-group without a profiling build, a census of every launch (the short ones included), and, after a
-hang or a kill, where the card was.
-
-```
-gaudium --flight-recorder /path/fr.bin --generate ...
-gaudium --no-comm-layer --flight-recorder /path/fr.bin --serve ...
-python3 tools/flight_recorder.py /path/fr.bin --profile
-```
-
-The options come first, before the mode, in any order with `--no-comm-layer`:
-
-| Option | Meaning |
-| :--- | :--- |
-| `--flight-recorder <file>` | Turn the recorder on and write to `<file>` (created or truncated). |
-| `--flight-recorder-sleep-us <N>` | Sleep between polling passes, microseconds (default 200; 0 = no pause, one host core busy). |
-| `--flight-recorder-mib <N>` | Size of the record ring in MiB (default 256, 16 bytes per record). The whole file is reserved on disk at the start; when it does not fit, the recorder stays off and the engine runs on. |
-
-## What it does
-
-While the card is open, one engine thread (`gdm-flightrec`):
-
-- maps the compute sync manager's object block a second time, **read-only**, through the same
-  driver call the runtime uses for its own mapping. It never writes to the device and makes no
-  runtime call;
-- polls the objects of the runtime's compute pools: the 16 signal sets (one per launch in
-  flight; inside a set each engine has its own counter: slots 0-15 MME, 16-79 TPC, 80-95 EDMA),
-  the completion-queue slots and the long launch counters. An object that changed is read on
-  every pass for the next 100 ms; of the rest, 24 are read per pass in turn;
-- writes every change of a value as a 16-byte record into a ring in `<file>`, a file-backed shared
-  mapping: the record is in the file as soon as it is written, so it survives a kill, a crash or
-  a hang of the process;
-- sleeps between passes, so it does not hold a host core.
-
-It starts when the device is opened and is stopped and joined when the device is closed, after
-the streams are drained and before any device memory is freed or the device released. A process
-that opens the device more than once (a server that parks and loads again, or switches models)
-keeps one file: each later session continues the same ring and clock, and starts with a session
-mark. `--vision-suite` passes the recorder on to each row's process, which writes
-`flight-recorder.bin` in its row directory. The start log names the file; each stop line gives the record count and the session's
-thread CPU time.
-
-What it cannot see: anything finer than one polling pass (a few hundred microseconds with the
-default sleep; a launch shorter than that may be missed or seen only in part), and anything the
-runtime's counters do not count. Whole-step device time is better taken from the engine's own
-step timing.
+`tools/flight_recorder.py` still reads the files that were written.
 
 ## The file
 
@@ -113,43 +63,3 @@ writes every record as a row.
 The slot numbers and pool ranges are the runtime's stock layout on Gaudi 2. A runtime update
 could move them; the recorder then still reads only inside the block it mapped, but the analyser's
 picture would be wrong until they are updated.
-
-## The launch waterfall, and the recorder on a NIC core (`--flight-recorder-nic`)
-
-The Web UI can draw one bar per launch the card ran: how long its counters rose, how long its reset took,
-its highest MME / TPC / EDMA counts, and for the latest launch the time to every 64 MME signals (a
-progress bar through the layers). `GET /gaudium/waterfall[?since=N]` serves the frames (the newest 256),
-the event stream `/gaudium/events` sends new ones as `{"type":"waterfall",...}` events, and the card
-dialog and the live readout draw them. Two sources fill it, both opt-in:
-
-- **The host recorder** (`--flight-recorder <file>`): its thread already reads the first MME, TPC and EDMA
-  counter of each of the 16 signal sets; every pass steps each set through the verified machine
-  `fw_sm3_step` and frames a launch when it ends. Resolution is the recorder's pass time (about 0.2 ms with
-  the default sleep).
-- **A NIC core** (`--flight-recorder-nic`, needs `--nic-firmware`, `docs/nic-cores.md`, which no Direct start takes yet: #1127): the core with ARC
-  number 47 reads the same 48 counters itself, a pass about every 3 us, runs the same machine in its
-  firmware, and keeps one 32-word record per launch (its newest 128 in its own data memory). The engine
-  asks for the new records every 5 ms; a record the core overwrote before the engine read it is counted as
-  lost. The core only reads the counters (one uncached load in the whole image) and writes no sync object
-  and no device memory; no host core is kept busy. When it records, the host's frames are left out.
-
-```
-gaudium --flight-recorder /var/tmp/fr.bin --serve ...      # the same waterfall from the host's reads
-```
-
-The machine keeps a launch's highest counts and takes the first counter that goes down as the start of
-its reset: the scheduler zeroes a set's counters one after another, so a sample can land in the middle of
-it. A frame whose counters were seen going to zero one after another is marked (amber in the Web UI); its
-counts are the launch's, not the half-reset ones.
-
-What is verified (`verified/flight_waterfall.bend`): the machine (`fw_sm3_step`: an active launch never
-loses its highest counts, a counter that goes down starts the reset and commits nothing, the frame is
-committed with the held counts once all three are back at zero, a clean zero commits at once) and the
-ring's cursor (`fw_wf_pending`, `fw_wf_oldest`, `fw_wf_drain_next`: a reader never gets more than the ring
-holds, never misses a frame it still holds, never moves backwards or past the newest frame). The firmware
-runs the same machine in C: `firmware/nic-core/check/scenario_recorder.txt` checks it under two
-emulators, and the engine's twin runs that scenario through the verified `fw_sm3_step`
-(`nic::twin`). Times are the core's clock (976 MHz) or the host's, and are only reported. The core's
-32-bit timer wraps about every 4.4 s: a frame's later times are counted from its own start, so they
-stay in order inside a launch (shorter than that), while the start times of two launches on either
-side of a wrap are not comparable.

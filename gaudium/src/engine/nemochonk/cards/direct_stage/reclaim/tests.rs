@@ -1,3 +1,5 @@
+//! Tests of the order in which programs give up their command pages.
+//!
 //! The production retry and the production order on a pool that only counts pages. The page counts
 //! are those one card logged for Nano in BF16 with tiles of 2,048 rows, rounded.
 
@@ -392,4 +394,406 @@ fn a_blocked_code_window_frees_prompts_before_writing_programs() {
     assert_eq!(staged, Ok(Some(())));
     assert!(tries <= 3, "{tries}");
     assert_eq!((pool.decode.stats().evictions, pool.mtp.stats().evictions), (0, 0));
+}
+
+#[test]
+fn compact_table_reclaim_finishes_selected_bundle_and_stops_all_further_victims_on_error() {
+    use crate::engine::direct_close::both;
+    use crate::engine::direct_refusal::left_something;
+    use crate::engine::nemochonk::cards::decode_stage_join::packed::{
+        PackedLaneSlice, PackedProgramKey,
+    };
+
+    #[derive(Clone, Debug)]
+    struct DagPiece {
+        id: &'static str,
+        runs: usize,
+        fail: Option<&'static str>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Bundle {
+        holds_table: bool,
+        pieces: Vec<DagPiece>,
+    }
+
+    impl Bundle {
+        fn table(pieces: &[(&'static str, usize, Option<&'static str>)]) -> Self {
+            Self {
+                holds_table: true,
+                pieces: pieces
+                    .iter()
+                    .map(|&(id, runs, fail)| DagPiece { id, runs, fail })
+                    .collect(),
+            }
+        }
+
+        fn stock(id: &'static str) -> Self {
+            Self {
+                holds_table: false,
+                pieces: vec![DagPiece {
+                    id,
+                    runs: 0,
+                    fail: None,
+                }],
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct TableOwner {
+        free_runs: usize,
+        largest_runs: usize,
+        attempted_pieces: Vec<&'static str>,
+    }
+
+    impl TableOwner {
+        fn release_bundle(&mut self, bundle: Bundle) -> Result<(), Box<dyn std::error::Error>> {
+            let mut ended = Ok(());
+            for p in bundle.pieces {
+                self.attempted_pieces.push(p.id);
+                let step: Result<(), Box<dyn std::error::Error>> = match p.fail {
+                    Some(msg) => Err(msg.into()),
+                    None => {
+                        self.free_runs += p.runs;
+                        self.largest_runs = self.largest_runs.max(self.free_runs.min(512));
+                        Ok(())
+                    }
+                };
+                ended = both(ended, step);
+            }
+            ended
+        }
+    }
+
+    let packed_key = |r0: u32, r1: u32| {
+        PackedProgramKey::from_slices(
+            &[
+                PackedLaneSlice {
+                    lane: 0,
+                    start_pos: 0,
+                    row_offset: 0,
+                    row_count: r0,
+                    ctx_bucket: 2048,
+                },
+                PackedLaneSlice {
+                    lane: 1,
+                    start_pos: 0,
+                    row_offset: r0,
+                    row_count: r1,
+                    ctx_bucket: 2048,
+                },
+            ],
+            0,
+            false,
+            ExpertClass::Writing,
+        )
+        .unwrap()
+    };
+
+    // 1. Flight protection: active in-flight guard refuses eviction before touching ANY victim,
+    //    even under ReadingAll, Cold, and Full.
+    for mode in [
+        ReclaimMode::TailsAll,
+        ReclaimMode::ReadingAll,
+        ReclaimMode::Cold,
+        ReclaimMode::Full,
+    ] {
+        let mut guard = SramFlightGuard::new();
+        let _flight = guard.begin_submit("in-flight", &[]).unwrap();
+        let mut owner = TableOwner::default();
+        let mut wide = PreparedProgramCache::new(16);
+        let mut prompt = PreparedProgramCache::new(16);
+        let mut decode = PreparedProgramCache::new(16);
+        let mut mtp = PreparedProgramCache::new(16);
+        let mut packed: PreparedProgramCache<PackedProgramKey, Bundle> =
+            PreparedProgramCache::new(16);
+        wide.insert_miss(expert(0, 144), Bundle::table(&[("w0", 256, None)]), |_| {});
+        let err = compact_tables_across_caches(
+            mode,
+            (0, 0),
+            &guard,
+            &mut owner,
+            |o| (o.free_runs, o.largest_runs),
+            &mut wide,
+            &mut prompt,
+            &mut decode,
+            &mut mtp,
+            &[],
+            &[],
+            |b: &Bundle| b.holds_table,
+            |b: &Bundle| b.holds_table,
+            |b: &Bundle| b.holds_table,
+            |b: &Bundle| b.holds_table,
+            TableOwner::release_bundle,
+            TableOwner::release_bundle,
+            TableOwner::release_bundle,
+            TableOwner::release_bundle,
+            |b: &Bundle| b.holds_table,
+            |f, m, s, r, rel| packed.make_room_matching_if_idle(f, &[], |_, v| m(v), s, r, rel),
+            TableOwner::release_bundle,
+        )
+        .expect_err("in-flight guard must refuse Compact-table eviction");
+        assert!(err.contains("in flight"), "{err}");
+        assert!(owner.attempted_pieces.is_empty());
+        assert_eq!(wide.stats().evictions, 0);
+    }
+
+    // 2. Failure on the FIRST `wide` victim across ALL all-draining modes (`TailsAll`,
+    //    `ReadingAll`, `Cold`, `Full`) AND goal modes (`Reading(0)`, `Incremental(0)`):
+    //    must finish all 3 DAGs of `w1`, NEVER evict the second eligible idle `w2` in `wide`,
+    //    and NEVER traverse `prompt`, `decode`, `mtp`, or `packed`.
+    for mode in [
+        ReclaimMode::TailsAll,
+        ReclaimMode::Reading(0),
+        ReclaimMode::ReadingAll,
+        ReclaimMode::Cold,
+        ReclaimMode::Incremental(0),
+        ReclaimMode::Full,
+    ] {
+        let guard = SramFlightGuard::new();
+        let mut owner = TableOwner::default();
+        let mut wide = PreparedProgramCache::new(16);
+        let mut prompt = PreparedProgramCache::new(16);
+        let mut decode = PreparedProgramCache::new(16);
+        let mut mtp = PreparedProgramCache::new(16);
+        let mut packed: PreparedProgramCache<PackedProgramKey, Bundle> =
+            PreparedProgramCache::new(16);
+
+        // Include widest=1024 pinned so 144 is a true tail for `TailsAll` as well as eligible in all other modes.
+        let p_pinned = tile(8192, 1024);
+        prompt.insert_miss(p_pinned, Bundle::table(&[("p_pin", 128, None)]), |_| {});
+        prompt.pin(p_pinned);
+
+        let w1 = expert(0, 144);
+        let w2 = expert(1, 144);
+        let w_stock = expert(2, 144);
+        wide.insert_miss(
+            w1,
+            Bundle::table(&[
+                ("w1_dag0", 128, None),
+                ("w1_dag1", 128, Some("w1 dag1 busy")),
+                ("w1_dag2", 128, None),
+            ]),
+            |_| {},
+        );
+        wide.insert_miss(w2, Bundle::table(&[("w2_dag0", 256, None)]), |_| {});
+        wide.insert_miss(w_stock, Bundle::stock("w_stock"), |_| {});
+
+        let p_spare = tile(2048, 144);
+        let p1 = tile(8192, 144);
+        let p2 = tile(32768, 144);
+        prompt.insert_miss(p_spare, Bundle::table(&[("p_spare", 128, None)]), |_| {});
+        prompt.insert_miss(p1, Bundle::table(&[("p1_dag0", 128, None)]), |_| {});
+        prompt.insert_miss(p2, Bundle::table(&[("p2_dag0", 128, None)]), |_| {});
+
+        let d_cold1 = step(8192, 2, ExpertClass::Writing);
+        let d_cold2 = step(8192, 5, ExpertClass::Writing);
+        decode.insert_miss(d_cold1, Bundle::table(&[("d_cold1", 128, None)]), |_| {});
+        decode.insert_miss(d_cold2, Bundle::table(&[("d_cold2", 128, None)]), |_| {});
+
+        let m_spare = draft(2048);
+        let m1 = draft(8192);
+        mtp.insert_miss(m_spare, Bundle::table(&[("m_spare", 128, None)]), |_| {});
+        mtp.insert_miss(m1, Bundle::table(&[("m1", 128, None)]), |_| {});
+
+        let pk1 = packed_key(4, 4);
+        let pk2 = packed_key(2, 4);
+        packed.insert_miss(pk1, Bundle::table(&[("pk1", 128, None)]), |_| {});
+        packed.insert_miss(pk2, Bundle::table(&[("pk2", 128, None)]), |_| {});
+
+        let err = compact_tables_across_caches(
+            mode,
+            (0, 0),
+            &guard,
+            &mut owner,
+            |o| (o.free_runs, o.largest_runs),
+            &mut wide,
+            &mut prompt,
+            &mut decode,
+            &mut mtp,
+            &[p_spare],
+            &[m_spare],
+            |b: &Bundle| b.holds_table,
+            |b: &Bundle| b.holds_table,
+            |b: &Bundle| b.holds_table,
+            |b: &Bundle| b.holds_table,
+            TableOwner::release_bundle,
+            TableOwner::release_bundle,
+            TableOwner::release_bundle,
+            TableOwner::release_bundle,
+            |b: &Bundle| b.holds_table,
+            |f, m, s, r, rel| packed.make_room_matching_if_idle(f, &[], |_, v| m(v), s, r, rel),
+            TableOwner::release_bundle,
+        )
+        .unwrap_err();
+        assert!(left_something(&err) && err.contains("w1 dag1 busy"), "mode={mode:?} err={err}");
+        assert_eq!(
+            owner.attempted_pieces,
+            vec!["w1_dag0", "w1_dag1", "w1_dag2"],
+            "mode={mode:?}: must finish selected w1 bundle and select zero further victims"
+        );
+        assert!(wide.contains(&w2), "mode={mode:?}: second idle wide entry w2 must survive");
+        assert!(wide.contains(&w_stock), "mode={mode:?}: zero-table wide entry must survive");
+        assert_eq!(prompt.stats().evictions, 0, "mode={mode:?}: prompt cache must not be touched");
+        assert_eq!(decode.stats().evictions, 0, "mode={mode:?}: decode cache must not be touched");
+        assert_eq!(mtp.stats().evictions, 0, "mode={mode:?}: mtp cache must not be touched");
+        assert_eq!(packed.stats().evictions, 0, "mode={mode:?}: packed cache must not be touched");
+    }
+
+    // 3. Failure in `prompt` (after `wide` succeeds) during `ReadingAll`, `Cold`, and `Full`,
+    //    and failure in `packed` first victim `pk1` during `Full` when `pk2` is also eligible,
+    //    plus steady-state `Full` verifying spare/pin/stock preservation across all 5 caches.
+    for (fail_at, mode, want_pieces) in [
+        (
+            "p1",
+            ReclaimMode::ReadingAll,
+            vec!["w1", "w2", "p1_a", "p1_b"],
+        ),
+        (
+            "d_cold1",
+            ReclaimMode::Cold,
+            vec!["w1", "w2", "p1_a", "p1_b", "p2", "dc1_a", "dc1_b"],
+        ),
+        (
+            "pk1",
+            ReclaimMode::Full,
+            vec![
+                "w1", "w2", "p1_a", "p1_b", "p2", "dc1_a", "dc1_b", "dc2", "m1", "dh1", "pk1_a",
+                "pk1_b",
+            ],
+        ),
+        (
+            "none",
+            ReclaimMode::Full,
+            vec![
+                "w1", "w2", "p1_a", "p1_b", "p2", "dc1_a", "dc1_b", "dc2", "m1", "dh1", "pk1_a",
+                "pk1_b", "pk2",
+            ],
+        ),
+    ] {
+        let guard = SramFlightGuard::new();
+        let mut owner = TableOwner::default();
+        let mut wide = PreparedProgramCache::new(16);
+        let mut prompt = PreparedProgramCache::new(16);
+        let mut decode = PreparedProgramCache::new(16);
+        let mut mtp = PreparedProgramCache::new(16);
+        let mut packed: PreparedProgramCache<PackedProgramKey, Bundle> =
+            PreparedProgramCache::new(16);
+
+        let w_pin = expert(9, 1024);
+        wide.insert_miss(w_pin, Bundle::table(&[("w_pin", 128, None)]), |_| {});
+        wide.pin(w_pin);
+        wide.insert_miss(expert(0, 512), Bundle::table(&[("w1", 128, None)]), |_| {});
+        wide.insert_miss(expert(1, 512), Bundle::table(&[("w2", 128, None)]), |_| {});
+        wide.insert_miss(expert(2, 512), Bundle::stock("w_stock"), |_| {});
+
+        let p_spare = tile(2048, 512);
+        let p_pin = tile(512, 1024);
+        let p1 = tile(8192, 512);
+        let p2 = tile(32768, 512);
+        prompt.insert_miss(p_spare, Bundle::table(&[("p_spare", 128, None)]), |_| {});
+        prompt.insert_miss(p_pin, Bundle::table(&[("p_pin", 128, None)]), |_| {});
+        prompt.pin(p_pin);
+        prompt.insert_miss(
+            p1,
+            Bundle::table(&[
+                ("p1_a", 64, if fail_at == "p1" { Some("p1 busy") } else { None }),
+                ("p1_b", 64, None),
+            ]),
+            |_| {},
+        );
+        prompt.insert_miss(p2, Bundle::table(&[("p2", 128, None)]), |_| {});
+        prompt.insert_miss(tile(65536, 512), Bundle::stock("p_stock"), |_| {});
+
+        let dc1 = step(8192, 2, ExpertClass::Writing);
+        let dc2 = step(8192, 5, ExpertClass::Writing);
+        let dh1 = step(8192, 1, ExpertClass::Writing);
+        let dh_stock = step(8192, 4, ExpertClass::Writing);
+        decode.insert_miss(
+            dc1,
+            Bundle::table(&[
+                ("dc1_a", 64, if fail_at == "d_cold1" { Some("dc1 busy") } else { None }),
+                ("dc1_b", 64, None),
+            ]),
+            |_| {},
+        );
+        decode.insert_miss(dc2, Bundle::table(&[("dc2", 128, None)]), |_| {});
+        decode.insert_miss(dh1, Bundle::table(&[("dh1", 128, None)]), |_| {});
+        decode.insert_miss(dh_stock, Bundle::stock("dh_stock"), |_| {});
+
+        let m_spare = draft(2048);
+        let m1 = draft(8192);
+        mtp.insert_miss(m_spare, Bundle::table(&[("m_spare", 128, None)]), |_| {});
+        mtp.insert_miss(m1, Bundle::table(&[("m1", 128, None)]), |_| {});
+        mtp.insert_miss(draft(32768), Bundle::stock("m_stock"), |_| {});
+
+        let pk1 = packed_key(4, 4);
+        let pk2 = packed_key(2, 4);
+        let pk_pin = packed_key(1, 4);
+        packed.insert_miss(pk_pin, Bundle::table(&[("pk_pin", 128, None)]), |_| {});
+        packed.pin(pk_pin);
+        packed.insert_miss(
+            pk1,
+            Bundle::table(&[
+                ("pk1_a", 64, if fail_at == "pk1" { Some("pk1 busy") } else { None }),
+                ("pk1_b", 64, None),
+            ]),
+            |_| {},
+        );
+        packed.insert_miss(pk2, Bundle::table(&[("pk2", 128, None)]), |_| {});
+        packed.insert_miss(packed_key(3, 4), Bundle::stock("pk_stock"), |_| {});
+
+        let res = compact_tables_across_caches(
+            mode,
+            (0, 0),
+            &guard,
+            &mut owner,
+            |o| (o.free_runs, o.largest_runs),
+            &mut wide,
+            &mut prompt,
+            &mut decode,
+            &mut mtp,
+            &[p_spare],
+            &[m_spare],
+            |b: &Bundle| b.holds_table,
+            |b: &Bundle| b.holds_table,
+            |b: &Bundle| b.holds_table,
+            |b: &Bundle| b.holds_table,
+            TableOwner::release_bundle,
+            TableOwner::release_bundle,
+            TableOwner::release_bundle,
+            TableOwner::release_bundle,
+            |b: &Bundle| b.holds_table,
+            |f, m, s, r, rel| packed.make_room_matching_if_idle(f, &[], |_, v| m(v), s, r, rel),
+            TableOwner::release_bundle,
+        );
+        assert_eq!(owner.attempted_pieces, want_pieces, "case={fail_at}");
+        // Pinned, spared, and zero-table stock entries always survive in every cache!
+        assert!(wide.contains(&w_pin) && wide.contains(&expert(2, 512)));
+        assert!(
+            prompt.contains(&p_pin)
+                && prompt.contains(&p_spare)
+                && prompt.contains(&tile(65536, 512))
+        );
+        assert!(decode.contains(&dh_stock));
+        assert!(mtp.contains(&m_spare) && mtp.contains(&draft(32768)));
+        assert!(packed.contains(&pk_pin) && packed.contains(&packed_key(3, 4)));
+
+        if fail_at == "none" {
+            assert_eq!(res, Ok(true));
+        } else {
+            let err = res.unwrap_err();
+            assert!(left_something(&err), "case={fail_at} err={err}");
+            if fail_at == "p1" {
+                assert!(prompt.contains(&p2), "p2 must survive after p1 failure");
+                assert_eq!(decode.stats().evictions, 0);
+            } else if fail_at == "d_cold1" {
+                assert!(decode.contains(&dc2) && decode.contains(&dh1));
+                assert_eq!(mtp.stats().evictions, 0);
+            } else if fail_at == "pk1" {
+                assert!(packed.contains(&pk2), "pk2 must survive after pk1 failure in Full");
+            }
+        }
+    }
 }

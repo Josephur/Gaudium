@@ -8,7 +8,7 @@ use super::{
     super::{abi::grid, point::rows::Rows, Program},
     bytes, Kind, Node,
 };
-use crate::graph::{DataType as SynDataType, GraphBuilder, NodeIoView, TensorId};
+use crate::graph::{DataType, GraphBuilder, NodeIoView, TensorId};
 use g2cf_exec::{
     arena::CACHE_LINE,
     packets::PacketError,
@@ -35,7 +35,7 @@ impl Kind {
         .collect()
     }
 
-    // TODO(rusty-bends-overhaul): One round covers every (member, row) point once with at most 24 boxes.
+    // TODO(proof #1217): One round covers every (member, row) point once with at most 24 boxes.
     fn row_space(self, rows: Rows) -> IndexSpace {
         match (self, rows.get()) {
             // Eight 256-channel members by four rows exceed 24 single boxes.
@@ -53,7 +53,7 @@ impl Kind {
         }
     }
 
-    // TODO(rusty-bends-overhaul): A row program accepts only whole cache-aligned rows, the one-row scalars and its complete grid.
+    // TODO(proof #1217): A row program accepts only whole cache-aligned rows, the one-row scalars and its complete grid.
     fn row_check(
         self,
         rows: Rows,
@@ -167,7 +167,7 @@ impl Node {
         for (i, (t, dim)) in n.inputs.iter().chain(&n.outputs).zip(dims).enumerate() {
             if t.dims != dim.map(u64::from)
                 || t.bytes != bytes(dim)
-                || g.tensor_dtype(TensorId(t.id)) != SynDataType::Bf16
+                || g.tensor_dtype(TensorId(t.id)) != DataType::Bf16
                 || t.persistent != (kind.weight() == Some(i))
             {
                 return Err(format!("unexpected HC operand {}", t.name));

@@ -67,7 +67,7 @@ impl AppState {
 
     /// An interactive request waits for its turn. A batch's own request, waiting for its turn
     /// on the runner's behalf, is not one: counted, it would stop the very job it belongs to.
-    // TODO(rusty-bends-overhaul): interactive_waiting iff the slot's waiting requests outnumber
+    // TODO(proof #1217): interactive_waiting iff the slot's waiting requests outnumber
     // the batch requests among them; a batch request never preempts its own job.
     pub(super) fn interactive_waiting(&self) -> bool {
         let s = self.slot.lock().unwrap();
@@ -77,7 +77,7 @@ impl AppState {
     /// A batch request for `model` (`None`: the resident one) may start now: its model is
     /// resident and ready, nothing else runs or waits, and the idle rules keep the card. One for a
     /// model the server does not serve starts at once and ends with the handler's refusal.
-    // TODO(rusty-bends-overhaul): a batch request starts only on a resident, idle, unparked engine,
+    // TODO(proof #1217): a batch request starts only on a resident, idle, unparked engine,
     // or for a model whose requests the handler ends without the card.
     pub(super) fn batch_may_run(&self, model: Option<&str>) -> bool {
         let idx = match model.filter(|m| !m.is_empty()) {
@@ -210,10 +210,11 @@ impl AppState {
         // A load that settles its formats part by part says them itself, as its start will
         // (a load its start refuses never runs: the words of its precision stand in).
         let own_formats = m.spec.nemochonk.as_deref().and_then(|nc| {
-            use crate::engine::nemochonk::runtime::engine::formats_for_cards;
-            let cards = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).and_then(|(_, o)| o.cards.as_deref());
+            use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, NamedParts, StageFormats};
+            let own = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).map(|(_, o)| o.clone()).unwrap_or_default();
+            let named = NamedParts { parts: own.parts, target_head_fp8: own.lm_head.map(|p| p.is_fp8()), draft_fp8: own.draft_fp8, draft_head: own.draft_head };
             let formats = self.comparison.as_ref().and_then(|c| c.nemo_formats(&m.id))
-                .or_else(|| formats_for_cards(nc, configured, cards, m.ctx_budget.slots as u64).ok().map(|v| v.0))?;
+                .or_else(|| StageFormats::of_named(nc, configured, FormatSettings::from_env(), &named).ok().map(|v| v.0))?;
             Some((formats.spec_flags(), formats.parts(m.spec.vocab).to_vec()))
         });
         let (flags, parts) = own_formats.unzip();
@@ -264,34 +265,20 @@ impl AppState {
                     .iter()
                     .find(|(id, _)| *id == m.id)
                     .and_then(|(_, o)| o.moe_form)
-                    .unwrap_or(crate::verified::IkMoeForm::IkMoeAuto),
+                    .unwrap_or(crate::decisions::IkMoeForm::IkMoeAuto),
             ),
             moe_slots: Default::default(),
             kv_dtype: kv_asked.unwrap_or(kv_default),
             fp8_values,
             indexer_kv_dtype: idx_asked.or(m.spec.indexer_kv_dtype),
-            drafter: self.planned_drafter(idx).map(|(dir, kind, mut ks)| {
-                let beside = self
-                    .cfg
-                    .per_model
-                    .iter()
-                    .find(|(id, _)| *id == m.id)
-                    .and_then(|(_, o)| o.draft_beside.as_deref());
-                let samples = crate::engine::direct_target::DirectTarget::planned_drafting(
-                    m.spec.family,
-                    kind,
-                    m.card_lanes(),
-                    beside,
-                    &mut ks,
-                );
-                ks.sort_unstable_by(|a, b| b.cmp(a));
+            drafter: planned_widths(&self.cfg, &m.id, m.spec.family, m.card_lanes()).map(|(dir, kind, ks, samples)| {
                 DrafterFacts {
                     kind: kind.to_string(),
                     draft_k: ks,
                     samples,
                     tree: None,
                     matrix: formats::served(&m.id).and_then(|(c, _)| c.draft_fp8).map(|fp8| {
-                        use crate::synapse::ffi::SynDataType::{Bf16, Fp8_143};
+                        use crate::graph::DataType::{Bf16, Fp8_143};
                         if fp8 { Fp8_143 } else { Bf16 }
                     }),
                     checkpoint: dir.as_deref().and_then(dir_name),
@@ -341,6 +328,13 @@ impl AppState {
         )
     }
 
+    /// The numbers of draft tokens a request of model `idx` may name ([`draft_tokens::range_json`]).
+    fn draft_range(&self, idx: usize, facts: &RunFacts) -> String {
+        let m = &self.models[idx];
+        let lookup = draft_tokens::lookup_of(m.spec.family, facts.drafter.as_ref());
+        draft_tokens::range_json(draft_tokens::default_of(&self.cfg, &m.id, facts.drafter.as_ref()), facts.drafter.as_ref(), lookup)
+    }
+
     pub(super) fn engine_info_json(&self, idx: usize, startup_s: Option<f64>) -> String {
         let m = &self.models[idx];
         let facts = self.run_facts(idx);
@@ -353,7 +347,7 @@ impl AppState {
             .unwrap_or_default();
         format!(
             "{{\"model\":{},\"precision\":{},\"n_ctx\":{},\"greedy\":{},\"sampled\":{},\
-             \"methods\":{},\"greedy_only\":[{}],\"selectable\":{},\"speculative\":{},\"build\":{}{startup_str},\
+             \"methods\":{},\"greedy_only\":[{}],\"selectable\":{},\"draft_tokens\":{},\"speculative\":{},\"build\":{}{startup_str},\
              \"context_budget\":{{\"total\":{},\"slots\":{},\"per_slot\":{}}},\"model_desc\":{desc}}}",
             jq(&m.id),
             jq(readout::precision_word(&facts)),
@@ -367,6 +361,7 @@ impl AppState {
                 .collect::<Vec<_>>()
                 .join(","),
             jq_list(&selectable),
+            self.draft_range(idx, &facts),
             facts.drafter.is_some(),
             jq(&format!("gaudium-rust {}", crate::version())),
             m.ctx_budget.total,
@@ -393,11 +388,11 @@ impl AppState {
         format!(
             "{{\"type\":\"hello\",\"backend\":\"engine\",\"model\":{},\"n_ctx\":{},\"vision\":{},\
              \"speculative\":{},\"logprobs\":{},\"precision\":{},\
-             \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}],\"selectable\":{}}},\
+             \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}],\"selectable\":{}}},\"draft_tokens\":{},\
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
-             \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null}},\
-             \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"observatory\":\"/gaudium/observatory\",\"waterfall\":\"/gaudium/waterfall\",\"engine\":\"/gaudium/engine\",\
+             \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null,\"page\":{}}},\
+             \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"observatory\":\"/gaudium/observatory\",\"engine\":\"/gaudium/engine\",\
              \"count_tokens\":\"/gaudium/count_tokens\",\"version\":1}}}}",
             jq(&m.id),
             m.max_ctx,
@@ -410,19 +405,27 @@ impl AppState {
             jq(&loaded),
             greedy_only.iter().map(|g| jq(g)).collect::<Vec<_>>().join(","),
             jq_list(&selectable),
+            self.draft_range(res_idx, &facts),
             jq(&format!("gaudium-rust {}", crate::version())),
             jq(state_str),
+            self.ui_page_json(),
         )
+    }
+
+    /// The identity of the chat page this server serves, `null` without one.
+    fn ui_page_json(&self) -> String {
+        let id = self.cfg.ui_dir.as_deref().and_then(|root| self.ui_page.id(root));
+        id.map_or("null".to_string(), |id| jq(&id))
     }
 
     pub(super) fn engine_status_json(&self, include_type: bool) -> String {
         // per-model facts first: `run_facts` takes the slot lock itself
-        let per_model: Vec<(bool, &'static str, String, String, Vec<String>)> = (0..self.models.len())
+        let per_model: Vec<(bool, &'static str, String, String, Vec<String>, String)> = (0..self.models.len())
             .map(|i| {
                 let f = self.run_facts(i);
                 let (g, smp, _, _) = readout::method_set(f.drafter.as_ref());
                 let sel = readout::selectable_methods(f.drafter.as_ref());
-                (f.drafter.is_some(), readout::precision_word(&f), g, smp, sel)
+                (f.drafter.is_some(), readout::precision_word(&f), g, smp, sel, self.draft_range(i, &f))
             })
             .collect();
         let s = self.slot.lock().unwrap();
@@ -475,7 +478,7 @@ impl AppState {
             };
             let is_res = s.resident_idx == Some(i) && matches!(shown, Lifecycle::Ready(_));
             models_arr.push_str(&format!(
-                "{{\"id\":{},\"state\":{},\"resident\":{},\"running\":{},\"waiting\":{},\"n_ctx\":{},\"switch_hold_s\":{},\"vision\":{},\"speculative\":{},\"precision\":{},\"greedy\":{},\"sampled\":{},\"selectable\":{}}}",
+                "{{\"id\":{},\"state\":{},\"resident\":{},\"running\":{},\"waiting\":{},\"n_ctx\":{},\"switch_hold_s\":{},\"vision\":{},\"speculative\":{},\"precision\":{},\"greedy\":{},\"sampled\":{},\"selectable\":{},\"draft_tokens\":{}}}",
                 jq(&m.id),
                 jq(mstate),
                 is_res,
@@ -489,6 +492,7 @@ impl AppState {
                 jq(&per_model[i].2),
                 jq(&per_model[i].3),
                 jq_list(&per_model[i].4),
+                per_model[i].5,
             ));
         }
         models_arr.push(']');
@@ -579,17 +583,6 @@ impl AppState {
         out
     }
 
-    /// Hands the event stream the launch waterfall's new frames (once: the hub sends them to
-    /// every listener).
-    pub(super) fn publish_waterfall(&self) {
-        if crate::synapse::waterfall::pending() {
-            let w = crate::synapse::waterfall::drain();
-            if !w.frames.is_empty() {
-                self.hub.publish(readout::waterfall_json(&w, Some("waterfall")));
-            }
-        }
-    }
-
     pub(super) fn live_snapshot_json(&self) -> String {
         let (last_live, last_req) = {
             let s = self.slot.lock().unwrap();
@@ -631,7 +624,7 @@ impl AppState {
         let (greedy, sampled, _, _) = readout::method_set(facts.drafter.as_ref());
         let kv_cache = (!m.is_embedding && m.spec.n_full_attention_layers() > 0)
             .then(|| facts.kv_name());
-        let view = if m.lanes > 1 {
+        let view = if m.lanes > 1 && !m.is_embedding {
             self.lanes.view(idx)
         } else {
             Vec::new()
@@ -643,17 +636,17 @@ impl AppState {
             }
             let v = view.get(lane);
             let state = v.map_or(
-                if m.lanes <= 1 && active > 0 {
+                if (lane as u64) < active {
                     "busy"
                 } else {
                     "free"
                 },
                 |v| v.state,
             );
-            let processing = if m.lanes > 1 {
+            let processing = if m.lanes > 1 && !m.is_embedding {
                 state != "free"
             } else {
-                active > 0
+                (lane as u64) < active
             };
             let precision = match (m.spec.nemochonk.is_some(), facts.fp8_weights, facts.fp8_moe_experts) {
                 (false, ..) => readout::precision_word(&facts),
@@ -686,7 +679,7 @@ impl AppState {
             if let Some(nc) = m.spec.nemochonk.as_deref() {
                 let dense = if facts.fp8_weights { "fp8" } else { "bf16" };
                 let idx_keys = match facts.indexer_kv_dtype {
-                    Some(d) => if crate::verified::kv_is_fp8(d) { "fp8" } else { "bf16" },
+                    Some(d) => if crate::decisions::kv_is_fp8(d) { "fp8" } else { "bf16" },
                     None => if nc.dsa.fp8_indexer { "fp8" } else { "bf16" },
                 };
                 let experts = if facts.fp8_moe_experts { "fp8" } else { "mxfp4" };
@@ -758,21 +751,22 @@ impl AppState {
             m.spec.n_layers,
             m.spec.hidden,
         );
-        out.push_str(&format!(
-            ",\"embedding\":{},\"pooling\":{}",
-            m.is_embedding,
-            jq(m.pooling.as_str())
-        ));
-        if !m.is_embedding {
-            // the configured total, the slots it is split over and one slot's share
-            // (`context_length` above is that share, the limit of one request)
-            out.push_str(&format!(
-                ",\"context_budget\":{{\"total\":{},\"slots\":{},\"per_slot\":{}}}",
-                m.ctx_budget.total, m.ctx_budget.slots, m.max_ctx
-            ));
+        if let Some(disk) = &m.spec.disk_format {
+            out.push_str(&format!(",\"weights_on_disk\":{}", jq(disk)));
         }
+        out.push_str(&format!(
+            ",\"embedding\":{},\"pooling\":{},\"context_budget\":{{\"total\":{},\"slots\":{},\"per_slot\":{}}}",
+            m.is_embedding,
+            jq(m.pooling.as_str()),
+            m.ctx_budget.total,
+            m.ctx_budget.slots,
+            m.max_ctx
+        ));
         if let Some(d) = &facts.drafter {
             out.push_str(&format!(",\"drafter\":{}", jq(&d.kind)));
+        }
+        if !m.is_embedding {
+            out.push_str(&format!(",\"draft_tokens\":{}", self.draft_range(idx, &facts)));
         }
         out.push('}');
         if self.models.len() > 1 {
@@ -838,6 +832,10 @@ impl AppState {
             let effort = m.chat.as_ref().map_or(EffortLevels::NONE, |t| t.effort);
             (effort.supported(), effort.advertised())
         };
+        // whether `enable_thinking: false` is taken: every chat template is (one without a switch for it goes to its
+        // lowest level and has the answer opened), a segment protocol only with a level for it
+        let direct = m.tekken_meta.is_none()
+            || crate::model_text::mistral_chat::MistralChatOptions::from_meta(m.tekken_meta.as_ref()).takes_none();
         let effort_levels = format!(
             "[{}]",
             effort_levels.into_iter().map(jq).collect::<Vec<_>>().join(",")
@@ -904,7 +902,7 @@ impl AppState {
              \"chat_template_caps\":{{\"supports_string_content\":true,\"supports_typed_content\":true,\
              \"supports_tools\":{tools},\"supports_tool_calls\":{tools},\"supports_parallel_tool_calls\":{tools},\
              \"supports_system_role\":true,\"supports_preserve_reasoning\":true,\"supports_reasoning_effort\":{effort_on},\
-             \"supports_object_arguments\":false,\"reasoning_effort_levels\":{effort_levels}}},\
+             \"supports_object_arguments\":false,\"supports_thinking_off\":{direct},\"reasoning_effort_levels\":{effort_levels}}},\
              \"bos_token\":{},\"eos_token\":{},\"build_info\":{},\"is_sleeping\":false,\
              \"cors_proxy_enabled\":{},\"a2ui\":{},\"xray\":{}",
             m.max_ctx,
@@ -921,6 +919,8 @@ impl AppState {
         );
         // the repetition guard as the server runs it (a request may set its own)
         out.push_str(&format!(",\"loop_guard\":{}", self.cfg.loop_guard.props_json()));
+        // the most choices a chat completion may ask for with `n` (`--max-choices`)
+        out.push_str(&format!(",\"max_choices\":{}", self.cfg.max_choices));
         if m.is_embedding {
             out.push_str(&format!(
                 ",\"embedding\":true,\"pooling\":{},\"embed_batch\":{}",
@@ -930,10 +930,11 @@ impl AppState {
         }
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
         weight_control::props(self, idx, &mut out);
-        out.push_str(&insight::props_member(
+        out.push_str(&insight::props_member_for(
             self.insight_off(idx).as_deref(),
             &self.models[idx].id,
             self.models[idx].spec.family,
+            setup::disabled(self, idx),
         ));
         out.push_str(&crate::engine::option_support::props_member(self.insight_off(idx).as_deref()));
         // (only a server started with --ghost-drafts says so: nothing is added without it)

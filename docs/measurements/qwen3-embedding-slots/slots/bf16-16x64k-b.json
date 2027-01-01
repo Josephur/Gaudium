@@ -1,0 +1,77 @@
+{
+ "seed": 11,
+ "vocab": 50000,
+ "checks": [],
+ "vectors": {},
+ "long": {},
+ "rates": [
+  {
+   "clients": 1,
+   "tokens": 48,
+   "requests": 160,
+   "texts_per_s": [
+    83.5,
+    82.3,
+    81.9,
+    81.9,
+    81.2
+   ],
+   "median_texts_per_s": 81.9,
+   "median_ms": 12.1,
+   "p95_ms": 12.6
+  },
+  {
+   "clients": 4,
+   "tokens": 48,
+   "requests": 160,
+   "texts_per_s": [
+    185.8,
+    185.0,
+    185.1,
+    185.0,
+    185.6
+   ],
+   "median_texts_per_s": 185.1,
+   "median_ms": 21.2,
+   "p95_ms": 21.9
+  },
+  {
+   "clients": 16,
+   "tokens": 48,
+   "requests": 160,
+   "texts_per_s": [
+    184.5,
+    183.3,
+    185.2,
+    184.0,
+    188.1
+   ],
+   "median_texts_per_s": 184.5,
+   "median_ms": 91.0,
+   "p95_ms": 100.1
+  }
+ ],
+ "plan": {
+  "context": {
+   "total": 1048576,
+   "slots": 16,
+   "per_slot": 65536
+  },
+  "precision": "bf16",
+  "on_disk": "GGUF Q8_0",
+  "formats": {
+   "weights": "BF16 (dequantised from GGUF Q8_0 on disk)",
+   "disk": "GGUF Q8_0",
+   "kv": "BF16"
+  },
+  "hbm_gb": {
+   "weights": 15.405,
+   "kv": 9.664,
+   "state": 0.0,
+   "scratch": 4.257,
+   "workspace": 0.057
+  },
+  "build": "gaudium-rust 0.0.3 (f3f465406f2b, OpenRattle, unproved link)"
+ },
+ "passed": true
+}

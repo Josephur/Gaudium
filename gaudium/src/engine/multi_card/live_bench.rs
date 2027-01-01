@@ -18,9 +18,10 @@ use super::transport::{
 };
 use super::worker::fd_pass;
 use crate::engine::direct_owner;
-use crate::live_report::LiveReporter;
+use crate::live_report::{job_tag_in, LiveReporter};
 use g2cf_exec::runtime::dag::{DagSession, ResidentBuffer};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -401,6 +402,7 @@ pub fn serve_transport_worker(args: &[String]) -> Result<(), String> {
 
 /// Spawns one isolated per-card worker subprocess pinned to PCI device `info` via
 /// `$IG_ROOT/bin/igs with m<id>` (when present) and stock Direct-SCAL environment variables.
+/// `tag_fallback` names its live records when the job gave no `GAUDI_LIVE_TAG`.
 pub fn spawn_scoped_card_process(
     exe: &Path,
     worker_flag: &str,
@@ -408,9 +410,43 @@ pub fn spawn_scoped_card_process(
     info: &CardDeviceInfo,
     rank: usize,
     world_size: usize,
-    tag_prefix: &str,
+    tag_fallback: &str,
 ) -> Result<Child, String> {
-    spawn_with_grant(exe, worker_flag, sock_path, info, rank, world_size, tag_prefix, None, [], None)
+    spawn_with_grant(
+        exe,
+        worker_flag,
+        sock_path,
+        info,
+        rank,
+        world_size,
+        tag_fallback,
+        None,
+        [],
+        direct_owner::WorkerProfile::Default,
+    )
+}
+
+// TODO(proof #1217): `reports_staged` is probed only on `WorkerProfile::Default` when no
+// routed profile is named; `Wide` and `InheritedSramB` short-circuit without loading vendor libraries.
+fn apply_worker_profile(
+    cmd: &mut Command,
+    profile: direct_owner::WorkerProfile<'_>,
+    routed_named: bool,
+    reports_staged: impl FnOnce() -> bool,
+    apply_stock: impl FnOnce(&mut Command) -> Result<(), String>,
+) -> Result<(), String> {
+    match profile {
+        direct_owner::WorkerProfile::Wide(copy) => direct_owner::wide_environment(cmd, copy),
+        direct_owner::WorkerProfile::InheritedSramB => {}
+        direct_owner::WorkerProfile::Default if routed_named => {
+            let _ = direct_owner::routed_environment(cmd, 1)?;
+        }
+        direct_owner::WorkerProfile::Default if !reports_staged() => {
+            apply_stock(cmd)?;
+        }
+        direct_owner::WorkerProfile::Default => {}
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -421,55 +457,76 @@ pub(crate) fn spawn_with_grant(
     info: &CardDeviceInfo,
     rank: usize,
     world_size: usize,
-    tag_prefix: &str,
+    tag_fallback: &str,
     grant: direct_owner::Grant<'_>,
     settings: impl IntoIterator<Item = (&'static str, &'static str)>,
-    wide_profile: Option<&Path>,
+    worker_profile: direct_owner::WorkerProfile<'_>,
 ) -> Result<Child, String> {
-    let mut cmd = if let (Some(ig_root), Some(mod_id)) = (std::env::var_os("IG_ROOT"), info.module_id) {
-        let igs = Path::new(&ig_root).join("bin").join("igs");
-        if igs.is_file() {
-            let mut c = Command::new(igs);
-            c.arg("with")
-                .arg(format!("m{mod_id}"))
-                .arg("--")
-                .arg(exe)
-                .arg(worker_flag)
-                .arg(sock_path);
-            c
-        } else {
-            let mut c = Command::new(exe);
-            c.arg(worker_flag).arg(sock_path);
-            c
-        }
-    } else {
-        let mut c = Command::new(exe);
-        c.arg(worker_flag).arg(sock_path);
-        c
-    };
+    let env = |k: &str| std::env::var_os(k);
+    let mut cmd = scoped_card_command(
+        &env,
+        exe,
+        worker_flag,
+        sock_path,
+        info,
+        rank,
+        world_size,
+        tag_fallback,
+        settings,
+    );
 
-    if let Some(profile) = wide_profile {
-        // The copy with the wide command area its parent chose for the load ([`direct_owner::nemo_area`]).
-        direct_owner::wide_environment(&mut cmd, profile);
-    } else if std::env::var_os("GAUDIUM_DIRECT_ROUTED_PROFILE").is_some() {
-        let _ = direct_owner::routed_environment(&mut cmd, 1)?;
-    } else if g2cf_exec::runtime::dag_report_preflight().is_err() {
-        direct_owner::stock_environment(&mut cmd)?;
-    }
+    apply_worker_profile(
+        &mut cmd,
+        worker_profile,
+        std::env::var_os("GAUDIUM_DIRECT_ROUTED_PROFILE").is_some(),
+        || g2cf_exec::runtime::dag_report_preflight().is_ok(),
+        direct_owner::stock_environment,
+    )?;
     direct_owner::configure(&mut cmd, grant)?;
-    cmd.envs(settings).env("GAUDI_CARD_PCI", info.pci.canonical())
-        .env("GAUDI_CARD_ACCEL_INDEX", info.accel_index.to_string())
-        .env("GAUDIUM_CARD_CONTROL", &info.control_node)
-        .env(
-            "GAUDI_LIVE_TAG",
-            format!("{tag_prefix}-s{rank}-{}", info.pci.file_tag()),
-        )
-        .env("GAUDI_CARD_STAGE_RANK", rank.to_string())
-        .env("GAUDI_CARD_WORLD_SIZE", world_size.to_string())
-        .stdin(Stdio::null());
 
     cmd.spawn()
         .map_err(|e| format!("spawn card worker rank {rank} [{}]: {e}", info.pci))
+}
+
+/// The command of [`spawn_with_grant`] in the environment `get` reads, without the card's setup
+/// files. Every multi-card tool's workers come from here, so all records carry the job's tag.
+// TODO(proof #1217): the workers of one job have distinct tags that all start with the job's.
+#[allow(clippy::too_many_arguments)]
+fn scoped_card_command(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    exe: &Path,
+    worker_flag: &str,
+    sock_path: &Path,
+    info: &CardDeviceInfo,
+    rank: usize,
+    world_size: usize,
+    tag_fallback: &str,
+    settings: impl IntoIterator<Item = (&'static str, &'static str)>,
+) -> Command {
+    let igs = get("IG_ROOT")
+        .zip(info.module_id)
+        .map(|(root, module)| (Path::new(&root).join("bin").join("igs"), module))
+        .filter(|(igs, _)| igs.is_file());
+    let mut cmd = match igs {
+        Some((igs, module)) => {
+            let mut c = Command::new(igs);
+            c.arg("with").arg(format!("m{module}")).arg("--").arg(exe);
+            c
+        }
+        None => Command::new(exe),
+    };
+    let tag = job_tag_in(get, tag_fallback);
+    cmd.arg(worker_flag)
+        .arg(sock_path)
+        .envs(settings)
+        .env("GAUDI_CARD_PCI", info.pci.canonical())
+        .env("GAUDI_CARD_ACCEL_INDEX", info.accel_index.to_string())
+        .env("GAUDIUM_CARD_CONTROL", &info.control_node)
+        .env("GAUDI_LIVE_TAG", format!("{tag}-s{rank}-{}", info.pci.file_tag()))
+        .env("GAUDI_CARD_STAGE_RANK", rank.to_string())
+        .env("GAUDI_CARD_WORLD_SIZE", world_size.to_string())
+        .stdin(Stdio::null());
+    cmd
 }
 
 fn spawn_card_process(
@@ -780,5 +837,223 @@ pub fn run_transport_bench_with_flags(
         (Err(e), true) => Err(e),
         (Ok(()), false) => Err(format!("worker teardown error(s): {}", close_errs.join("; "))),
         (Err(e), false) => Err(format!("{e} (teardown: {})", close_errs.join("; "))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(bus: u8, module_id: Option<u8>) -> CardDeviceInfo {
+        CardDeviceInfo {
+            pci: PciAddr::parse(&format!("{bus:02x}:00.0")).unwrap(),
+            accel_index: 3,
+            module_id,
+            compute_node: "/dev/null".into(),
+            control_node: "/dev/null".into(),
+        }
+    }
+
+    /// The live tag that a stand-in worker of each card receives. It prints its environment and
+    /// opens nothing. `sh` runs both stand-ins as its scripts so no freshly written executable
+    /// inode is invoked directly.
+    fn tags_received(dir: &Path, job: Option<&str>, ig_root: Option<&Path>, fallback: &str) -> Vec<String> {
+        let worker = dir.join("worker");
+        let get = |k: &str| match k {
+            "GAUDI_LIVE_TAG" => job.map(OsString::from),
+            "IG_ROOT" => ig_root.map(|p| p.as_os_str().to_owned()),
+            _ => None,
+        };
+        [card(0xb3, Some(6)), card(0xb4, Some(7))]
+            .iter()
+            .enumerate()
+            .map(|(rank, info)| {
+                let mut cmd = scoped_card_command(
+                    &get,
+                    Path::new("/bin/sh"),
+                    worker.to_str().unwrap(),
+                    Path::new("/a.sock"),
+                    info,
+                    rank,
+                    2,
+                    fallback,
+                    [],
+                );
+                let out = cmd.current_dir(dir).output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+                let text = String::from_utf8(out.stdout).unwrap();
+                let mut words = text.split_whitespace().map(str::to_owned);
+                let tag = words.next().unwrap();
+                assert_eq!(words.collect::<Vec<_>>(), ["/a.sock", &rank.to_string(), "2"]);
+                tag
+            })
+            .collect()
+    }
+
+    #[test]
+    fn workers_of_every_tool_carry_the_tag_of_the_job() {
+        let dir = std::env::temp_dir().join(format!("gaudium-job-tag-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(
+            dir.join("worker"),
+            "echo $GAUDI_LIVE_TAG $* $GAUDI_CARD_STAGE_RANK $GAUDI_CARD_WORLD_SIZE\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/bin/sh", dir.join("bin/igs")).unwrap();
+        std::fs::write(
+            dir.join("with"),
+            "[ $2 = -- ] || exit 9\ncase $1 in m6|m7) ;; *) exit 8;; esac\nshift 2\n             export GAUDI_LIVE_TAG=ig-${GAUDI_LIVE_TAG#ig-}\nexec \"$@\"\n",
+        )
+        .unwrap();
+        let named = |base: &str| vec![format!("{base}-s0-0000_b3_00.0"), format!("{base}-s1-0000_b4_00.0")];
+        for tool in ["nemochonk", "nemochonk-pipe", "nemochonk-ref", "nemochonk-load", "multi-card"] {
+            for ig_root in [None, Some(dir.as_path())] {
+                assert_eq!(tags_received(&dir, Some("ig-0123-77"), ig_root, tool), named("ig-0123-77"), "{tool}");
+            }
+            for no_tag in [None, Some("")] {
+                assert_eq!(tags_received(&dir, no_tag, None, tool), named(tool), "{tool}");
+                assert_eq!(tags_received(&dir, no_tag, Some(&dir), tool), named(&format!("ig-{tool}")), "{tool}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_profile_selection_wires_wide_copy_preserves_inherited_sram_b_and_keeps_lazy_stock_fallback() {
+        use std::cell::Cell;
+        use std::collections::BTreeMap;
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        let dir = std::env::temp_dir().join(format!("gaudium-worker-prof-{}", std::process::id()));
+        let sram_b_dir = dir.join("sram-b");
+        let wide_copy = dir.join("wide-copy");
+        let stock_json = dir.join("stock-sram.json");
+        std::fs::create_dir_all(sram_b_dir.join("images")).unwrap();
+        std::fs::create_dir_all(wide_copy.join("images")).unwrap();
+        std::fs::write(sram_b_dir.join("config.json"), "{}").unwrap();
+        std::fs::write(wide_copy.join(direct_owner::WIDE_PATCH), "{}").unwrap();
+        std::fs::write(&stock_json, "{}").unwrap();
+
+        let base_cmd = || {
+            let mut c = Command::new("/bin/true");
+            c.env("HABANA_SCAL_BIN_PATH", sram_b_dir.join("images"))
+                .env("SCAL_CFG_OVERRIDE_PATH", sram_b_dir.join("config.json"));
+            c
+        };
+        let env_map = |c: &Command| -> BTreeMap<String, Option<PathBuf>> {
+            c.get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(PathBuf::from)))
+                .collect()
+        };
+        let apply_stock = |c: &mut Command| -> Result<(), String> {
+            c.env_remove("HABANA_SCAL_BIN_PATH")
+                .env("SCAL_CFG_OVERRIDE_PATH", &stock_json);
+            Ok(())
+        };
+
+        // 1. Wide copy selected for 4-card Flash: worker receives config-wide.json + copy/images,
+        // `reports_staged` is NOT probed (lazy short-circuit), and wide_commands_of resolves 96 MiB.
+        let probes = Cell::new(0usize);
+        let mut wide_cmd = base_cmd();
+        apply_worker_profile(
+            &mut wide_cmd,
+            direct_owner::WorkerProfile::Wide(&wide_copy),
+            false,
+            || {
+                probes.set(probes.get() + 1);
+                false
+            },
+            apply_stock,
+        )
+        .unwrap();
+        assert_eq!(probes.get(), 0, "Wide profile must short-circuit before Reports preflight");
+        let w_envs = env_map(&wide_cmd);
+        assert_eq!(
+            w_envs["SCAL_CFG_OVERRIDE_PATH"].as_deref(),
+            Some(wide_copy.join(direct_owner::WIDE_PATCH).as_path())
+        );
+        assert_eq!(
+            w_envs["HABANA_SCAL_BIN_PATH"].as_deref(),
+            Some(wide_copy.join("images").as_path())
+        );
+        assert_eq!(
+            direct_owner::wide_commands_of(
+                w_envs["SCAL_CFG_OVERRIDE_PATH"].as_deref(),
+                w_envs["HABANA_SCAL_BIN_PATH"].as_deref()
+            ),
+            direct_owner::CommandArea::WIDE
+        );
+
+        // 2. Inherited SramB on eligible 4-card Flash control / opt-out / common fallback:
+        // preserves parent SramB environment untouched without probing Reports preflight.
+        let mut sram_b_cmd = base_cmd();
+        apply_worker_profile(
+            &mut sram_b_cmd,
+            direct_owner::WorkerProfile::InheritedSramB,
+            false,
+            || {
+                probes.set(probes.get() + 1);
+                false
+            },
+            apply_stock,
+        )
+        .unwrap();
+        assert_eq!(probes.get(), 0, "InheritedSramB must short-circuit before Reports preflight");
+        let sb_envs = env_map(&sram_b_cmd);
+        assert_eq!(
+            sb_envs["SCAL_CFG_OVERRIDE_PATH"].as_deref(),
+            Some(sram_b_dir.join("config.json").as_path())
+        );
+        assert_eq!(
+            sb_envs["HABANA_SCAL_BIN_PATH"].as_deref(),
+            Some(sram_b_dir.join("images").as_path())
+        );
+        assert_eq!(
+            direct_owner::wide_commands_of(
+                sb_envs["SCAL_CFG_OVERRIDE_PATH"].as_deref(),
+                sb_envs["HABANA_SCAL_BIN_PATH"].as_deref()
+            ),
+            0
+        );
+
+        // 3. Named routed profile (e.g. Rapid / GAUDIUM_DIRECT_ROUTED_PROFILE): short-circuits
+        // before probing Reports preflight.
+        let mut routed_cmd = base_cmd();
+        let _ = apply_worker_profile(
+            &mut routed_cmd,
+            direct_owner::WorkerProfile::Default,
+            true,
+            || {
+                probes.set(probes.get() + 1);
+                false
+            },
+            apply_stock,
+        );
+        assert_eq!(probes.get(), 0, "routed_named must short-circuit before Reports preflight");
+
+        // 4. Shared Default fallback (all other families and non-eligible loads): probes
+        // `reports_staged` once and applies stock override when Reports is not staged.
+        let mut default_cmd = base_cmd();
+        apply_worker_profile(
+            &mut default_cmd,
+            direct_owner::WorkerProfile::Default,
+            false,
+            || {
+                probes.set(probes.get() + 1);
+                false
+            },
+            apply_stock,
+        )
+        .unwrap();
+        assert_eq!(probes.get(), 1);
+        let d_envs: BTreeMap<_, _> = default_cmd.get_envs().collect();
+        assert_eq!(d_envs[OsStr::new("HABANA_SCAL_BIN_PATH")], None);
+        assert_eq!(
+            d_envs[OsStr::new("SCAL_CFG_OVERRIDE_PATH")],
+            Some(stock_json.as_os_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

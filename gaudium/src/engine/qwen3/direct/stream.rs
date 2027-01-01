@@ -1,3 +1,5 @@
+//! The bytes of a Qwen3 load on their way to the card: weights, scales and tables.
+//!
 //! Model-byte adapters. Reuse the standard loader's activation scales,
 //! per-channel weight tables, vocabulary map, and serial table cache.
 use super::{
@@ -15,11 +17,12 @@ use crate::engine::{
     fp8_pack::ExtPacker,
     packer::WeightPacker,
     qwen3::{direct::Drafter, spec::{dflash2::{self, DFlash2}, dspine::{self, DSpine}}},
+    shared::drafts::draft_vocab::readout_cache_name,
     step_opts::StepOpts,
 };
 use crate::safetensors::SafetensorsStore;
 use crate::hostmem::Stage;
-use crate::synapse::upload::ChunkHeads;
+use crate::upload::ChunkHeads;
 use g2cf_exec::{
     arena::Span,
     runtime::dag::{DagSession, ResidentBuffer},
@@ -33,7 +36,7 @@ use std::{
 
 // The target's first RMSNorm rounds the incremented BF16 weight before
 // the product. A later add+norm takes its own unmodified coefficient.
-// TODO(rusty-bends-overhaul): only the single-use L0 target weight folds.
+// TODO(proof #1217): only the single-use L0 target weight folds.
 fn offset_scale(bytes: &[u8], width: u64) -> Result<Vec<u8>> {
     if bytes.len() as u64 != width {
         return Err("invalid input norm width".into());
@@ -112,22 +115,51 @@ fn has_dspine_fp8_cache(dir: Option<&Path>, base: &str, n: u64, k: u64) -> bool 
     })
 }
 
+/// Temporary scratch bound of `SafetensorsStore::tensor_data` chunked lazy GGUF BF16 decoding:
+/// the `Vec<u16>` decode chunk (`<= LAZY_DECODE_CHUNK_ELEMS` elements, or one row when wider)
+/// plus the single `Vec<f32>` row buffer inside `gguf::dequant::rows_bf16`.
+fn gguf_bf16_chunk_scratch(bytes: u64, cols: u64) -> u64 {
+    let chunk = crate::safetensors::LAZY_DECODE_CHUNK_ELEMS
+        .max(cols)
+        .saturating_mul(2)
+        .min(bytes);
+    chunk.saturating_add(cols.saturating_mul(4))
+}
+
+/// Temporary scratch bound of `SafetensorsStore::tensor_data` chunked lazy GGUF F32 decoding:
+/// the `Vec<f32>` decode chunk plus `GgufView::try_f32`'s per-row scratch buffers.
+fn gguf_f32_chunk_scratch(bytes: u64, cols: u64) -> u64 {
+    let chunk = crate::safetensors::LAZY_DECODE_CHUNK_ELEMS
+        .max(cols)
+        .saturating_mul(4)
+        .min(bytes);
+    chunk.saturating_add(
+        cols.saturating_mul(4)
+            .saturating_mul(crate::gguf::adapter::TRY_F32_SCRATCH_ROWS),
+    )
+}
+
 /// `[bytes_held_until_sent, extra_scratch_while_making]` for one target weight `name` of `bytes`
 /// bytes that [`Weights::pack`] allocates on the host heap; `None` when the tensor is borrowed
 /// directly from a mapped checkpoint or cache file.
-// TODO(rusty-bends-overhaul): every target weight for which `Weights::pack` produces `Cow::Owned`
-// returns `Some([bytes, beside])` with `bytes == layout.fields[name].bytes`.
+// TODO(proof #1217): every target weight for which `Weights::pack` produces `Cow::Owned`
+// returns `Some([bytes, beside])` with `bytes == layout.fields[name].bytes` and `beside` covering
+// any concurrent decode/reorder/quantisation buffers alive while `pack_weight` runs.
 fn target_owned_weight(
     name: &str,
     bytes: u64,
     spec: &ModelSpec,
     quant_cache: Option<&Path>,
+    pack_threads: usize,
 ) -> Option<[u64; 2]> {
+    let gguf = spec.disk_format.is_some();
+    let hidden_bf16_chunk = gguf_bf16_chunk_scratch(bytes, spec.hidden);
     if name == "L0_w_in" && spec.norm_plus1 {
-        return Some([bytes, 0]);
+        return Some([bytes, if gguf { hidden_bf16_chunk } else { 0 }]);
     }
     if matches!(name, "embed_table" | "W_lm" | "w_final") {
-        return None;
+        // GGUF tensors decode in bounded chunks into one pre-allocated owned host buffer.
+        return gguf.then_some([bytes, hidden_bf16_chunk]);
     }
     if matches!(name, "norm_ones" | "zero_slot") {
         return Some([bytes, 0]);
@@ -138,8 +170,12 @@ fn target_owned_weight(
                 crate::engine::lm_head::LmHeadPrecision::Fp8Amax => format!("{name}_amax"),
                 _ => name.to_owned(),
             };
-            return (!fp8_cached(quant_cache, &entry, spec.vocab, spec.hidden))
-                .then_some([bytes, spec.vocab.saturating_mul(4)]);
+            // `fp8_cached` checks sizes and scales only; `ExtPacker::made_here` can reject a
+            // foreign same-shape cache after admission, so GGUF always budgets the fallback (#1211).
+            return (gguf || !fp8_cached(quant_cache, &entry, spec.vocab, spec.hidden)).then_some([
+                bytes,
+                ExtPacker::quantise_scratch_bytes(spec.vocab, spec.hidden, pack_threads, gguf),
+            ]);
         }
         return Some([bytes, 0]);
     }
@@ -147,16 +183,24 @@ fn target_owned_weight(
         return Some([bytes, 0]);
     };
     if matches!(suffix, "W_router" | "W_sgate" | "w_in" | "w_post") {
-        return None;
+        return gguf.then_some([bytes, hidden_bf16_chunk]);
     }
     if spec.is_moe() && matches!(suffix, "EW12" | "EW3") {
         // Routed experts are never read from `--fp8-cache` (`ExtPacker::fp8_matrix_as`).
-        let rows = if suffix == "EW12" {
-            2u64.saturating_mul(spec.n_experts).saturating_mul(spec.moe_intermediate)
+        let (rows, cols) = if suffix == "EW12" {
+            (
+                2u64.saturating_mul(spec.n_experts).saturating_mul(spec.moe_intermediate),
+                spec.hidden,
+            )
         } else {
-            spec.n_experts.saturating_mul(spec.hidden)
+            (
+                spec.n_experts.saturating_mul(spec.hidden),
+                spec.moe_intermediate,
+            )
         };
-        let beside = if spec.fp8_experts_at(layer) {
+        let beside = if gguf {
+            ExtPacker::quantise_scratch_bytes(rows, cols, pack_threads, true)
+        } else if spec.fp8_experts_at(layer) {
             rows.saturating_mul(4)
         } else {
             0
@@ -168,16 +212,35 @@ fn target_owned_weight(
         if spec.fp8_weights && !kept {
             let entry = fp8_entry_name(spec, name);
             if let Some((n, k)) = fp8_matrix_dims(spec, layer, suffix) {
-                if fp8_cached(quant_cache, &entry, n, k) {
+                // `fp8_cached` checks sizes and scales only; `ExtPacker::made_here` can reject a
+                // foreign same-shape cache after admission and fall back to full conversion, so
+                // GGUF loads always budget the conversion and its packing scratch (#1211).
+                if !gguf && fp8_cached(quant_cache, &entry, n, k) {
                     return None;
                 }
-                return Some([bytes, n.saturating_mul(4)]);
+                return Some([
+                    bytes,
+                    ExtPacker::quantise_scratch_bytes(n, k, pack_threads, gguf),
+                ]);
             }
             return Some([bytes, 0]);
         }
-        if spec.fp8_quantized {
-            // Native block-FP8 checkpoint dequantised to BF16 in host memory.
-            return Some([bytes, 0]);
+        if spec.fp8_quantized || gguf {
+            // Reordered `W_v` (or gated `W_qg`) holds the decoded source buffer while allocating `dst`.
+            let reorder = (suffix == "W_v" || (suffix == "W_qg" && spec.attn_gate))
+                .then_some(bytes)
+                .unwrap_or(0);
+            let decode = if spec.fp8_quantized {
+                fp8_matrix_dims(spec, layer, suffix).map_or(0, |(n, k)| {
+                    ExtPacker::quantise_scratch_bytes(n, k, pack_threads, gguf)
+                })
+            } else if gguf {
+                let cols = fp8_matrix_dims(spec, layer, suffix).map_or(spec.hidden, |(_, k)| k);
+                gguf_bf16_chunk_scratch(bytes, cols)
+            } else {
+                0
+            };
+            return Some([bytes, reorder.saturating_add(decode)]);
         }
         if spec.is_moe() && matches!(suffix, "W_gate" | "W_up" | "W_down") {
             return Some([bytes, 0]);
@@ -190,12 +253,17 @@ fn target_owned_weight(
         }
         return None;
     }
-    Some([bytes, 0])
+    let fallback_scratch = if gguf {
+        gguf_f32_chunk_scratch(bytes, spec.head_dim.max(spec.hidden))
+    } else {
+        0
+    };
+    Some([bytes, fallback_scratch])
 }
 
 /// The host-memory steps of [`Weights::upload`] (`Stage`s), derived from `l`, `spec`, `drafter`,
 /// on-disk caches and `threads` ([`load_threads`](crate::engine::direct_load::packing::load_threads)).
-// TODO(rusty-bends-overhaul): every owned weight, RoPE table, scale copy and drafter buffer
+// TODO(proof #1217): every owned weight, RoPE table, scale copy and drafter buffer
 // allocated during `Weights::pack` is accounted for at or above its concurrent host-RAM peak.
 pub(super) fn weight_steps(
     l: &Layout,
@@ -203,6 +271,17 @@ pub(super) fn weight_steps(
     drafter: Option<&Drafter>,
     caches: HostCaches<'_>,
     threads: usize,
+) -> Vec<Stage> {
+    weight_steps_with_pack_threads(l, spec, drafter, caches, threads, ExtPacker::pack_threads())
+}
+
+fn weight_steps_with_pack_threads(
+    l: &Layout,
+    spec: &ModelSpec,
+    drafter: Option<&Drafter>,
+    caches: HostCaches<'_>,
+    threads: usize,
+    pack_threads: usize,
 ) -> Vec<Stage> {
     let emitted = super::emitted(spec);
     let send = sending(threads);
@@ -237,7 +316,7 @@ pub(super) fn weight_steps(
             continue;
         }
         let Some(field) = l.fields.get(name) else { continue };
-        if let Some(item) = target_owned_weight(name, field.bytes, &emitted, caches.quant) {
+        if let Some(item) = target_owned_weight(name, field.bytes, &emitted, caches.quant, pack_threads) {
             pool_owned.push(item);
         }
     }
@@ -327,7 +406,7 @@ pub(super) fn weight_steps(
                     } else {
                         0
                     };
-                    let quant = if has_dspine_fp8_cache(f8_dir, "ds_W_lmd", dc.nvd, emitted.hidden)
+                    let quant = if has_dspine_fp8_cache(f8_dir, readout_cache_name(&emitted, dc.nvd), dc.nvd, emitted.hidden)
                     {
                         0
                     } else {
@@ -390,6 +469,9 @@ impl Checkpoints {
     pub(super) fn open(model: &Path, draft: Option<(&Path, &Drafter)>, spec: &ModelSpec, verbose: bool) -> Result<Self> {
         let spec = &super::emitted(spec);
         let model = crate::engine::qwen3::open_weights(model, None, verbose)?;
+        if spec.disk_format.is_some() {
+            crate::gguf::qwen3::validate_store(&model, spec)?;
+        }
         let draft = draft.map(|(path, d)| {
             Ok::<_, String>(match d {
                 Drafter::DSpine(_) => {
@@ -406,7 +488,7 @@ impl Checkpoints {
     }
 
     /// Asked with the card open, before the first copy.
-    // TODO(rusty-bends-overhaul): no tensor is copied from a file that is not the one whose header was checked.
+    // TODO(proof #1217): no tensor is copied from a file that is not the one whose header was checked.
     pub(super) fn unchanged(&self) -> Result<()> {
         let draft = self.draft.as_ref().map(|d| match d {
             DraftFiles::DSpine(_, _, store) | DraftFiles::DFlash2(_, store) => store,
@@ -415,7 +497,7 @@ impl Checkpoints {
     }
 }
 
-// TODO(rusty-bends-overhaul): upload uses the validated snapshot and the planned BF16 blocks.
+// TODO(proof #1217): upload uses the validated snapshot and the planned BF16 blocks.
 pub(super) fn upload_scales(
     cfg: &crate::engine::EngineConfig, model: &ModelSpec,
 ) -> std::result::Result<BTreeMap<String, crate::fp8::ActScale>, String> {
@@ -496,7 +578,7 @@ impl<'env> Uploader<'_, 'env> {
     }
     /// [`Self::put`] of a matrix that goes up as it is, with the first bytes of its chunks. Waits
     /// until they are taken.
-    // TODO(rusty-bends-overhaul): every head comes from the bytes that went up, each chunk once.
+    // TODO(proof #1217): every head comes from the bytes that went up, each chunk once.
     fn put_sampled(&mut self, name: &str, data: &'env [u8]) -> Result<ChunkHeads> {
         const STEP: usize = dspine::LM_HEADS_STEP;
         const WIDTH: usize = dspine::LM_HEADS_WIDTH;
@@ -512,7 +594,7 @@ impl<'env> Uploader<'_, 'env> {
         let heads = parts.into_iter().flat_map(|p| p.1).collect();
         ChunkHeads::taken(data, STEP, WIDTH, heads).ok_or_else(|| format!("{name} was not read whole").into())
     }
-    // TODO(rusty-bends-overhaul): the two projections occupy one whole
+    // TODO(proof #1217): the two projections occupy one whole
     // checkpoint-backed weight in order, with no transform or padding.
     fn concat(&mut self, name: &str, parts: &[&'env [u8]]) -> Result<()> {
         if !name.ends_with("_W_qkvz") || self.scales.contains(name) || parts.len() != 2 || parts.iter().any(|b| b.is_empty()) {
@@ -601,7 +683,7 @@ impl Weights<'_> {
         // FP8 K/V: the keys and queries take their scales from the layer's norm weights. The
         // values take none (V / 2).
         packer.kv8 = l.kv8();
-        // TODO(rusty-bends-overhaul): the FP8 key and query scales leave room for the gain of
+        // TODO(proof #1217): the FP8 key and query scales leave room for the gain of
         // every form of positions a request of this load can take.
         let (rope, ctx) = self.rope;
         packer.rope_gain = rope.gain(ctx);
@@ -631,7 +713,7 @@ impl Weights<'_> {
             let mut heads = None;
             for name in weights.keys() {
                 if dspine::is_drafter_weight(name) || dflash2::is_drafter_weight(name) {
-                    // TODO(rusty-bends-overhaul): a seed never reads a drafter weight.
+                    // TODO(proof #1217): a seed never reads a drafter weight.
                     if self.draft.is_none() {
                         return Err(format!("drafter weight {name} in a DFusion seed layout").into());
                     }
@@ -713,6 +795,53 @@ fn a_damaged_or_changed_checkpoint_is_refused() {
     assert!(files.unchanged().unwrap_err().to_string().contains("changed after its header was checked"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+/// An entry of a version that put a whole vocabulary out of order (#1518) is never read for one in id order, though the
+/// key cannot tell them apart: neither by the load nor by the count of the host memory it needs.
+#[cfg(test)]
+#[test]
+fn an_old_cache_of_reordered_rows_is_not_used() {
+    use crate::engine::shared::drafts::draft_vocab::draft_vocab_ids;
+    let dir = std::env::temp_dir().join(format!("gaudium-q3-reordered-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (vocab, k) = (1024usize, 4096usize);
+    let mut spec = ModelSpec { vocab: vocab as u64, hidden: k as u64, ..super::tests::model_8b_in(true).0 };
+    // rows with the same first bytes, which are all that the key takes of a row
+    let value = |id: usize, c: usize| if c < 16 { 0x3f80u16 } else { 0x3c00 + ((id * 7 + c) % 512) as u16 };
+    let rows = |ids: &[i32]| -> Vec<u8> { ids.iter().flat_map(|&id| (0..k).flat_map(move |c| value(id as usize, c).to_le_bytes())).collect() };
+    let old_ids: Vec<i32> = (0..896).chain((1000..1128).map(|id: i32| id.min(1023))).collect();
+    let load = |name: &str, rows: &[u8]| {
+        let (codes, scales, hit) = dspine::fp8_through_cache(Some(&dir), name, rows, vocab, k, None).unwrap();
+        (codes.as_bytes().to_vec(), scales, hit)
+    };
+    let old = load("ds_W_lmd", &rows(&old_ids));
+    // a model without the fault reads the entry it has
+    for eos in [vec![], vec![7], vec![896, 1023]] {
+        spec.eos_token_ids = eos;
+        assert_eq!(readout_cache_name(&spec, 1024), "ds_W_lmd");
+    }
+    spec.eos_token_ids = vec![1010, 1000];
+    let ordered = rows(&draft_vocab_ids(&spec, 1024));
+    assert_ne!(ordered, rows(&old_ids));
+    // under the old name the old rows would come back for the new ones
+    let wrong = load("ds_W_lmd", &ordered);
+    assert!(wrong.2 && wrong.0 == old.0);
+    let name = readout_cache_name(&spec, 1024);
+    assert!(has_dspine_fp8_cache(Some(&dir), "ds_W_lmd", 1024, k as u64) && !has_dspine_fp8_cache(Some(&dir), name, 1024, k as u64));
+    let made = load(name, &ordered);
+    let (codes, scales, _) = dspine::fp8_through_cache(None, name, &ordered, vocab, k, None).unwrap();
+    assert!(!made.2 && made.0 == codes.as_bytes() && made.1 == scales && made.0 != old.0);
+    // and the next load finds its own
+    assert!(has_dspine_fp8_cache(Some(&dir), name, 1024, k as u64));
+    let again = load(name, &ordered);
+    assert!(again.2 && again.0 == made.0 && again.1 == made.1);
+    // the first id of the range, and a shorter list, whose order has not changed
+    for (eos, rows, name) in [(897, 1024, "ds_W_lmd_in_order"), (896, 1024, "ds_W_lmd"), (1000, 512, "ds_W_lmd")] {
+        spec.eos_token_ids = vec![eos];
+        assert_eq!(readout_cache_name(&spec, rows), name);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(test)]
 #[test]
 fn input_scale_rounds_once_before_the_product() {
@@ -728,6 +857,331 @@ fn input_scale_rounds_once_before_the_product() {
     assert!(offset_scale(&b[2..], 10240).is_err());
     b[1] = 0x7f;
     assert!(offset_scale(&b, 10240).is_err());
+}
+
+/// For a real Q8_0 Qwen3-VL embedding GGUF, every weight constant planned into the Direct
+/// embedding layout packs via `WeightPacker` / `ExtPacker` to the exact planned byte size (both
+/// BF16 and FP8), and host-RAM planning accounts for the decoded GGUF buffers.
+#[cfg(test)]
+#[test]
+fn qwen3vl_embed_gguf_planned_weight_bytes_match_packed_bytes_and_host_ram() -> Result<()> {
+    use crate::fp8::ActScale;
+    let dir = std::env::temp_dir().join(format!(
+        "gaudium-q3-gguf-plan-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("embed-q8_0.gguf");
+    crate::gguf::qwen3::fixture::write_gguf(
+        &path,
+        &crate::gguf::qwen3::fixture::Qwen3GgufOpts {
+            n_layers: 1,
+            hidden: 4096,
+            inter: 1024,
+            vocab: 512,
+            n_heads: 32,
+            n_kv_heads: 8,
+            head_dim: 128,
+            ctx: 65_536,
+            sparse: false,
+            ..crate::gguf::qwen3::fixture::Qwen3GgufOpts::compact_embed()
+        },
+    );
+
+    let mt = crate::model_text::ModelText::open(&path)?;
+    let base_spec = mt.spec()?;
+    assert_eq!(base_spec.disk_format.as_deref(), Some("GGUF Q8_0"));
+
+    for fp8 in [false, true] {
+        let mut spec = base_spec.clone();
+        spec.fp8_weights = fp8;
+        let emitted = super::emitted(&spec);
+        let gs = super::embed_graphs(&emitted, super::program_context(65_536), 0);
+        let layout = Layout::plan_seed_ctx(&gs, false, 65_536, &emitted)?;
+
+        let files = Checkpoints::open(&path, None, &spec, false)?;
+        files.unchanged()?;
+        let act: BTreeMap<String, ActScale> = ["L0_h", "L0_core", "L0_h2", "L0_m"]
+            .into_iter()
+            .map(|s| (s.into(), ActScale { k: 1, amax: 16.0, rms: 1.0 }))
+            .collect();
+        let ext = ExtPacker::new(&files.model, &emitted, act.clone(), None).with_threads(16);
+        let mut packer = WeightPacker::new(&files.model, &emitted);
+        packer.ext = Some(&ext);
+        let ext_1 = ExtPacker::new(&files.model, &emitted, act.clone(), None).with_threads(1);
+        let mut packer_1 = WeightPacker::new(&files.model, &emitted);
+        packer_1.ext = Some(&ext_1);
+        let rope = crate::engine::rope::RopePlan::new(&emitted.rope_facts(), Default::default())?;
+        let ropes = crate::engine::packer::rope_tables(
+            rope.rope(crate::engine::rope::Positions::Native),
+            layout.program() as usize,
+        )?;
+
+        let mut copies: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let mut scale_sources: BTreeSet<String> = BTreeSet::new();
+        for feed in layout.constants.values() {
+            if let Feed::Derived(d) = feed {
+                scale_sources.extend(d.sources().into_iter().map(str::to_owned));
+            }
+        }
+        let mut packed_total = 0u64;
+        let mut planned_total = 0u64;
+        for (name, feed) in &layout.constants {
+            let planned = layout.fields[name].bytes;
+            planned_total += planned;
+            if matches!(feed, Feed::Plain) {
+                let data = match name.as_str() {
+                    "rope_c" => Cow::Borrowed(ropes.0.as_slice()),
+                    "rope_s" => Cow::Borrowed(ropes.1.as_slice()),
+                    _ => packer.pack_weight(name)?,
+                };
+                assert_eq!(data.len() as u64, planned, "fp8={fp8} weight {name}");
+                // Multiworker (16-thread) lazy GGUF FP8 quantisation must match 1-thread bit-for-bit.
+                if fp8 && !matches!(name.as_str(), "rope_c" | "rope_s") {
+                    let single = packer_1.pack_weight(name)?;
+                    assert_eq!(
+                        data.as_ref(),
+                        single.as_ref(),
+                        "16-worker lazy GGUF pack differed from 1-worker on {name}"
+                    );
+                }
+                packed_total += data.len() as u64;
+                if scale_sources.contains(name) {
+                    copies.insert(name.clone(), direct_fp8::scales(&data)?);
+                }
+            }
+        }
+        for (name, feed) in &layout.constants {
+            if let Feed::Derived(d) = feed {
+                let bytes = d.bytes(|k| {
+                    copies
+                        .get(k)
+                        .map(Vec::as_slice)
+                        .ok_or_else(|| format!("missing scale {k}"))
+                })?;
+                let planned = layout.fields[name].bytes;
+                assert_eq!(bytes.len() as u64, planned, "fp8={fp8} derived {name}");
+                packed_total += bytes.len() as u64;
+            }
+        }
+        assert_eq!(packed_total, planned_total, "fp8={fp8} total constant bytes");
+        assert!(packed_total <= layout.weight_bytes);
+
+        // Host RAM steps for GGUF account for chunked decode scratch, W_v reorder double-buffer,
+        // multiworker FP8 lazy row decode scratch, and tight-budget refusal before card open (#1211).
+        let big = ModelSpec {
+            vocab: 151_936,
+            intermediate: 12_288,
+            n_layers: 36,
+            ..spec.clone()
+        };
+        let big_emitted = super::emitted(&big);
+        let big_gs = super::embed_graphs(&big_emitted, super::program_context(65_536), 0);
+        let big_layout = Layout::plan_seed_ctx(&big_gs, false, 65_536, &big_emitted)?;
+        let st_big = ModelSpec { disk_format: None, ..big.clone() };
+        if !fp8 {
+            let emb_bytes = layout.fields["embed_table"].bytes;
+            assert_eq!(
+                target_owned_weight("embed_table", emb_bytes, &emitted, None, 16),
+                Some([emb_bytes, gguf_bf16_chunk_scratch(emb_bytes, emitted.hidden)])
+            );
+            let wv_bytes = layout.fields["L0_W_v"].bytes;
+            assert_eq!(
+                target_owned_weight("L0_W_v", wv_bytes, &emitted, None, 16),
+                Some([wv_bytes, wv_bytes + gguf_bf16_chunk_scratch(wv_bytes, emitted.hidden)])
+            );
+            let st_spec = ModelSpec { disk_format: None, ..emitted.clone() };
+            assert_eq!(target_owned_weight("embed_table", emb_bytes, &st_spec, None, 16), None);
+            let gguf_steps = weight_steps_with_pack_threads(&big_layout, &big, None, HostCaches::default(), 4, 16);
+            let st_steps = weight_steps_with_pack_threads(&big_layout, &st_big, None, HostCaches::default(), 4, 16);
+            let gguf_peak = crate::hostmem::peak(&gguf_steps).0;
+            let st_peak = crate::hostmem::peak(&st_steps).0;
+            assert!(
+                gguf_peak > st_peak,
+                "GGUF BF16 must budget decoded host buffers: gguf={gguf_peak} st={st_peak}"
+            );
+            let need = gguf_peak;
+            assert_eq!(crate::hostmem::HostMemory::of_host(need).admit_load(&gguf_steps), Ok(()));
+            let err = crate::hostmem::HostMemory::of_host(need - 1)
+                .admit_load(&gguf_steps)
+                .unwrap_err();
+            assert!(err.contains("host memory"), "{err}");
+            assert_eq!(
+                crate::hostmem::HostMemory::of_host(need - 1).admit_load(&st_steps),
+                Ok(())
+            );
+        } else {
+            let wq_bytes = layout.fields["L0_W_qg"].bytes;
+            let (n, k) = (emitted.n_heads * emitted.head_dim, emitted.hidden);
+            let scratch_1 = ExtPacker::quantise_scratch_bytes(n, k, 1, true);
+            let scratch_4 = ExtPacker::quantise_scratch_bytes(n, k, 4, true);
+            let scratch_16 = ExtPacker::quantise_scratch_bytes(n, k, 16, true);
+            let scratch_st_16 = ExtPacker::quantise_scratch_bytes(n, k, 16, false);
+            // 16 workers on [4096, 4096] Q8_0 hold 16 par_rows scratch rows + 16 try_f32 rows (>= 512 KiB)
+            // plus optional col_map row, scale vector, and MatPlan row map.
+            assert!(scratch_16 >= n * 4 + 16 * 2 * k * 4, "got {scratch_16}");
+            assert!(scratch_1 < scratch_4 && scratch_4 < scratch_16);
+            assert!(scratch_16 > scratch_st_16);
+            // Active workers clamp to row count `n` when `n < pack_threads`.
+            assert_eq!(
+                ExtPacker::quantise_scratch_bytes(2, k, 16, true),
+                ExtPacker::quantise_scratch_bytes(2, k, 2, true)
+            );
+            assert_eq!(
+                target_owned_weight("L0_W_qg", wq_bytes, &emitted, None, 16),
+                Some([wq_bytes, scratch_16])
+            );
+
+            // Foreign same-shape FP8 cache (zero codes + positive scales for a nonzero 4096x4096
+            // Q8_0 matrix): metadata-only `fp8_cached` accepts it, `ExtPacker::made_here` rejects
+            // it and falls back to full owned conversion, and pre-card admission must still budget
+            // the full conversion + multi-worker packing scratch (#1211).
+            let write_foreign_entry = |cache: &Path, entry: &str, rows: u64, cols: u64| -> Result<()> {
+                let w8_path = cache.join(format!("{entry}.w8"));
+                std::fs::File::create(&w8_path)?.set_len(rows * cols)?;
+                let scales: Vec<u8> = std::iter::repeat_n(1.0f32.to_le_bytes(), rows as usize)
+                    .flatten()
+                    .collect();
+                std::fs::write(cache.join(format!("{entry}.scale")), scales)?;
+                Ok(())
+            };
+            let foreign_cache = dir.join("foreign-fp8-cache");
+            std::fs::create_dir_all(&foreign_cache)?;
+            write_foreign_entry(&foreign_cache, "L0_W_qg", n, k)?;
+            assert!(
+                fp8_cached(Some(&foreign_cache), "L0_W_qg", n, k),
+                "metadata check must accept same-shape zero-code cache fixture"
+            );
+            let ext_foreign = ExtPacker::new(
+                &files.model,
+                &emitted,
+                act.clone(),
+                Some(foreign_cache.clone()),
+            )
+            .with_threads(16);
+            let mut packer_foreign = WeightPacker::new(&files.model, &emitted);
+            packer_foreign.ext = Some(&ext_foreign);
+            let fallback_wq = packer_foreign.pack_weight("L0_W_qg")?;
+            let expected_wq = packer.pack_weight("L0_W_qg")?;
+            assert!(
+                matches!(fallback_wq, Cow::Owned(_)),
+                "foreign cache must fall back to owned conversion"
+            );
+            assert!(fallback_wq.iter().any(|&b| b != 0), "fixture L0_W_qg must be nonzero");
+            assert_eq!(fallback_wq.as_ref(), expected_wq.as_ref());
+            assert_eq!(ext_foreign.stats().fp8_from_cache, 0);
+            assert_eq!(ext_foreign.stats().fp8_matrices, 1);
+            assert_eq!(
+                target_owned_weight("L0_W_qg", wq_bytes, &emitted, Some(&foreign_cache), 16),
+                Some([wq_bytes, scratch_16]),
+                "GGUF must budget full fallback even when fp8_cached succeeds"
+            );
+            let st_emitted = ModelSpec { disk_format: None, ..emitted.clone() };
+            assert_eq!(
+                target_owned_weight("L0_W_qg", wq_bytes, &st_emitted, Some(&foreign_cache), 16),
+                None
+            );
+            // Same rule applies to FP8 LM head if a GGUF checkpoint ever enters that path.
+            let lm_bytes = emitted.vocab * emitted.hidden;
+            write_foreign_entry(
+                &foreign_cache,
+                crate::engine::lm_head::FP8_NAME,
+                emitted.vocab,
+                emitted.hidden,
+            )?;
+            assert!(fp8_cached(
+                Some(&foreign_cache),
+                crate::engine::lm_head::FP8_NAME,
+                emitted.vocab,
+                emitted.hidden
+            ));
+            assert_eq!(
+                target_owned_weight(
+                    crate::engine::lm_head::FP8_NAME,
+                    lm_bytes,
+                    &emitted,
+                    Some(&foreign_cache),
+                    16,
+                ),
+                Some([
+                    lm_bytes,
+                    ExtPacker::quantise_scratch_bytes(emitted.vocab, emitted.hidden, 16, true)
+                ])
+            );
+
+            // Populate same-shape foreign cache entries for every FP8 matrix in the full 8B layout.
+            let foreign_big = dir.join("foreign-fp8-big");
+            std::fs::create_dir_all(&foreign_big)?;
+            for (name, feed) in &big_layout.constants {
+                if !matches!(feed, Feed::Plain) {
+                    continue;
+                }
+                if let Some((Some(layer), suffix)) = split_layer_name(name) {
+                    if FP8_MATRIX_SUFFIXES.contains(&suffix) {
+                        if let Some((rows, cols)) = fp8_matrix_dims(&big_emitted, layer, suffix) {
+                            let entry = fp8_entry_name(&big_emitted, name);
+                            write_foreign_entry(&foreign_big, &entry, rows, cols)?;
+                        }
+                    }
+                }
+            }
+            assert!(fp8_cached(Some(&foreign_big), "L0_W_down", big_emitted.hidden, big_emitted.intermediate));
+
+            let gguf_fp8_1 = weight_steps_with_pack_threads(&big_layout, &big, None, HostCaches::default(), 4, 1);
+            let gguf_fp8_16 = weight_steps_with_pack_threads(&big_layout, &big, None, HostCaches::default(), 4, 16);
+            let gguf_fp8_foreign_16 = weight_steps_with_pack_threads(
+                &big_layout,
+                &big,
+                None,
+                HostCaches { quant: Some(&foreign_big), ..HostCaches::default() },
+                4,
+                16,
+            );
+            let st_fp8_16 = weight_steps_with_pack_threads(&big_layout, &st_big, None, HostCaches::default(), 4, 16);
+            let st_fp8_foreign_16 = weight_steps_with_pack_threads(
+                &big_layout,
+                &st_big,
+                None,
+                HostCaches { quant: Some(&foreign_big), ..HostCaches::default() },
+                4,
+                16,
+            );
+            let p_gguf_1 = crate::hostmem::peak(&gguf_fp8_1).0;
+            let p_gguf_16 = crate::hostmem::peak(&gguf_fp8_16).0;
+            let p_gguf_foreign_16 = crate::hostmem::peak(&gguf_fp8_foreign_16).0;
+            let p_st_16 = crate::hostmem::peak(&st_fp8_16).0;
+            let p_st_foreign_16 = crate::hostmem::peak(&st_fp8_foreign_16).0;
+            assert_eq!(
+                p_gguf_foreign_16, p_gguf_16,
+                "GGUF with foreign/warm cache must still budget full FP8 conversion fallback"
+            );
+            assert!(
+                p_gguf_foreign_16 > p_st_foreign_16,
+                "GGUF foreign-cache budget ({p_gguf_foreign_16}) must cover fallback unlike cached safetensors ({p_st_foreign_16})"
+            );
+            assert!(
+                p_gguf_16 > p_gguf_1,
+                "16-worker GGUF FP8 peak ({p_gguf_16}) must exceed 1-worker ({p_gguf_1})"
+            );
+            assert!(
+                p_gguf_16 > p_st_16,
+                "16-worker GGUF FP8 peak ({p_gguf_16}) must exceed safetensors ({p_st_16})"
+            );
+            assert_eq!(crate::hostmem::HostMemory::of_host(p_gguf_16).admit_load(&gguf_fp8_foreign_16), Ok(()));
+            let err = crate::hostmem::HostMemory::of_host(p_gguf_16 - 1)
+                .admit_load(&gguf_fp8_foreign_16)
+                .unwrap_err();
+            assert!(err.contains("host memory"), "{err}");
+            assert_eq!(
+                crate::hostmem::HostMemory::of_host(p_gguf_16 - 1).admit_load(&st_fp8_16),
+                Ok(())
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 /// The products decide which weights go to the card transposed. For the 27B those are the ones a

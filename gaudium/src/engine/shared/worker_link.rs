@@ -51,7 +51,7 @@ pub(in crate::engine) enum CompactReply {
 }
 
 pub(in crate::engine) struct Link {
-    pub(in crate::engine) read: BufReader<UnixStream>,
+    pub(in crate::engine) read: BufReader<crate::engine::direct_left::PeerSocket>,
     pub(in crate::engine) write: BufWriter<UnixStream>,
     /// Token ids of the served model, and values of a full row.
     pub(in crate::engine) vocab: usize,
@@ -77,18 +77,30 @@ impl Link {
     pub(in crate::engine) fn new(socket: UnixStream) -> io::Result<Self> {
         socket.peer_addr()?;
         Ok(Self {
-            read: BufReader::new(socket.try_clone()?),
+            read: BufReader::new(crate::engine::direct_left::PeerSocket::new(socket.try_clone()?)),
             write: BufWriter::new(socket),
             vocab: VOCAB,
             wait: Wait::default(),
         })
+    }
+    /// Associates this parent-side link with its worker child so blocking reads fail immediately if
+    /// the worker stops behind a fault signal or exits without closing the socket.
+    pub(in crate::engine) fn watch_peer(&mut self, child: &crate::engine::direct_left::Launched) {
+        self.read.get_mut().watch(child.peer());
+    }
+    /// Fails immediately if the watched worker has already faulted or exited.
+    pub(in crate::engine) fn check_peer(&self) -> io::Result<()> {
+        match self.read.get_ref().peer() {
+            Some(peer) => peer.check(),
+            None => Ok(()),
+        }
     }
     /// Whether this side looks for the peer's next message before it sleeps for it ([`Wait`]).
     pub(in crate::engine) fn stay_awake(&mut self, on: bool) {
         self.wait = Wait::new(on);
     }
     /// Both ends of the link serve a model of `vocab` token ids.
-    // TODO(rusty-bends-overhaul): both ends take the vocabulary from one checkpoint, before a token
+    // TODO(proof #1217): both ends take the vocabulary from one checkpoint, before a token
     // or a row crosses the link.
     pub(in crate::engine) fn set_vocab(&mut self, vocab: u64) -> io::Result<()> {
         self.vocab = usize::try_from(vocab).ok().filter(|v| (1..=1 << 20).contains(v)).ok_or_else(|| bad("invalid worker vocabulary"))?;
@@ -195,7 +207,7 @@ impl Link {
             Err(bad("invalid worker timing"))
         }
     }
-    // TODO(rusty-bends-overhaul): Cap lengths before conversion or allocation.
+    // TODO(proof #1217): Cap lengths before conversion or allocation.
     pub(in crate::engine) fn count(&mut self, max: usize) -> io::Result<usize> {
         let n = self.recv()?;
         if n > max as u64 {
@@ -281,7 +293,7 @@ impl Link {
         self.write.write_all(crate::logit_row::as_bytes(row))?;
         self.flush()
     }
-    // TODO(rusty-bends-overhaul): a request for the still-live logits
+    // TODO(proof #1217): a request for the still-live logits
     // must resolve before any other prediction or progress message.
     pub(in crate::engine) fn response(&mut self, pending: Option<i32>) -> io::Result<u8> {
         let tag = self.code()?;

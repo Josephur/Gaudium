@@ -121,7 +121,7 @@ pub(super) fn serve_open_in(
         let _ = link.flush();
         return direct_owner::end_of_failed_load(e, &teardown);
     }
-    // TODO(rusty-bends-overhaul): a failure before the server is handed over is the load's, which
+    // TODO(proof #1217): a failure before the server is handed over is the load's, which
     // the parent is told of; one after it is not told twice.
     let mut loaded = false;
     let ended = run(Opening { cfg: &cfg, h6: &h6, lanes: lanes as u32, parent }, &mut |srv| {
@@ -141,7 +141,7 @@ pub(super) fn serve_open_in(
 
 /// How a worker that has served ends. A stop that was asked for may meet the owner's last look at its
 /// programs, behind the last request: that is an ordinary end of a card that closed well.
-// TODO(rusty-bends-overhaul): behind its load a worker ends without an error only where its owner
+// TODO(proof #1217): behind its load a worker ends without an error only where its owner
 // closed without one, or ended with nothing but the stop that was asked for.
 pub(super) fn after_serving(ended: Reply<()>, asked: bool) -> Reply<()> {
     ended.or_else(|e| Ok(Failed::from(e).closed_when(asked).map(|_| ())?))
@@ -182,7 +182,7 @@ pub(super) fn serve_on_link(
         if let Err(e) = srv.idle(&mut || link.waiting()) {
             return Ok(Failed::from(e).closed_as_usual()?);
         }
-        // TODO(rusty-bends-overhaul): a worker that ends on its own has told the parent why, and ends
+        // TODO(proof #1217): a worker that ends on its own has told the parent why, and ends
         // without an error only behind a failure its card is known to be well behind.
         let served = match link.code() {
             Err(_) | Ok(CLOSE) => return Ok(Left::Whole),
@@ -371,7 +371,7 @@ pub(super) fn serve_session(
 
 /// Reads the parent's answers to all but `keep` of the `owed` steps. Returns whether one of them
 /// stops the request.
-// TODO(rusty-bends-overhaul): every STEPPED frame is answered once and every answer is read
+// TODO(proof #1217): every STEPPED frame is answered once and every answer is read
 // before the next request, so no answer is ever taken for a pick or a command.
 pub(super) fn answers(link: &mut Link, owed: &mut u32, keep: u32, live_dose: &mut Option<(f32, u8)>) -> Result<bool, Failed> {
     let mut stop = false;
@@ -394,7 +394,7 @@ pub(super) fn answers(link: &mut Link, owed: &mut u32, keep: u32, live_dose: &mu
     Ok(stop)
 }
 
-// TODO(rusty-bends-overhaul): a STEER_DOSE or STEER_AUTO sent immediately before GENERATE /
+// TODO(proof #1217): a STEER_DOSE or STEER_AUTO sent immediately before GENERATE /
 // HOST_GENERATE is applied after clear_all() so the single-request path on a multi-lane worker
 // never loses it.
 pub(super) fn serve_one(
@@ -454,7 +454,7 @@ pub(super) fn serve_one(
                 .and_then(|_| link.send_i32(tok))
                 .map_err(Failed::link)?;
         }
-        // TODO(rusty-bends-overhaul): every token is behind exactly one launch that counts it.
+        // TODO(proof #1217): every token is behind exactly one launch that counts it.
         let launch = match (step.tokens.len(), begun) {
             (0, _) => srv.prompt_rows().filter(|_| !begun).filter(|&r| read.replace(r) != Some(r)).map(|[rows, cached]| Launch::Prompt { rows, cached }),
             (_, false) => Some(Launch::First { ttft_ms: started.elapsed().as_secs_f64() * 1e3 }),

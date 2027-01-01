@@ -33,9 +33,3 @@ This repository vendors the following open-source libraries under `ui/vendor/` f
 | Component | Path | License |
 |---|---|---|
 | [A2UI](https://github.com/a2ui-project/a2ui/tree/c2e13e5a6018f0a4305a808212bcfe155e8262e0) 1.0 JSON schemas, example interfaces and conformance cases (a subset, converted to JSON; read by `ui/test/a2ui-schema.mjs` and `ui/test/a2ui-spec.test.mjs` only, never served or built in) | `third_party/a2ui-spec/` | Apache-2.0 (`third_party/a2ui-spec/LICENSE`) |
-
-## Build-time tools
-
-| Component | Path | License |
-|---|---|---|
-| [RustyBends](https://github.com/Josephur/RustyBends/tree/c4b745439786840d5ac6158b035169da55a2f08d) | `rusty-bends-build/` | Apache-2.0 (`third_party/rusty-bends/LICENSE`) |

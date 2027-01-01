@@ -23,7 +23,7 @@ fn the_fingerprint_holds_the_table_an_fp8_load_reads_wherever_it_is() {
     // Exercise default resolution without changing the environment of concurrent tests or
     // writing to a caller's table. The child must actually run this test.
     if std::env::var_os("GAUDIUM_FP8_ACT").is_some() {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .env_remove("GAUDIUM_FP8_ACT")
             .args(["--exact", std::thread::current().name().unwrap()])
             .output().unwrap();
@@ -202,4 +202,119 @@ fn a_stop_during_calibration_leaves_no_file_no_failure_and_opens_nothing_more() 
     assert!(probes::failure_recorded(&failed) && !cache.exists());
     assert_eq!(opens.load(Ordering::Relaxed), 3);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn named_probes_check_matches_refuses_mismatch_and_accepts_unknown_origin() {
+    use crate::engine::fp8_graph::WeightPrecision;
+    let (dir, mut cfg) = checkpoint("named_fp");
+    cfg.precision = WeightPrecision::Bf16;
+    let file = dir.join("named.json");
+    let raw = crate::nic::probes::tests::file(24, 2);
+
+    // 1. Matching checkpoint fingerprint: kept with no unavailable note.
+    let key = fingerprint(&cfg).unwrap();
+    std::fs::write(
+        &file,
+        raw.replacen('{', &format!("{{\"calibration\":{{\"fingerprint\":\"{key}\"}},"), 1),
+    )
+    .unwrap();
+    crate::nic::probes::forget(&file);
+    cfg.probes_file = Some(file.clone());
+    let kept = options::planned_apart(|| {
+        let out = super::check_named_probes(&cfg);
+        assert!(!options::has_load_note(options::PROBES_FLAG));
+        out
+    });
+    assert_eq!(kept.probes_file.as_deref(), Some(file.as_path()));
+
+    // 2. Mismatched checkpoint fingerprint (edited checkpoint with same shapes): refused with an
+    // unavailable note, leaving probes_file = None so the model still loads.
+    std::fs::write(cfg.model_dir.join("config.json"), "{\"edited\":true}").unwrap();
+    let refused = options::planned_apart(|| {
+        let out = super::check_named_probes(&cfg);
+        assert!(options::has_load_note(options::PROBES_FLAG));
+        out
+    });
+    assert_eq!(refused.probes_file, None);
+
+    // 3. Older file without a fingerprint: accepted (unknown origin).
+    std::fs::write(&file, &raw).unwrap();
+    crate::nic::probes::forget(&file);
+    let legacy = options::planned_apart(|| {
+        let out = super::check_named_probes(&cfg);
+        assert!(!options::has_load_note(options::PROBES_FLAG));
+        out
+    });
+    assert_eq!(legacy.probes_file.as_deref(), Some(file.as_path()));
+    assert!(crate::nic::probes::load(&file).unwrap().fingerprint.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn fingerprint_supports_params_json_checkpoints_and_preserves_config_json_digests() {
+    use crate::engine::fp8_graph::WeightPrecision;
+    // 1. config.json checkpoint keeps its exact digest even if params.json is also present.
+    let (cfg_dir, mut cfg) = checkpoint("cfg_precedence");
+    cfg.precision = WeightPrecision::Bf16;
+    let cfg_key = fingerprint(&cfg).unwrap();
+    std::fs::write(cfg.model_dir.join("params.json"), "{\"extra\":1}").unwrap();
+    assert_eq!(fingerprint(&cfg).unwrap(), cfg_key);
+
+    // 2. NemoChonk-style params.json + tekken.json checkpoint (no config.json) fingerprints
+    //    cleanly, detects edits to params.json, and works with check_named_probes.
+    let nemo_dir = std::env::temp_dir().join(format!(
+        "gaudium-probes-params-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&nemo_dir);
+    let model = nemo_dir.join("Nemo");
+    std::fs::create_dir_all(&model).unwrap();
+    for (name, text) in [
+        ("params.json", "{\"n_layers\":1}"),
+        ("tekken.json", "{}"),
+        ("model.safetensors", "w"),
+    ] {
+        std::fs::write(model.join(name), text).unwrap();
+    }
+    let mut nemo_cfg = EngineConfig::new(model.clone(), PathBuf::new());
+    nemo_cfg.precision = WeightPrecision::Bf16;
+    let nemo_key = fingerprint(&nemo_cfg).unwrap();
+    assert_eq!(fingerprint(&nemo_cfg).unwrap(), nemo_key);
+
+    let file = nemo_dir.join("named.json");
+    let raw = crate::nic::probes::tests::file(24, 2);
+    std::fs::write(
+        &file,
+        raw.replacen('{', &format!("{{\"calibration\":{{\"fingerprint\":\"{nemo_key}\"}},"), 1),
+    )
+    .unwrap();
+    crate::nic::probes::forget(&file);
+    nemo_cfg.probes_file = Some(file.clone());
+    let kept = options::planned_apart(|| {
+        let out = super::check_named_probes(&nemo_cfg);
+        assert!(!options::has_load_note(options::PROBES_FLAG));
+        out
+    });
+    assert_eq!(kept.probes_file.as_deref(), Some(file.as_path()));
+
+    // Editing params.json changes the fingerprint and causes check_named_probes to refuse.
+    std::fs::write(model.join("params.json"), "{\"n_layers\":2}").unwrap();
+    assert_ne!(fingerprint(&nemo_cfg).unwrap(), nemo_key);
+    let refused = options::planned_apart(|| {
+        let out = super::check_named_probes(&nemo_cfg);
+        assert!(options::has_load_note(options::PROBES_FLAG));
+        out
+    });
+    assert_eq!(refused.probes_file, None);
+
+    // 3. A folder with neither config.json nor params.json still fails.
+    std::fs::remove_file(model.join("params.json")).unwrap();
+    assert!(fingerprint(&nemo_cfg).is_err());
+
+    let _ = std::fs::remove_dir_all(&cfg_dir);
+    let _ = std::fs::remove_dir_all(&nemo_dir);
 }

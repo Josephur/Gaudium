@@ -1,12 +1,12 @@
-//! Rust Shell wrappers for the MCP proxy decisions of `verified/mcp_proxy.bend`.
+//! Wrappers for the MCP proxy decisions of `gaudium/decisions/src/mcp_proxy.rs`.
 //!
 //! Every allow / deny decision of the proxy, its redirect budget, its header policy and its
-//! size and time caps delegate to the verified core. What this module adds is the conversion
+//! size and time caps delegate to the decision crate. What this module adds is the conversion
 //! from Rust's address types to the octets the core classifies.
 
 use std::net::IpAddr;
 
-use crate::verified::{
+use crate::decisions::{
     px_addr_check, px_addr_join, px_addr_passes, px_body_fits, px_cap_bytes, px_cap_ok, px_expired,
     px_gate, px_hop_same_origin, px_keepalive_due, px_keepalive_wait, px_match_resolves,
     px_net_bits_at, px_net_bits_ok, px_net_byte_match, px_port_ok, px_read_wait,
@@ -15,7 +15,7 @@ use crate::verified::{
     px_resp_take, px_site_ok, px_start, px_start_refuses, px_start_serves, px_time_left,
     px_url_check, px_url_ok, px_v4_class, px_v6_class, px_write_gives_up, px_write_wait,
 };
-pub use crate::verified::{
+pub use crate::decisions::{
     PxAddr as AddrVerdict, PxAddrClass as AddrClass, PxGate as Gate, PxMatch as ListMatch,
     PxMethod as Method, PxRedirect as Redirect, PxReqHeader as ReqHeader,
     PxRespHeader as RespHeader, PxScheme as Scheme, PxSite as Site, PxStart as Start,
@@ -228,7 +228,7 @@ mod tests {
         addr_class(s.parse().unwrap())
     }
 
-    /// Today's address table (the laws fix the safety bounds; the full table is pinned here).
+    /// Check the entire address table, including entries inside the safety bounds.
     #[test]
     fn address_classes_of_today() {
         use AddrClass::*;

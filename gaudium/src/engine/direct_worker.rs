@@ -23,6 +23,11 @@ pub(crate) fn qwen4_spec_info_for_test(
 ) -> Result<Option<crate::engine::shared::spec::SpecInfo>, String> {
     dspine::Client::qwen4(cfg, model, draft, false).map(|c| c.spec_info())
 }
+/// The load that the worker of one lane of the Qwen3 family reads from what its parent sends for `cfg`.
+#[cfg(test)]
+pub(in crate::engine) fn told(cfg: &EngineConfig) -> Result<EngineConfig, String> {
+    dspine::tests::told(cfg)
+}
 mod owner;
 use crate::engine::qwen4::direct::{decode, Options};
 use crate::engine::{direct_left, insight::direct::link::Ask};
@@ -52,7 +57,7 @@ use std::{
 
 pub(crate) use owner::Remote;
 pub use owner::{serve_dspine_worker, serve_worker};
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERK");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERL");
 const H6: &str = "/proc/self/fd/1";
 
 pub(crate) fn command(profile: Option<&Path>) -> Result<Command, String> {
@@ -106,6 +111,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         "LOG_LEVEL_SYN_STREAM",
         "GAUDI_CARD_OWNER",
         "GAUDI_CARDLOCK_DIR",
+        crate::own_card::ACCEPT_THUNK_ENV,
         "GAUDI_LIVE",
         "GAUDI_LIVE_DIR",
         "GAUDIUM_LIVE_ROOT",
@@ -136,7 +142,6 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         // Merges of the two tiles' queues scored with dispatch barriers (default on; 0 keeps the plain merge).
         "GAUDIUM_DIRECT_PAIR512_SCORE",
         // FP8 attention values and probabilities of Muse Glimmer's FP8 loads (default on; 0 keeps BF16).
-        "GAUDIUM_DIRECT_FP8_VALUES",
         // Sync counters read after each program: only the signaled ones, all eight every N (default 64; 0 = all).
         "GAUDIUM_DIRECT_SOB_AUDIT",
         // Drafter contexts of prompt tiles whose ring rows the prompt overwrites are skipped (default on; 0 runs all).
@@ -160,7 +165,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         // Unused host prompt-cache budget passed to Direct workers.
         crate::engine::qwen4::ple_storage::DIRECT_CACHE_RAM_ENV,
         crate::engine::direct_steer::VERIFY_ENV,
-        crate::synapse::upload::DIRECT_ENV,
+        crate::upload::DIRECT_ENV,
     ] {
         if let Some(value) = get(key) {
             command.env(key, value);
@@ -182,7 +187,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
     command
 }
 
-// TODO(rusty-bends-overhaul): Verify all immutable profile inputs and
+// TODO(proof #1217): Verify all immutable profile inputs and
 // the same H6 object that the child will inherit, before a card open.
 pub(super) fn coefficients(path: &Path) -> Result<File, String> {
     use g2cf_exec::tpc::{Coefficients, H6_BYTES, H6_VERSION};
@@ -222,7 +227,7 @@ pub(crate) fn preflight(h6: &Path, profile: &Path) -> Result<(), String> {
 
 /// Refuses at the server's start several lanes whose worker would refuse the firmware it inherits
 /// from this process, because no profile was named for it.
-// TODO(rusty-bends-overhaul): lanes without a profile are served only if their worker's own offline
+// TODO(proof #1217): lanes without a profile are served only if their worker's own offline
 // check of the firmware passes.
 pub(crate) fn preflight_lanes() -> Result<(), String> {
     let run = crate::child_program::command()?
@@ -379,6 +384,7 @@ fn spawn(
     }
     let child = cmd.spawn().map_err(|e| e.to_string())?;
     let child = direct_left::started(child, std::os::fd::AsFd::as_fd(link.socket()));
+    link.watch_peer(&child);
     // Drop the parent's copies of the child descriptors before waiting.
     drop(cmd);
     let mut worker = Worker {
@@ -422,7 +428,7 @@ fn spawn(
 /// patch digest. Once a complete `READY` frame is read, the child is in its command loop (`Idle`),
 /// so any digest mismatch closes it cleanly via `CLOSE` in `Drop` rather than leaving it holding
 /// the card.
-// TODO(rusty-bends-overhaul): a complete `READY` frame sets `State::Idle` before digest check so
+// TODO(proof #1217): a complete `READY` frame sets `State::Idle` before digest check so
 // `Drop` always sends `CLOSE` and receives `CLOSED` on mismatch.
 fn finish_ready(worker: &mut Worker) -> io::Result<Result<(), String>> {
     let w = &mut worker.link;
@@ -489,7 +495,7 @@ struct Worker {
 }
 
 impl Drop for Worker {
-    // TODO(rusty-bends-overhaul): A failed exchange, missing close receipt
+    // TODO(proof #1217): A failed exchange, missing close receipt
     // or abnormal process exit quarantines this server's card before reuse.
     // Never return the grant while the process can still touch the device.
     fn drop(&mut self) {
@@ -535,6 +541,14 @@ impl GenEngine for Worker {
     fn embed_batch(&mut self, inputs: &[Vec<i32>], opts: &EmbedOpts, cancel: Option<&AtomicBool>) -> Result<EmbedReport, String> {
         if !self.is_embedding() {
             return Err("model does not support embeddings".into());
+        }
+        if self.state == State::Idle {
+            if let Err(e) = self.link.check_peer() {
+                self.state = State::Busy;
+                let msg = format!("Direct worker link: {e}");
+                self.repeats.ended(&msg);
+                return Err(msg);
+            }
         }
         crate::engine::embed::check_inputs(inputs, opts, self.spec.vocab, self.spec.hidden, self.max_ctx())?;
         if inputs.is_empty() {
@@ -582,6 +596,17 @@ impl GenEngine for Worker {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String> {
+        if self.state == State::Idle {
+            if let Err(e) = self.link.check_peer() {
+                self.state = State::Busy;
+                let msg = format!("Direct worker link: {e}");
+                self.repeats.ended(&msg);
+                if let Some(t) = &params.insight {
+                    t.no_readout("Direct worker failed");
+                }
+                return Err(msg);
+            }
+        }
         let done = self.ds.generate(
             &mut self.state,
             &mut self.link,

@@ -1,4 +1,4 @@
-//! `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy`: prefix parking, off by default.
+//! `--prefix-park-gb`, `--prefix-park-rows`: prefix parking, off by default.
 //!
 //! With `--prefix-park-gb <GiB>` an engine keeps a few prompts' prefill rows in device memory
 //! beside its one served lane (`engine/park_tier.rs`), so that a conversation another one pushed
@@ -7,7 +7,7 @@
 //! never costs a token of context.
 //!
 //! The options are taken from the front of the command line, before the mode, like
-//! `--no-comm-layer`: every mode works with them, and no later argument is ever taken for one.
+//! `--load-threads`: every mode works with them, and no later argument is ever taken for one.
 
 use std::sync::OnceLock;
 
@@ -22,26 +22,6 @@ pub const DEFAULT_ROWS: u64 = 4096;
 const MAX_GB: f64 = 64.0;
 const MAX_ROWS: u64 = 1 << 20;
 
-/// How a parked prefix is copied on the device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CopyPath {
-    /// Ordinary device-to-device copies of the runtime.
-    #[default]
-    D2d,
-    /// The card's idle network DMA engines (`synapse/net_edma.rs`); needs `--no-comm-layer`,
-    /// and falls back to [`CopyPath::D2d`] wherever it may not be used.
-    Edma,
-}
-
-impl CopyPath {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::D2d => "d2d",
-            Self::Edma => "edma",
-        }
-    }
-}
-
 /// What the options ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
@@ -49,7 +29,6 @@ pub struct Config {
     pub bytes: u64,
     /// Rows of a prompt one slot holds.
     pub rows: u64,
-    pub copy: CopyPath,
 }
 
 /// The front options as they are taken (any order, before the mode). `--prefix-park-gb` and
@@ -59,7 +38,6 @@ pub struct Config {
 pub struct FrontOptions {
     bytes: Option<u64>,
     rows: Option<u64>,
-    copy: Option<CopyPath>,
     bytes_by: Vec<(String, u64)>,
     rows_by: Vec<(String, u64)>,
 }
@@ -86,14 +64,19 @@ impl FrontOptions {
         let Some(name) = args.get(1).cloned() else {
             return Ok(false);
         };
-        if name != FLAG_GB && name != FLAG_ROWS && name != FLAG_COPY {
+        if name == FLAG_COPY {
+            return Err(format!(
+                "{FLAG_COPY} was removed: the Direct engines copy parked prefixes with their own programs; leave it out"
+            ));
+        }
+        if name != FLAG_GB && name != FLAG_ROWS {
             return Ok(false);
         }
         let Some(value) = args.get(2).cloned() else {
             return Err(format!("{name} needs a value"));
         };
         let (id, raw) = split_model(&value);
-        if id.is_some_and(str::is_empty) || (id.is_some() && name == FLAG_COPY) {
+        if id.is_some_and(str::is_empty) {
             return Err(format!("{name} {value}: expected <value> or <model id>=<value>"));
         }
         match name.as_str() {
@@ -109,7 +92,7 @@ impl FrontOptions {
                     None => self.bytes = Some(bytes),
                 }
             }
-            FLAG_ROWS => {
+            _ => {
                 let rows: u64 = raw.parse().map_err(|_| {
                     format!("{FLAG_ROWS} expects a number of rows or <model id>=<rows>, got '{value}'")
                 })?;
@@ -121,13 +104,6 @@ impl FrontOptions {
                     None => self.rows = Some(rows),
                 }
             }
-            _ => {
-                self.copy = Some(match value.as_str() {
-                    "d2d" => CopyPath::D2d,
-                    "edma" => CopyPath::Edma,
-                    _ => return Err(format!("{FLAG_COPY} expects d2d or edma, got '{value}'")),
-                });
-            }
         }
         args.drain(1..3);
         Ok(true)
@@ -137,17 +113,16 @@ impl FrontOptions {
     /// the same models is refused.
     pub fn finish(self) -> Result<Option<Options>, String> {
         if self.bytes.is_none() && self.bytes_by.is_empty() {
-            if self.rows.is_some() || self.copy.is_some() || !self.rows_by.is_empty() {
-                return Err(format!("{FLAG_ROWS} and {FLAG_COPY} need {FLAG_GB} <GiB>"));
+            if self.rows.is_some() || !self.rows_by.is_empty() {
+                return Err(format!("{FLAG_ROWS} needs {FLAG_GB} <GiB>"));
             }
             return Ok(None);
         }
-        let copy = self.copy.unwrap_or_default();
         let plain_rows = self.rows.unwrap_or(DEFAULT_ROWS);
         let mut by_model = Vec::new();
         for (id, bytes) in &self.bytes_by {
             let rows = self.rows_by.iter().find(|(m, _)| m == id).map_or(plain_rows, |&(_, r)| r);
-            by_model.push((id.clone(), Config { bytes: *bytes, rows, copy }));
+            by_model.push((id.clone(), Config { bytes: *bytes, rows }));
         }
         for (id, rows) in &self.rows_by {
             if by_model.iter().any(|(m, _)| m == id) {
@@ -156,10 +131,10 @@ impl FrontOptions {
             let bytes = self
                 .bytes
                 .ok_or_else(|| format!("{FLAG_ROWS} {id}={rows} needs {FLAG_GB} <GiB> or {FLAG_GB} {id}=<GiB>"))?;
-            by_model.push((id.clone(), Config { bytes, rows: *rows, copy }));
+            by_model.push((id.clone(), Config { bytes, rows: *rows }));
         }
         Ok(Some(Options {
-            plain: self.bytes.map(|bytes| Config { bytes, rows: plain_rows, copy }),
+            plain: self.bytes.map(|bytes| Config { bytes, rows: plain_rows }),
             by_model,
         }))
     }
@@ -187,7 +162,7 @@ static OPTIONS: OnceLock<Options> = OnceLock::new();
 /// Turns parking on for the engines this process loads that can use it. Called once from
 /// `main`.
 pub fn configure(opts: Options) {
-    // TODO(rusty-bends-overhaul): no prompt is parked in a slot whose life is stepped otherwise than the proved one.
+    // TODO(proof #1217): no prompt is parked in a slot whose life is stepped otherwise than the proved one.
     #[cfg(feature = "rattle")]
     if let Err(e) = plan::proved() {
         eprintln!("FAIL: {FLAG_GB}: {e}");
@@ -196,10 +171,9 @@ pub fn configure(opts: Options) {
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     if let Some(c) = opts.plain {
         eprintln!(
-            "[gaudium] prefix parking on ({FLAG_GB}): up to {:.2} GiB of device memory, slots of {} rows, copies by {}",
+            "[gaudium] prefix parking on ({FLAG_GB}): up to {:.2} GiB of device memory, slots of {} rows",
             gib(c.bytes),
-            c.rows,
-            c.copy.name()
+            c.rows
         );
     }
     for (id, c) in &opts.by_model {
@@ -262,10 +236,10 @@ mod tests {
 
     #[test]
     fn options_are_taken_from_the_front_in_any_order() {
-        let mut a = v(&["gaudium", FLAG_COPY, "edma", FLAG_GB, "2.5", FLAG_ROWS, "2048", "--serve", FLAG_GB, "9"]);
+        let mut a = v(&["gaudium", FLAG_ROWS, "2048", FLAG_GB, "2.5", "--serve", FLAG_GB, "9"]);
         let c = take_all(&mut a).unwrap().unwrap();
         assert_eq!(c.bytes, (2.5 * (1u64 << 30) as f64) as u64);
-        assert_eq!((c.rows, c.copy), (2048, CopyPath::Edma));
+        assert_eq!(c.rows, 2048);
         // a later argument that reads like the option stays where it is
         assert_eq!(a, v(&["gaudium", "--serve", FLAG_GB, "9"]));
     }
@@ -274,7 +248,18 @@ mod tests {
     fn off_by_default_with_defaults_when_on() {
         assert_eq!(take_all(&mut v(&["gaudium", "--serve"])).unwrap(), None);
         let c = take_all(&mut v(&["gaudium", FLAG_GB, "1"])).unwrap().unwrap();
-        assert_eq!((c.bytes, c.rows, c.copy), (1 << 30, DEFAULT_ROWS, CopyPath::D2d));
+        assert_eq!((c.bytes, c.rows), (1 << 30, DEFAULT_ROWS));
+    }
+
+    #[test]
+    fn retired_copy_flag_is_refused_with_a_clear_message() {
+        for args in [
+            &["gaudium", FLAG_COPY, "d2d", "--serve"][..],
+            &["gaudium", FLAG_GB, "1", FLAG_COPY, "edma", "--serve"][..],
+        ] {
+            let err = take_all(&mut v(args)).unwrap_err();
+            assert!(err.contains(FLAG_COPY) && err.contains("removed"), "{err}");
+        }
     }
 
     #[test]

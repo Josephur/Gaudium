@@ -11,18 +11,15 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattl
 
 [features]
 default = []
-rusty-bends = ["gaudium-snapshot/rusty-bends"]
 test-support = ["gaudium-both/test-support"]
-rattle = ["dep:gaudium-rattle", "gaudium-both/rattle", "gaudium-files/rattle", "gaudium-snapshot/rattle"]
-rattle-trial = ["rattle", "gaudium-both/rattle-trial", "gaudium-both/test-support", "gaudium-files/rattle-trial", "gaudium-snapshot/rattle-trial"]
+rattle = ["dep:gaudium-rattle", "gaudium-both/rattle", "gaudium-files/rattle", "gaudium-decisions/rattle"]
+rattle-trial = ["rattle", "gaudium-both/rattle-trial", "gaudium-both/test-support", "gaudium-files/rattle-trial", "gaudium-decisions/rattle-trial"]
 
 [dependencies]
 gaudium-both = { path = "../both" }
 gaudium-files = { path = "../files" }
-gaudium-snapshot = { path = "../snapshot" }
+gaudium-decisions = { path = "../decisions" }
 gaudium-rattle = { path = "../rattle", optional = true }
-g2cf-proto.workspace = true
-g2cf-mme-desc.workspace = true
 g2cf-exec.workspace = true
 
 [dev-dependencies]

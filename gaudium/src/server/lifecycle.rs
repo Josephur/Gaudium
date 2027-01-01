@@ -30,7 +30,7 @@ impl AppState {
         wait_cancelled: &dyn Fn() -> bool,
         wanted: &dyn Fn(&EngineSlot) -> bool,
     ) -> Result<(), String> {
-        // TODO(rusty-bends-overhaul): a refused model never takes the card or stops another one.
+        // TODO(proof #1217): a refused model never takes the card or stops another one.
         if let Some(why) = self.refusal(target_idx) {
             return Err(why.into());
         }
@@ -103,7 +103,7 @@ impl AppState {
 
     /// `cfg` for a load of model `idx`: from the checkpoint, or from a folder with the edits
     /// of `--weight-patch` and of the live patch in use. The slot keeps that folder and what it is.
-    // TODO(rusty-bends-overhaul): the selection the slot names is the one the loaded weights have.
+    // TODO(proof #1217): the selection the slot names is the one the loaded weights have.
     pub(super) fn edited(&self, idx: usize, cfg: &Qwen3Config) -> Result<Qwen3Config, String> {
         // (a load that measures the unedited model has no patches)
         let (live, ready) = match cfg.live_patches.is_empty() {
@@ -199,7 +199,7 @@ impl AppState {
             if s.admin_parked && !force_unpark {
                 return Err("engine is parked (card released); click Start or POST /gaudium/engine {\"action\":\"start\"} to resume".into());
             }
-            let disabled = s.disabled_taps.get(&target_idx).copied().unwrap_or_default();
+            let disabled = setup::disabled_in(&s, &self.models, target_idx);
             let weights = s.weight_selection.selection == s.weight_selection.wanted(target_idx);
             if weights && disabled == s.loaded_taps_off && matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == target_idx)
                 && s.engine.is_some()
@@ -252,7 +252,7 @@ impl AppState {
             s.resident_idx = Some(target_idx);
             s.idle_due = false;
             self.turn.clear();
-            // TODO(rusty-bends-overhaul): change tap selection only after the previous engine drains.
+            // TODO(proof #1217): change tap selection only after the previous engine drains.
             s.loaded_taps_off = disabled;
             crate::nic::options::select_disabled(disabled);
             s.lifecycle = Lifecycle::Loading(target_idx);
@@ -304,7 +304,7 @@ impl AppState {
         qcfg.host_cache = self.host_cache.clone();
         qcfg.cache_ram_asked = self.cfg.cache_ram_bytes.is_some();
         // Direct PLE comes first before default --cache-ram; reserve only an explicitly named --cache-ram budget.
-        qcfg.ple_prefix_reserve = Some(if self.cfg.cache_ram_bytes.is_some() {
+        qcfg.ple_prefix_reserve = Some(if qcfg.prefix_slots > 0 && self.cfg.cache_ram_bytes.is_some() {
             match &self.host_cache {
                 Some(c) => {
                     let st = c.stats();
@@ -550,8 +550,8 @@ impl AppState {
         let taken = {
             let mut s = self.slot.lock().unwrap();
             let ready = matches!(s.lifecycle, Lifecycle::Ready(_)) && s.engine.is_some();
-            let starts = crate::verified::hc_idle_starts(s.idle_due, s.active_requests, ready);
-            s.idle_due = crate::verified::hc_idle_left(s.idle_due, starts);
+            let starts = crate::decisions::hc_idle_starts(s.idle_due, s.active_requests, ready);
+            s.idle_due = crate::decisions::hc_idle_left(s.idle_due, starts);
             if starts { s.engine.take() } else { None }
         };
         let Some(mut engine) = taken else { return };
@@ -584,7 +584,7 @@ impl AppState {
     /// Loads `idx` because the user picked it, not because a request needs it: a load of another
     /// model that no request waits for ends at its next boundary, and the server keeps its turn on
     /// the card for this one.
-    // TODO(rusty-bends-overhaul): a model switch stops only a load no request waits for, and a
+    // TODO(proof #1217): a model switch stops only a load no request waits for, and a
     // turn kept for it is used or given back.
     pub(super) fn switch_to(&self, idx: usize) -> Result<(), String> {
         if let Some(why) = self.refusal(idx) {
@@ -648,7 +648,7 @@ impl AppState {
         self.park_locked(admin_parked, &reason, false)
     }
 
-    // TODO(rusty-bends-overhaul): under card_op, a switch keeps the ticket only after the previous opener drained.
+    // TODO(proof #1217): under card_op, a switch keeps the ticket only after the previous opener drained.
     pub(super) fn park_locked(&self, admin_parked: bool, reason: &str, switching_to_image: bool) -> Result<(), String> {
         let mut s = self.held(&self.slot);
         if let Some(err) = s.teardown_failed.clone() {

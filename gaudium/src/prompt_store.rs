@@ -18,7 +18,7 @@
 //! under a size limit ([`FLAG_LIMIT`]) and leave [`RESERVE`] bytes of the disk free: the oldest
 //! make room for a new one.
 use crate::engine::qwen4_ple::{advise, FileAdvice};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::CString,
@@ -99,7 +99,7 @@ pub struct Config {
 /// replies.
 pub type Frame = (PathBuf, u64, u64, u8);
 
-// TODO(rusty-bends-overhaul): the worker keeps prompts on disk where and as its parent was asked.
+// TODO(proof #1217): the worker keeps prompts on disk where and as its parent was asked.
 pub fn to_frame(cfg: Option<&Config>) -> Frame {
     let Some(cfg) = cfg else { return Frame::default() };
     let save = match cfg.save {
@@ -245,7 +245,7 @@ fn file_fault(what: &str, path: &Path) -> impl Fn(std::io::Error) -> Fault {
 }
 
 /// Why a file of `all` bytes is not written further, when `took` was needed for its first `done`.
-// TODO(rusty-bends-overhaul): no file is given up before `after`, nor one that would be whole within `most`.
+// TODO(proof #1217): no file is given up before `after`, nor one that would be whole within `most`.
 fn too_slow([after, most]: [Duration; 2], done: u64, all: u64, took: Duration) -> Option<String> {
     let whole = took.as_secs_f64() * all as f64 / done.max(1) as f64;
     (took >= after && done < all && whole > most.as_secs_f64()).then(|| {
@@ -422,7 +422,7 @@ impl TestTime {
 const ANSWERS: Duration = Duration::from_secs(30);
 
 /// What `ask` returns, or `None` when it takes longer than `most`: its thread is left alone then.
-// TODO(rusty-bends-overhaul): the caller waits `most` at the longest.
+// TODO(proof #1217): the caller waits `most` at the longest.
 fn within<T: Send + 'static>(most: Duration, ask: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     // (nobody takes an answer that comes too late)
@@ -483,7 +483,7 @@ impl Store {
     }
 
     /// The note beside the files on how fast loads with this key read prompts (empty: none).
-    // TODO(rusty-bends-overhaul): at most [`MAX_NOTE`] bytes are read, of a file of this user.
+    // TODO(proof #1217): at most [`MAX_NOTE`] bytes are read, of a file of this user.
     pub fn speeds(&self) -> String {
         #[cfg(test)]
         Stall::at(&self.stall_rest, 0, self.time.as_deref());
@@ -514,7 +514,7 @@ impl Store {
     }
 
     /// Use only for images whose shifted state excludes the token following the prefix.
-    // TODO(rusty-bends-overhaul): zero lookahead still requires an unread row and checks every stored ID.
+    // TODO(proof #1217): zero lookahead still requires an unread row and checks every stored ID.
     pub(crate) fn exact_rows(self) -> Self {
         Self { lookahead: 0, ..self }
     }
@@ -529,7 +529,7 @@ impl Store {
     }
 
     /// The files there are, with their rows and the digests of their ids. It asks the drive.
-    // TODO(rusty-bends-overhaul): a file this program wrote stays among the names until a listing that
+    // TODO(proof #1217): a file this program wrote stays among the names until a listing that
     // began behind it lacks it.
     pub fn list(&self) -> Vec<((u64, String), PathBuf)> {
         let lock = || self.names.lock().unwrap_or_else(|e| e.into_inner());
@@ -549,7 +549,7 @@ impl Store {
     /// Whether a file of a prompt that `prompt` starts like, past `above` rows, was there when the files
     /// were last listed. It never asks the drive, which may hang. (The file may be one of another kind of
     /// load, where several share the directory: only [`Self::find`] tells.)
-    // TODO(rusty-bends-overhaul): it waits for no thread that asks the drive.
+    // TODO(proof #1217): it waits for no thread that asks the drive.
     pub fn may_have(&self, prompt: &[i32], above: u64) -> bool {
         let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
         (self.lookahead..=1).any(|extra| {
@@ -561,7 +561,7 @@ impl Store {
     /// multiple of `tile` rows. A file covers `rows` rows and names the prefix and any required shifted ID it
     /// was read with, as the prefix table asks of a position it resumes from. A file with those
     /// ids that another load wrote is refused with a message that says what differs.
-    // TODO(rusty-bends-overhaul): a returned file states this load's key and, unless any build is
+    // TODO(proof #1217): a returned file states this load's key and, unless any build is
     // asked for, this build; and its token ids are a
     // prefix of the prompt with at least one row of the prompt left to read.
     pub fn find(&self, prompt: &[i32], above: u64, tile: u64) -> Option<Saved> {
@@ -599,7 +599,7 @@ impl Store {
 
     /// Read only the checked store header and application directory. Payload CRCs
     /// still run on import. A partial scan always falls back to normal discovery.
-    // TODO(rusty-bends-overhaul): only a stable, complete scan can exclude candidates.
+    // TODO(proof #1217): only a stable, complete scan can exclude candidates.
     pub(crate) fn warm_index(self: &std::sync::Arc<Self>, directory_bytes: usize,
         accepts: impl Fn(&[u8], usize, [u8; 32], Body) -> bool + Send + 'static) -> (u64, u64, u64) {
         let store = self.clone();
@@ -700,7 +700,7 @@ impl Store {
         if !accepts(tokens) {
             return Err("it holds another prompt".into());
         }
-        // TODO(rusty-bends-overhaul): a checksummed but impossible payload length cannot wrap the file extent.
+        // TODO(proof #1217): a checksummed but impossible payload length cannot wrap the file extent.
         let size = (28 + head.len() as u64).checked_add(with_sums(total(body)))
             .ok_or("its payload length overflows")?;
         if meta.len() != size {
@@ -724,7 +724,7 @@ impl Store {
     }
 
     /// The oldest files that must go before a state of `body` bytes behind `ids` is written.
-    // TODO(rusty-bends-overhaul): without the returned files the new one stays under the size
+    // TODO(proof #1217): without the returned files the new one stays under the size
     // limit and leaves the reserve free; when that cannot be, nothing is returned to drop.
     fn to_drop(&self, ids: &[i32], body: Body) -> Result<Vec<PathBuf>, String> {
         let need = with_sums(total(body)).saturating_add(4 * ids.len() as u64 + (self.key.text().len() + self.drafter.len()) as u64 + 128);
@@ -763,7 +763,7 @@ impl Store {
     /// Writes the state of `body` bytes behind the prompt `ids` (including any required shifted ID).
     /// The oldest files are deleted first where they leave no room. The file appears under its name
     /// only when it is whole and on the disk.
-    // TODO(rusty-bends-overhaul): a file has its final name only when all of it is on the disk.
+    // TODO(proof #1217): a file has its final name only when all of it is on the disk.
     pub fn write(&self, ids: &[i32], body: Body, card: &mut dyn Card) -> Result<PathBuf, Fault> {
         let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         card.before_publish().map_err(Fault::Card)?;
@@ -824,7 +824,7 @@ impl Store {
                 }
             }
         }
-        // TODO(rusty-bends-overhaul): cancellation observed before publication leaves only an unfinished file, removed on drop.
+        // TODO(proof #1217): cancellation observed before publication leaves only an unfinished file, removed on drop.
         card.before_publish().map_err(Fault::Card)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if crate::panic_guard::memory_is_in_doubt() {
@@ -857,7 +857,7 @@ impl Saved {
     }
 
     /// A single target image. The caller must have matched every declared byte.
-    // TODO(rusty-bends-overhaul): a streamed image never includes unrequested drafter bytes.
+    // TODO(proof #1217): a streamed image never includes unrequested drafter bytes.
     pub(crate) fn reader(self, bytes: u64) -> Result<VerifiedReader, Fault> {
         if self.body != [bytes, 0] {
             return Err(Fault::File("incompatible streamed prompt extent".into()));
@@ -866,7 +866,7 @@ impl Saved {
         Ok(VerifiedReader { saved: self, left: bytes, body_read: 0, failed: false, buf: Vec::new(), at: 0 })
     }
 
-    // TODO(rusty-bends-overhaul): neither the callback nor the streaming reader receives bytes from an unchecked block.
+    // TODO(proof #1217): neither the callback nor the streaming reader receives bytes from an unchecked block.
     fn read_block(&self, index: u64, buf: &mut [u8], body_read: &mut u64) -> Result<Duration, Fault> {
         let (mut sum, mut file, began) = ([0; 4], &self.file, Instant::now());
         #[cfg(test)]
@@ -891,7 +891,7 @@ impl Saved {
     /// `each` returns memory for the next one. The file is read from the drive: its pages leave the
     /// system's memory before the first block and however this ends.
     /// `body`: the bytes this load expects, of a drafter only where it has one.
-    // TODO(rusty-bends-overhaul): no byte is handed on before the checksum of its block held, and
+    // TODO(proof #1217): no byte is handed on before the checksum of its block held, and
     // no byte of another load's drafter is.
     pub fn blocks(self, body: Body, each: &mut dyn FnMut(Vec<u8>, Duration) -> Result<Vec<u8>, Fault>) -> Result<PathBuf, Fault> {
         struct Forget<'a>(&'a File);
@@ -946,7 +946,7 @@ impl VerifiedReader {
 }
 
 impl Read for VerifiedReader {
-    // TODO(rusty-bends-overhaul): the readable suffix always belongs to a complete, verified block.
+    // TODO(proof #1217): the readable suffix always belongs to a complete, verified block.
     fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
         if dst.is_empty() { return Ok(0); }
         if self.at == self.buf.len() {
@@ -1010,7 +1010,7 @@ fn is_name(path: &Path) -> bool {
 const BUILD: usize = 16;
 
 /// This program file: its size and checksum.
-// TODO(rusty-bends-overhaul): a program that cannot read its file matches no other process.
+// TODO(proof #1217): a program that cannot read its file matches no other process.
 fn build_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| {
@@ -1047,7 +1047,7 @@ pub fn kernels_id(dir: &Path) -> Result<String, String> {
     files.sort();
     let mut all = String::new();
     for path in files {
-        let hash = crate::synapse::recipe_cache::hash_tpc_elf_normalized(&fs::read(&path).map_err(fail)?);
+        let hash = crate::kernel_hash::hash_tpc_elf_normalized(&fs::read(&path).map_err(fail)?);
         all += &format!("{} {hash}\n", path.file_name().unwrap_or_default().to_string_lossy());
     }
     Ok(digest(all.as_bytes()))
@@ -1056,7 +1056,7 @@ pub fn kernels_id(dir: &Path) -> Result<String, String> {
 /// Variables of a Direct engine that change no byte of a saved state: what only measures, the order
 /// a decode step launches in, and the host memory a server gives its worker, which differs from one
 /// start to the next.
-// TODO(rusty-bends-overhaul): a variable is named here only if no saved byte depends on its value.
+// TODO(proof #1217): a variable is named here only if no saved byte depends on its value.
 const UNRELATED: [&str; 6] = ["GAUDIUM_NEMO_PREFIX_CHECKPOINTS", "GAUDIUM_DIRECT_STEP_PROF", crate::engine::direct_schedule::STEP_ORDER_ENV, crate::engine::direct_trace::ENGINES, "GAUDIUM_DIRECT_SOB_AUDIT", crate::engine::direct_host::BUDGET];
 
 /// The switches of a Direct engine that are set: the environment variables that start with one of
@@ -1076,7 +1076,7 @@ fn switches_of(vars: impl Iterator<Item = (String, String)>, prefixes: &[&str]) 
 
 /// Opens a file of a store to read it. What lies under its name may be anything: a pipe nobody writes to
 /// would hold up an ordinary open for ever.
-// TODO(rusty-bends-overhaul): only a regular file that this user alone can write is returned, and none
+// TODO(proof #1217): only a regular file that this user alone can write is returned, and none
 // is waited for.
 fn own_file(path: &Path) -> Result<(File, fs::Metadata), String> {
     let why = |e: std::io::Error| e.to_string();
@@ -1104,7 +1104,7 @@ fn id_bytes(ids: &[i32]) -> Vec<u8> {
 
 /// What files of `rows` rows would be named by if they began like `prompt`, for every one past `above` rows
 /// that leaves a row of the prompt to read.
-// TODO(rusty-bends-overhaul): each is `(rows, ids_digest(&prompt[..rows + 1]))`, and the prompt is hashed once.
+// TODO(proof #1217): each is `(rows, ids_digest(&prompt[..rows + 1]))`, and the prompt is hashed once.
 fn digests(prompt: &[i32], above: u64, rows: impl Iterator<Item = u64>, lookahead: usize) -> HashSet<(u64, String)> {
     let rows: BTreeSet<u64> = rows.filter(|r| *r > above && *r < prompt.len() as u64).collect();
     let (mut hash, mut at) = (Sha256::new(), 0);

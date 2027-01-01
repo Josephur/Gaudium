@@ -22,7 +22,7 @@ impl<T> ByWidth<T> {
     }
 
     /// The entry of the narrowest width that is at least `need`, with its width.
-    // TODO(rusty-bends-overhaul): the returned width is at least `need`, and no entry between them
+    // TODO(proof #1217): the returned width is at least `need`, and no entry between them
     // is passed over.
     pub(crate) fn serving(&self, need: u32) -> Option<(u32, &T)> {
         self.0.get(self.0.partition_point(|x| x.0 < need)).map(|x| (x.0, &x.1))
@@ -71,7 +71,7 @@ impl std::fmt::Display for LeftOut {
 
 /// The widths up to `most` that have programs of their own, ascending: every one up to 8, then four to
 /// each doubling, and `most`. A need runs at most a quarter more than it asks for.
-// TODO(rusty-bends-overhaul): the widths ascend strictly from 1 to `most`.
+// TODO(proof #1217): the widths ascend strictly from 1 to `most`.
 pub(crate) fn sizes(most: u32) -> Vec<u32> {
     (1..=most).filter(|&n| n == most || n.is_multiple_of((n.next_power_of_two() / 8).max(1))).collect()
 }
@@ -81,7 +81,7 @@ pub(crate) fn sizes(most: u32) -> Vec<u32> {
 /// clients end, then the rest. A width saves the difference to the next one there is, for each need
 /// it newly serves, and a need counts by its share of replies if every doubling has as many. Only
 /// widths a load may have are ranked: one it never has would lower what those beside it seem to save.
-// TODO(rusty-bends-overhaul): the order starts with the widest and has every width of `sizes` once.
+// TODO(proof #1217): the order starts with the widest and has every width of `sizes` once.
 pub(crate) fn saving_order(sizes: &[u32]) -> Vec<u32> {
     let mut out: Vec<u32> = sizes.last().copied().into_iter().collect();
     for doubling in [true, false] {
@@ -103,7 +103,7 @@ fn saves(have: &[u32], w: u32) -> f64 {
 /// Merges the `orders` of several kinds of programs, each with the share of the work its kind does:
 /// the next one is always the first of a kind's rest that saves the most for all the work. Gives
 /// the kind's place in `orders` and the width.
-// TODO(rusty-bends-overhaul): every width of every kind is there once, those of a kind in its order.
+// TODO(proof #1217): every width of every kind is there once, those of a kind in its order.
 pub(crate) fn merged(orders: &[(f64, Vec<u32>)]) -> Vec<(usize, u32)> {
     let mut at = vec![0; orders.len()];
     let mut out = vec![];
@@ -127,7 +127,7 @@ pub(crate) fn merged(orders: &[(f64, Vec<u32>)]) -> Vec<(usize, u32)> {
 /// room, which gets its place in `order`. Without the one of width `most` the load needs `alone`
 /// for what no other holds, so that runs once before a narrower program takes room. Returns what
 /// there is, and the widths without room.
-// TODO(rusty-bends-overhaul): every need up to `most` has a program, or `alone` ran.
+// TODO(proof #1217): every need up to `most` has a program, or `alone` ran.
 pub(crate) fn fill<C, T, E>(
     c: &mut C,
     most: u32,

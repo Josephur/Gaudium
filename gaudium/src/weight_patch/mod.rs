@@ -319,7 +319,7 @@ impl Patch {
             .enumerate()
             .map(|(i, e)| Edit::parse(e).map_err(|e| format!("weights[{i}]: {e}")))
             .collect::<Result<_, _>>()?;
-        let mut h = crate::synapse::recipe_cache::Sha256::new();
+        let mut h = crate::sha256::Sha256::new();
         h.update(json.as_bytes());
         Ok(Self { name, edits, digest: h.finalize() })
     }
@@ -422,7 +422,7 @@ impl Edit {
     }
 
     /// Refuses a matrix of `shape` this edit does not fit, alone or in a stack of `stack` matrices.
-    // TODO(rusty-bends-overhaul): an edit that passes selects elements of the tensor only, and has a
+    // TODO(proof #1217): an edit that passes selects elements of the tensor only, and has a
     // value for each of them.
     fn check(&self, stack: Option<usize>, shape: &[u64]) -> Result<(), String> {
         match (self.stack, stack) {
@@ -464,7 +464,7 @@ impl Edit {
         }
     }
 
-    // TODO(rusty-bends-overhaul): every selected element and factor lies in its checked shape,
+    // TODO(proof #1217): every selected element and factor lies in its checked shape,
     // outside bytes are unchanged and the rounded result is always finite.
     #[cfg(test)]
     pub(crate) fn apply(&self, bytes: &mut [u8], shape: &[u64], dose: f64) -> Result<(), String> {

@@ -1,7 +1,9 @@
+//! Records a device trace of the steps that `--profile-steps` names.
+//!
 //! Device boundaries for a single execution of each selected row. Trace
 //! calls replace the usual submission, since replay would advance state twice.
 use super::super::resident::Result;
-use crate::synapse::profiler::ProfileWindow;
+use crate::profiler::ProfileWindow;
 use g2cf_exec::runtime::dag::{DagSession, PreparedDag, RunReport, SequenceProfile};
 use std::{
     fs::OpenOptions,
@@ -20,7 +22,7 @@ fn includes(w: &ProfileWindow, step: u64) -> bool {
     (w.first..=w.last).contains(&step)
 }
 
-// TODO(rusty-bends-overhaul): Reserve one of 128 credits. Only the separate
+// TODO(proof #1217): Reserve one of 128 credits. Only the separate
 // cursor reset can contribute an increment beyond the immutable program.
 fn valid_credits(submissions: u32, peak: u32, expected: u32, seen: u32) -> bool {
     (1..=expected).contains(&submissions)

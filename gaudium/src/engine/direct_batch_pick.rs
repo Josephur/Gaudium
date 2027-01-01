@@ -1,3 +1,5 @@
+//! The server's side of a pick in a batch, for requests with a grammar, penalties or logprobs.
+//!
 //! The server owns grammar state, token counts and the logprob sink. Only
 //! requests using those features send a row across the worker socket.
 use super::{
@@ -17,7 +19,7 @@ pub(super) const LIST: u8 = 32;
 /// Capture-only [`ROW`] request: on an accepted pick the parent replies with the token (`i32`)
 /// followed by the unmasked selected-token log-probability (`f32`, or `NaN` when a request mask —
 /// bias, penalties, or grammar — was active). Never sent when capture is off.
-// TODO(rusty-bends-overhaul): ROW_LOGPROB is sent only when capture asks for logprobs; capture-off
+// TODO(proof #1217): ROW_LOGPROB is sent only when capture asks for logprobs; capture-off
 // frames remain byte-identical and masked rows report NaN.
 pub(super) const ROW_LOGPROB: u8 = 34;
 /// The answers to a row or a list that name no token.
@@ -48,7 +50,7 @@ impl Control {
     /// penalties, bias and grammar (`noise`: the sampler's draw index), and records its log
     /// probabilities when the request asked for them. A row with a NaN or an infinity is refused.
     /// A token the request forces at that position takes the pick's place.
-    // TODO(rusty-bends-overhaul): the token returned, scored and committed is the forced one where
+    // TODO(proof #1217): the token returned, scored and committed is the forced one where
     // there is one, and a fork is recorded exactly where the pick differs from it.
     pub fn pick_row(&mut self, p: &GenParams, row: &mut [u16], pos: u32, noise: u32) -> Result<i32, String> {
         self.picker.pick_checked_row(p, row, self.prompt, pos, noise, &mut self.forks)
@@ -67,7 +69,7 @@ impl Control {
 
     /// The token [`Self::pick_row`] picks from the row, taken from the list of its best scores. None: the list
     /// does not decide it, and nothing has changed.
-    // TODO(rusty-bends-overhaul): a list and then its row pick one token and commit it once.
+    // TODO(proof #1217): a list and then its row pick one token and commit it once.
     pub fn pick_list(&mut self, p: &GenParams, list: &[u8], vocab: usize, pos: u32, noise: u32) -> Result<Option<i32>, String> {
         if !listed_pick::serves(p, vocab as u64) {
             return Ok(None);
@@ -77,7 +79,7 @@ impl Control {
 
     /// Answers a row, or its list (`tag`), with the pick; whether there was one: behind a list that does not decide it
     /// comes the row. Ordinary path for capture-off connections (does not inspect `ROW_LOGPROB`).
-    // TODO(rusty-bends-overhaul): accept one complete row per output token;
+    // TODO(proof #1217): accept one complete row per output token;
     // the history index and random draw index differ by the model's offset.
     pub fn answer(
         &mut self,
@@ -182,7 +184,7 @@ impl HostRows<'_> {
     }
 
     /// The parent's pick from the list of a row's best scores. None: it needs the row.
-    // TODO(rusty-bends-overhaul): behind a list that does not decide a token comes its row, before any other message.
+    // TODO(proof #1217): behind a list that does not decide a token comes its row, before any other message.
     fn pick_list_mode<const CAPTURE_LP: bool>(
         &mut self,
         lane: usize,
@@ -222,7 +224,7 @@ impl HostRows<'_> {
         w.flush()
     }
 
-    // TODO(rusty-bends-overhaul): send only this active lane's vocabulary.
+    // TODO(proof #1217): send only this active lane's vocabulary.
     // A rejected pick retires that lane before another input is submitted.
     #[cfg(test)]
     pub fn pick_strided(
@@ -343,7 +345,7 @@ pub(super) struct Drafts {
 
 impl Drafts {
     /// A step verified `drafted` drafts and kept the first `accepted`.
-    // TODO(rusty-bends-overhaul): no place keeps more drafts than it tried.
+    // TODO(proof #1217): no place keeps more drafts than it tried.
     pub(super) fn step(&mut self, drafted: usize, accepted: usize) {
         for (list, n) in [(&mut self.tried, drafted), (&mut self.kept, accepted.min(drafted))] {
             if list.len() < drafted {
@@ -379,7 +381,7 @@ impl<T, A> Lane<T, A> {
 
     /// Counts a step of this lane. What runs before the first token reads the prompt and is part of
     /// the time to that token, so it is no step of the reply.
-    // TODO(rusty-bends-overhaul): a reply without drafts reports one step fewer than its tokens.
+    // TODO(proof #1217): a reply without drafts reports one step fewer than its tokens.
     pub(super) fn stepped(&mut self) {
         self.steps += u64::from(!self.generated.is_empty());
     }
@@ -445,7 +447,7 @@ pub(super) const NO_PICK: i32 = 0;
 
 /// Whether the card's own choice `pick` comes from the `vocab` scores of `row` that are not finite. Only a
 /// row whose choice may be none is read.
-// TODO(rusty-bends-overhaul): no token the card names for a row containing any non-finite score is handed out.
+// TODO(proof #1217): no token the card names for a row containing any non-finite score is handed out.
 pub(super) fn unfounded(pick: i32, vocab: usize, row: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<bool, String> {
     if pick != NO_PICK {
         return Ok(false);
@@ -516,7 +518,7 @@ impl Picks {
 
     /// Takes the tokens of [`Self::lists`] that the lists of the lanes' rows decide ([`direct_row_list`], one a lane),
     /// and names their lanes, and those the parent refused. The others are read from their rows ([`Self::rows`]).
-    // TODO(rusty-bends-overhaul): a lane's token comes from its list or from its row, and is the same from both.
+    // TODO(proof #1217): a lane's token comes from its list or from its row, and is the same from both.
     pub(super) fn listed(&mut self, lists: &[u8], vocab: usize, named: bool, host: &mut HostRows<'_>, picked: &mut [i32]) -> Result<Listed, Failed> {
         self.listed_from(0, lists, vocab, named, host, picked)
     }
@@ -575,7 +577,7 @@ impl Picks {
         samples.chain(self.host.iter().copied())
     }
 
-    // TODO(rusty-bends-overhaul): `raw` starts at the row of lane `first`,
+    // TODO(proof #1217): `raw` starts at the row of lane `first`,
     // which is at or below every lane that needs one.
     pub(super) fn resolve_from(
         self,
@@ -601,7 +603,7 @@ impl Picks {
         if self.rows().any(|lane| lane < first) {
             return Err("Direct batch row before its transfer".into());
         }
-        // TODO(rusty-bends-overhaul): every lane of these picks gets a token or is among the stopped ones,
+        // TODO(proof #1217): every lane of these picks gets a token or is among the stopped ones,
         // and no lane is stopped by the row of another.
         let mut stopped = Vec::new();
         if !self.samples.is_empty() {
@@ -653,7 +655,7 @@ fn lost(e: io::Error) -> Failed {
 /// forces, or the pick of the host, the sampler or the card (`predicted`). `list`: the row's best scores,
 /// which may decide a draw or the host's pick. `row` reads the logits. Both run only where they are needed. [`Stopped`]:
 /// there is none, and the request ends.
-// TODO(rusty-bends-overhaul): the pick is the one a step of a row a lane makes of the same row.
+// TODO(proof #1217): the pick is the one a step of a row a lane makes of the same row.
 pub(super) fn pick_alone<T, A>(
     i: usize,
     lane: &mut Lane<T, A>,
@@ -727,7 +729,7 @@ pub(super) struct Taken {
 impl Taken {
     /// Of an engine that does not clear its caches between two requests: scores that are not finite close the
     /// model. `doubt`: [`Failed::not_finite`]'s.
-    // TODO(rusty-bends-overhaul): what comes back never stands for such scores.
+    // TODO(proof #1217): what comes back never stands for such scores.
     pub(super) fn sound(self, doubt: bool) -> Result<Self, Failed> {
         if matches!(self.stopped, Some(Stopped::Refused(_))) { Err(Failed::not_finite(doubt)) } else { Ok(self) }
     }
@@ -735,7 +737,7 @@ impl Taken {
 
 /// Takes the tokens of a step for lane `i`, row by row: each is the pick a plain step makes at that
 /// position, and the next row counts only where the pick is the draft it embeds.
-// TODO(rusty-bends-overhaul): row i's token is taken only when the tokens of the rows before it are
+// TODO(proof #1217): row i's token is taken only when the tokens of the rows before it are
 // the drafts the rows embed, so each token follows from the ones handed out.
 pub(super) fn take_rows<T, A>(i: usize, lane: &mut Lane<T, A>, step: Block<'_>, rows: &mut dyn StepRows, host: &mut HostRows<'_>) -> Result<Taken, Failed> {
     take_rows_mode::<false, T, A>(i, lane, step, rows, host)
@@ -755,7 +757,9 @@ pub(super) fn take_rows_with_capture_logprobs<T, A>(
 
 fn take_rows_mode<const CAPTURE_LP: bool, T, A>(i: usize, lane: &mut Lane<T, A>, step: Block<'_>, rows: &mut dyn StepRows, host: &mut HostRows<'_>) -> Result<Taken, Failed> {
     let mut out = Taken::default();
-    for row in 0..=step.drafts.len() {
+    // TODO(proof #1217): no row behind the number of drafts the request names gives a token.
+    let drafts = lane.params.draft_tokens.keep(step.drafts);
+    for row in 0..=drafts.len() {
         let forced = lane.params.force_tokens.as_ref().and_then(|f| f.get(lane.generated.len())).copied();
         let mut picks = Picks::default();
         picks.add(i, lane, step.at + row, host)?;
@@ -791,7 +795,7 @@ fn take_rows_mode<const CAPTURE_LP: bool, T, A>(i: usize, lane: &mut Lane<T, A>,
         out.tokens.push(tok);
         out.eos = lane.params.stop_on_eos && (step.eos.contains(&tok) || lane.params.extra_eos_ids.contains(&tok));
         out.full = lane.generated.len() as u64 >= lane.params.max_new || lane.prompt.len() + lane.generated.len() >= step.limit;
-        if out.eos || out.full || step.drafts.get(row) != Some(&tok) {
+        if out.eos || out.full || drafts.get(row) != Some(&tok) {
             break;
         }
     }
@@ -801,6 +805,7 @@ fn take_rows_mode<const CAPTURE_LP: bool, T, A>(i: usize, lane: &mut Lane<T, A>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::shared::spec::DraftTokens;
     use crate::sampler_penalty::{Bias, Penalties, TokenMask};
     use std::os::unix::net::UnixStream;
 
@@ -891,6 +896,16 @@ mod tests {
             assert_eq!((&t.tokens[..], &l.generated[2..]), (want, want), "{drafts:?}");
             assert_eq!((t.eos, t.own, t.stopped), (want.last() == Some(&17), true, None));
             assert_eq!(t.full, max_new == 4 || limit == 8);
+        }
+        // No more drafts count than the request names, and the row behind the last one is the model's own token.
+        for (n, want) in [(1, &[12, 13][..]), (2, &[12, 13, 14]), (3, &[12, 13, 14, 15]), (9, &[12, 13, 14, 15])] {
+            for wish in [DraftTokens::Fixed(n), DraftTokens::UpTo(n)] {
+                let mut l = lane(100);
+                l.params.draft_tokens = wish;
+                let step = Block { at: 6, drafts: &[12, 13, 14], vocab: 50, limit: 100, eos: &[17] };
+                let t = take_rows(0, &mut l, step, &mut Card((12..=15).collect()), &mut HostRows::default()).unwrap();
+                assert_eq!((&t.tokens[..], &l.generated[2..], t.full, t.eos), (want, want, false, false), "{wish}");
+            }
         }
         // The same rule for Gemma and Inkling single owners at a block boundary
         // and at an accepted draft inside a block. The budget still ends the step.

@@ -511,7 +511,7 @@ fn run_transport_smoke(
 /// Executes the full Flash-422B RoCEv2 qualification matrix on an already-opened [`LiveScaleUpHub`]
 /// (live hardware OR deterministic offline `ExchangeGraph::replay`), guaranteeing clean drain and
 /// teardown on both success and error (`AGENTS.md §6.6`).
-// TODO(rusty-bends-overhaul): every border case fits within the 24-slot resident directory without
+// TODO(proof #1217): every border case fits within the 24-slot resident directory without
 // eviction, validates 0 bit diffs against freshly seeded spans, and drains/closes the hub on exit.
 pub fn run_qual_on_hub(
     hub: std::sync::Arc<LiveScaleUpHub>,
@@ -665,7 +665,7 @@ pub fn run_roce_border_qual(args: &[String]) -> Result<(), String> {
     };
 
     let uverbs_accessible =
-        gaudium_card::synapse::preflight::scan_uverbs(Path::new("/dev")).accessible.len();
+        gaudium_card::preflight::scan_uverbs(Path::new("/dev")).accessible.len();
     let override_path = std::env::var_os("SCAL_CFG_OVERRIDE_PATH").ok_or_else(|| {
         "refusing --roce-border-qual: SCAL_CFG_OVERRIDE_PATH must point to pinned compute-net.json or mme-sram-net.json (never silently downgrading to HostMemory)".to_string()
     })?;

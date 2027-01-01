@@ -105,7 +105,7 @@ impl GdpWeightsPlan {
         Self::from_block_with_precision(spec, block, DensePrecision::Bf16)
     }
 
-    // TODO(rusty-bends-overhaul): when proj_precision == Fp8, every large projection (wqkv, wo_gate, wo)
+    // TODO(proof #1217): when proj_precision == Fp8, every large projection (wqkv, wo_gate, wo)
     // satisfies fits_fp8_linear(k, n), sub-slices wq/wk/wv and wq_scale/wk_scale/wv_scale are 128B-aligned
     // and partition wqkv / wqkv_scale without overlap, and all slices fit in total_bytes.
     pub fn from_block_with_precision(
@@ -446,7 +446,7 @@ impl SparseMqaWeightsPlan {
         )
     }
 
-    // TODO(rusty-bends-overhaul): when proj_precision == Fp8, wq/wk/wv/wo satisfy fits_fp8_linear(k, n),
+    // TODO(proof #1217): when proj_precision == Fp8, wq/wk/wv/wo satisfy fits_fp8_linear(k, n),
     // every scale slice is 128B-aligned, and all slices are pairwise disjoint within total_bytes.
     #[allow(clippy::too_many_arguments)]
     fn build(
@@ -754,7 +754,7 @@ impl MtpWeightsPlan {
         Self::with_formats(spec, ds_cfg, DensePrecision::Bf16)
     }
 
-    // TODO(rusty-bends-overhaul): when proj_precision == Fp8, fits_fp8_linear(2*dim, dim) and all
+    // TODO(proof #1217): when proj_precision == Fp8, fits_fp8_linear(2*dim, dim) and all
     // per-layer FP8 attention/MoE constraints hold, every scale slice is 128B-aligned, and all
     // slices are pairwise disjoint within total_bytes.
     pub fn with_formats(
@@ -988,6 +988,9 @@ pub struct StageArenaPlan {
     pub total_hbm_bytes: u64,
     /// The formats the weights above were planned in. The stage uploads and runs these.
     pub formats: StageFormats,
+    /// Whether the parent admitted the measured four-card single-lane Flash wide route (`#1245`),
+    /// passed explicitly to each worker so stages agree on 4,096-row chaining without heuristics.
+    pub(crate) flash_single_wide: bool,
     /// Session-fixed transient FFN placement. Does not change any HBM offsets.
     pub(crate) moe_sram: bool,
     pub(crate) moe_extra: Option<Span>,
@@ -1027,10 +1030,10 @@ pub fn v2_moe_meta_headroom(mp: &MoeWeightsPlan) -> u64 {
 }
 
 impl StageArenaPlan {
-    // TODO(rusty-bends-overhaul): cached prompt pieces must use the same FP8 index score width as wide prefill.
+    // TODO(proof #1217): cached prompt pieces must use the same FP8 index score width as wide prefill.
     /// Plans the exact cache-line-aligned HBM arena for one stage of `placement` and verifies
     /// that `total_hbm_bytes + session_reserve <= usable_hbm_bytes` before opening any card.
-    // TODO(rusty-bends-overhaul): prove all slices in StageArenaPlan are pairwise disjoint,
+    // TODO(proof #1217): prove all slices in StageArenaPlan are pairwise disjoint,
     // 128-byte aligned, and strictly below total_hbm_bytes <= usable_hbm - session_reserve.
     pub fn plan(
         spec: &NemoChonkSpec,
@@ -1047,7 +1050,7 @@ impl StageArenaPlan {
 
     /// [`Self::plan`] in the given formats: the dense feed-forward blocks, the shared experts and
     /// the drafter's head take the bytes of their format, everything else is as in a BF16 load.
-    // TODO(rusty-bends-overhaul): every weight slice has the size of its format in `formats`, and
+    // TODO(proof #1217): every weight slice has the size of its format in `formats`, and
     // the plan differs from the BF16 one in no other size.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_with_formats(
@@ -1092,7 +1095,7 @@ impl StageArenaPlan {
             }
             let (mixer, ffn) = StageBlockPlan::weights(spec, blk, formats)?;
             let mixer_slice = take(&mut cur, mixer.total_bytes())?;
-            // TODO(rusty-bends-overhaul): packed slices include metadata and growth exactly once.
+            // TODO(proof #1217): packed slices include metadata and growth exactly once.
             let ffn_slice = match &ffn {
                 FfnWeightsPlan::None => None,
                 FfnWeightsPlan::ShortcutMoe(mp) if spec.v2_census().is_none() => {
@@ -1170,7 +1173,7 @@ impl StageArenaPlan {
         // 4. Shared transient scratch (sized from the placement plan's conservative scratch bound).
         let scratch_start = cur.total_bytes();
         let scratch_want = if formats.lbf16_trunk {
-            // TODO(rusty-bends-overhaul): split the admitted peak into disjoint work and join allocations.
+            // TODO(proof #1217): split the admitted peak into disjoint work and join allocations.
             stage.scratch_bytes.checked_sub(super::super::lossless::join_bytes(spec, formats)?)
                 .filter(|&bytes| bytes >= 16 << 20).ok_or("missing trunk join reserve")?
         } else {
@@ -1274,9 +1277,15 @@ impl StageArenaPlan {
             layout_hbm_bytes,
             total_hbm_bytes,
             formats: *formats,
+            flash_single_wide: false,
             moe_sram: false,
             moe_extra: None,
         })
+    }
+
+    pub(crate) fn with_flash_single_wide(mut self, active: bool) -> Self {
+        self.flash_single_wide = active;
+        self
     }
 }
 

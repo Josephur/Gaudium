@@ -83,7 +83,7 @@ impl Coverage {
 /// groups in a 512-row tile, is always there. Without a form of its own a width runs the next
 /// always-present one: the same sums in the same order for its own rows, at the
 /// cost of the wider tile.
-// TODO(rusty-bends-overhaul): every width has a program for every group of the layout, its own or
+// TODO(proof #1217): every width has a program for every group of the layout, its own or
 // its host's, whatever the forms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Forms {
@@ -141,7 +141,7 @@ const PAGED_SPARE: usize = 8;
 /// groups (BF16: 955, 2,205 and 4,205 pages; FP8: 2,244, 5,593 and 10,953 with compact
 /// statistics). Over FP8 K/V (counted without a card at 4, 16 and 62 groups) the 256-row programs
 /// widen their keys, one page more each, and no width has a scale program.
-// TODO(rusty-bends-overhaul): the bill covers the programs of every group of the layout.
+// TODO(proof #1217): the bill covers the programs of every group of the layout.
 fn paged_bill(p: Profile, compact: bool, groups: u64, forms: Forms) -> Result<usize> {
     let Profile { fp8, kv8, tall, .. } = p;
     let g = usize::try_from(groups).ok().filter(|&g| g < 1 << 20).ok_or("too many groups of paged attention")?;
@@ -183,15 +183,15 @@ const TAIL_PAGES: usize = LAYERS * (3 + 5 + 8) + 3;
 const STAGED_PAGES: usize = 12;
 /// Command pages of a load over FP8 K/V with BF16 weights, without and with 512-row tiles, and
 /// with FP8 weights, without its paged attention and the paired 512-row stages: the full view of
-/// every width, both draft heads and the samplers count 4,451, 6,681 and 6,612, and the rest is
-/// for the reset and the probes.
-// TODO(rusty-bends-overhaul): the bill of FP8 K/V is never below the pages its load prepares.
-const KV8_PAGES: [usize; 3] = [5400, 7600, 7500];
+/// every width, both draft heads and the samplers counted 4,451, 6,681 and 6,612 before the boxes of
+/// every core in short steps (10 pages more with BF16 weights), and the rest is for the reset and the probes.
+// TODO(proof #1217): the bill of FP8 K/V is never below the pages its load prepares.
+const KV8_PAGES: [usize; 3] = [5410, 7610, 7500];
 /// Code windows of the same loads (`every_staged_kernel_has_a_billed_window`).
 const KV8_WINDOWS: [usize; 3] = [36, 44, 48];
 /// Code windows of a DFlash2 drafter past those of the DSpine, 1 to 4 by the form of the load
 /// (`every_staged_kernel_has_a_billed_window`).
-// TODO(rusty-bends-overhaul): never below the kernels the drafter's programs add.
+// TODO(proof #1217): never below the kernels the drafter's programs add.
 pub(super) const DFLASH2_WINDOWS: usize = 4;
 /// Whether a layout of `groups` groups folds with the compact statistics.
 fn compacts(p: Profile, groups: u64) -> bool {
@@ -212,7 +212,7 @@ pub(super) struct Choice {
 /// `sets`, and the last of them in all the command memory an owner has, for a load whose whole steps
 /// (`step::whole`) take what its other programs leave.
 /// `wide`: the bytes its owner has beyond the common ones ([`Profile::wide`]).
-// TODO(rusty-bends-overhaul): the last set is never larger than its owner's command memory, and has
+// TODO(proof #1217): the last set is never larger than its owner's command memory, and has
 // the programs of the largest one before it.
 pub(super) fn filled(mut sets: Vec<Choice>, routed: bool, wide: u64) -> Result<Vec<Choice>> {
     let most = wide + if routed { MAX_COMPACT_SHARED_BYTES } else { MAX_STOCK_SHARED_BYTES };
@@ -240,7 +240,7 @@ impl Choice {
     /// (`step::whole`), which would take `wanted` command pages. A step over that page is as fast as
     /// one over the first 1,024 to 3,072 positions of it alone (measured on the 8B and the 27B), so
     /// those views stay out, and so do as many of the other short views as leave the steps their room.
-    // TODO(rusty-bends-overhaul): takes optional programs out only, and its plan stays the same.
+    // TODO(proof #1217): takes optional programs out only, and its plan stays the same.
     pub(super) fn beside_steps(self, p: Profile, groups: u64, wanted: usize) -> Self {
         self.room_beside(p, groups, wanted).0
     }
@@ -319,6 +319,15 @@ impl Extra {
 /// The groups whose short programs come before every other optional form.
 const FIRST_TAILS: u64 = 4;
 
+/// What the programs of several lanes take beside a load's prompt tiles (`batch::Plan::bill`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LaneBill {
+    /// Every launch of theirs, and a window for each of their texts.
+    pub commands: CommandFootprint,
+    /// Whether one of those texts is the steering kernel's.
+    pub steers: bool,
+}
+
 /// Only choices which change the prepared list inventory affect the bill.
 /// The host tower needs a separate embedding gather so callers can replace
 /// its rows. Text-only programs can issue that gather with the next work.
@@ -335,9 +344,9 @@ pub(super) struct Profile {
     pub encoder: Option<(usize, usize)>,
     /// Command pages of the prefix parking copies (`reuse::pages`).
     pub park: usize,
-    /// What the programs of several lanes take beside this load's prompt tiles (`batch::Plan`): its
-    /// own decode steps are then left out.
-    pub lanes: Option<CommandFootprint>,
+    /// What the programs of several lanes take beside this load's prompt tiles: its own decode steps
+    /// are then left out.
+    pub lanes: Option<LaneBill>,
     /// Bytes for commands beyond the common ones (`direct_owner::wide_commands`).
     pub wide: u64,
     /// Code windows a drafter other than the measured DSpine takes beside the measured ones.
@@ -346,7 +355,7 @@ pub(super) struct Profile {
     /// copies.
     pub counted: Option<(super::step::Bill, usize)>,
     /// Activation steering adds one kernel window (`gaudium_steer`) and a small page allowance
-    /// on measured (uncounted) models. Zero when off.
+    /// on measured (uncounted) models. Zero when off. A count has both in it.
     pub steer: bool,
     /// Command pages billed for optional Direct observatory copy/gather programs (`DirectPlan::command_pages`).
     /// Zero when `--observatory` is off.
@@ -354,11 +363,11 @@ pub(super) struct Profile {
 }
 
 /// Command pages / kernel windows added to measured (uncounted) models when `--steer` is on.
-const STEER_PAGES: usize = 128;
+pub(super) const STEER_PAGES: usize = 128;
 const STEER_WINDOWS: usize = 1;
 
 /// Whether the pages and windows in this file were measured with a model of these sizes.
-// TODO(rusty-bends-overhaul): a model of any other sizes is billed for a count of its own programs.
+// TODO(proof #1217): a model of any other sizes is billed for a count of its own programs.
 pub(super) fn measured(m: &crate::model_spec::ModelSpec) -> bool {
     (m.hidden, m.intermediate, m.vocab, m.head_dim, m.n_kv_heads) == (5120, 17_408, 248_320, 256, 4)
         && (m.n_layers, m.n_full_attention_layers()) == (64, LAYERS)
@@ -375,7 +384,7 @@ const COUNTED_SPARE: usize = 1024;
 /// copies take (`reuse::pages`, 108 with a drafter). At 4,096 the measured pages of the
 /// earlier copies; one kept position and the end take fewer (104, 64 for a seed), and the larger
 /// bill keeps the command sets that load was measured with.
-// TODO(rusty-bends-overhaul): the bill is never below the pages the prefix copies take.
+// TODO(proof #1217): the bill is never below the pages the prefix copies take.
 pub(super) const PREFIX_PAGES: [usize; 2] = [126, 108];
 
 /// Command pages of the encoder's programs for images of up to 4,096 and up to 8,192 patches, every
@@ -398,7 +407,7 @@ fn no_room(e: &dyn std::fmt::Display, groups: u64, required: CommandFootprint, p
 }
 
 impl Profile {
-    // TODO(rusty-bends-overhaul): the bill of a tower is the measured one of its slots and layers or
+    // TODO(proof #1217): the bill of a tower is the measured one of its slots and layers or
     // of more, never of fewer.
     fn encoder_pages(self) -> CommandFootprint {
         self.encoder.map_or(CommandFootprint { command_pages: 0, kernel_windows: 0 }, |(layers, slots)| CommandFootprint {
@@ -407,7 +416,7 @@ impl Profile {
         })
     }
 
-    // TODO(rusty-bends-overhaul): remeasure both parities if the pinned kernels,
+    // TODO(proof #1217): remeasure both parities if the pinned kernels,
     // section boundaries or packet encoding change. The kernel-backed test
     // `every_staged_kernel_has_a_billed_window` counts the windows of every
     // configuration without a card. Count shared sections
@@ -428,9 +437,9 @@ impl Profile {
                 kernel_windows: bill.windows + encoder.kernel_windows,
             };
         }
-        // Measured with a drafter: 8,809 pages with FP8 weights and 8,102 with BF16. Images move the
+        // Measured with a drafter: 8,695 pages with FP8 weights and 8,112 with BF16. Images move the
         // embedding gather to a program of its own, and another address can take a page more.
-        let commands = if self.fp8 { 8860 } else { 8150 };
+        let commands = if self.fp8 { 8746 } else { 8160 };
         CommandFootprint {
             command_pages: commands
                 + if self.prefix { PREFIX_PAGES[0] + self.park } else { 0 }
@@ -451,9 +460,9 @@ impl Profile {
         use Group::*;
         // (measured; the first program of a width also holds what all of its views share)
         let pages = if self.fp8 {
-            [1434, 4832, 2199, 2199, 1434, 1434, 1434]
+            [1320, 4832, 2199, 2199, 1320, 1320, 1320]
         } else {
-            [1258, 4644, 1873, 1873, 1258, 1260, 1260]
+            [1268, 4644, 1873, 1873, 1268, 1270, 1270]
         };
         let order = [
             Decode, Prompt, Pairs, Paired2K, Decode1K, Decode2K, Decode3K,
@@ -473,7 +482,7 @@ impl Profile {
 
     /// The command sets of a layout of `groups` groups of paged attention (`Layout::paged_groups`;
     /// none for one page of K/V).
-    // TODO(rusty-bends-overhaul): an owner that routes experts is never offered more than the
+    // TODO(proof #1217): an owner that routes experts is never offered more than the
     // command memory its image takes.
     pub(super) fn for_context(self, groups: u64) -> Result<Vec<Choice>> {
         let mut sets = self.every_set(groups)?;
@@ -504,7 +513,7 @@ impl Profile {
     /// The command sets of a long context whose pages were counted, in the order `long_choices`
     /// gives BF16 weights with 512-row tiles. The short programs of the first groups come before
     /// them, and those of the others, which save a tile a page or two in many, after them.
-    // TODO(rusty-bends-overhaul): every counted page is in the required set or in one item.
+    // TODO(proof #1217): every counted page is in the required set or in one item.
     fn counted_choices(self, bill: super::step::Bill, groups: u64) -> Result<Vec<Choice>> {
         use Group::*;
         let [paged, one, eight, short, tail] = bill.paged;
@@ -532,12 +541,12 @@ impl Profile {
         match (self.fp8, self.images) {
             (true, false) => [1426, 3906, 2480, 1444, 1452, 1452, 1548],
             (true, true) => [1412, 3904, 2480, 1430, 1440, 1440, 1548],
-            (false, false) => [1258, 4288, 3952, 1286, 1288, 0, 2498],
-            (false, true) => [1256, 4288, 3952, 1284, 1286, 0, 2498],
+            (false, false) => [1268, 4288, 3952, 1296, 1298, 0, 2498],
+            (false, true) => [1266, 4288, 3952, 1294, 1296, 0, 2498],
         }
     }
 
-    // TODO(rusty-bends-overhaul): bill paged attention across all 16
+    // TODO(proof #1217): bill paged attention across all 16
     // attention layers and both recurrent banks exactly once. The 512
     // prompt views share the mandatory first-tile programs. Keep them
     // together even when running with a smaller command pool.
@@ -561,9 +570,10 @@ impl Profile {
             (true, true) => (15314, 34),
             // BF16 windows include the row-parallel prompt prep, the paired page fold and the
             // sum of the reply's heads, which FP8 counts in its 10 below, and the convolution of the
-            // whole steps, which has a build of its own.
-            (false, false) => (16409, 35),
-            (false, true) => (16415, 35),
+            // whole steps, which has a build of its own. 10 of these pages, and of each decode view above, are
+            // for the boxes of every core in short steps, as measured at one page of positions.
+            (false, false) => (16419, 35),
+            (false, true) => (16425, 35),
         };
         if self.tall && !self.fp8 {
             commands += BF16_TILE.0;
@@ -621,9 +631,13 @@ impl Profile {
                     + paged
                     + tall
                     + if self.prefix { PREFIX_PAGES[1] + self.park } else { 0 }
+                    + if self.steer { STEER_PAGES } else { 0 }
                     + self.encoder_pages().command_pages
                     + self.observatory,
-                kernel_windows: KV8_WINDOWS[load] + self.drafter + self.encoder_pages().kernel_windows,
+                kernel_windows: KV8_WINDOWS[load]
+                    + self.drafter
+                    + if self.steer { STEER_WINDOWS } else { 0 }
+                    + self.encoder_pages().kernel_windows,
             };
         }
         // In the order they are worth their pages. A short tail saves most of the attention of a
@@ -672,7 +686,7 @@ impl Profile {
         self.choices_with_budget(u64::MAX)
     }
 
-    // TODO(rusty-bends-overhaul): offer only complete sets. At a given budget,
+    // TODO(proof #1217): offer only complete sets. At a given budget,
     // take whole groups in priority order. A smaller group can use the gap
     // before a large one fits. The next budget where this decision can change
     // is the cheapest skipped group plus the prefix it saw. At that boundary
@@ -681,8 +695,10 @@ impl Profile {
         self.select(self.required(), Forms::NONE, &self.groups().map(|(g, n)| (Extra::Set(g), n)), budget)
     }
 
-    // TODO(rusty-bends-overhaul): with lanes no program of a one-lane decode step is offered, and
+    // TODO(proof #1217): with lanes no program of a one-lane decode step is offered, and
     // the lanes' own are always in.
+    // TODO(proof #1217): a text that the load and its lanes both launch is staged once, so of the
+    // windows only the steering kernel's, which is in both bills, is taken off the sum.
     fn select(
         self,
         mut required: CommandFootprint,
@@ -691,8 +707,9 @@ impl Profile {
         budget: u64,
     ) -> Result<Vec<Choice>> {
         if let Some(lanes) = self.lanes {
-            required.command_pages += lanes.command_pages;
-            required.kernel_windows += lanes.kernel_windows;
+            let shared = if self.steer && lanes.steers { STEER_WINDOWS } else { 0 };
+            required.command_pages += lanes.commands.command_pages;
+            required.kernel_windows += lanes.commands.kernel_windows.checked_sub(shared).ok_or("lanes that steer without a code window")?;
         }
         let base = if self.wide > 0 { StockCommandPlan::new_wide(required, budget) } else { StockCommandPlan::new(required, budget) }?;
         let mut selections = Vec::new();
@@ -827,7 +844,7 @@ mod tests {
     #[test]
     fn lanes_replace_the_decode_steps_of_one_lane() -> Result<()> {
         let bare = Profile { prefix: false, ..load(false, false, true) };
-        let of = |pages| Profile { lanes: Some(CommandFootprint { command_pages: pages, kernel_windows: 14 }), ..bare }.for_context(4);
+        let of = |pages| Profile { lanes: Some(LaneBill { commands: CommandFootprint { command_pages: pages, kernel_windows: 14 }, steers: false }), ..bare }.for_context(4);
         let last = |c: Vec<Choice>| *c.last().unwrap();
         let (alone, few, many) = (last(bare.for_context(4)?), last(of(2000)?), last(of(12_000)?));
         for c in [few, many] {
@@ -874,7 +891,7 @@ mod tests {
     // A long FP8 load without kept positions or short views used 13,960 pages beside its paged
     // attention at 32 groups. Where its paired stages land can add 15 and 31, and the staged
     // diagonal pages come on top. (786,432 positions without the FP8 value copies ran out by 9.)
-    // TODO(rusty-bends-overhaul): the bill of a load without any optional set is never below the
+    // TODO(proof #1217): the bill of a load without any optional set is never below the
     // pages its fixed programs take at any address.
     #[test]
     fn the_fixed_programs_of_a_long_fp8_load_are_billed_in_full() -> Result<()> {
@@ -954,12 +971,12 @@ mod tests {
             // The FP8 prompt programs of paired 512-row tiles leave room in
             // the 128 MiB arena for some of the short-context views only.
             let (pages, mask) = match (p.fp8, p.prefix, p.images) {
-                (false, prefix, _) if p.tall => (30529 - if prefix { 0 } else { PREFIX_PAGES[1] }, 0x1f),
+                (false, prefix, _) if p.tall => (30569 - if prefix { 0 } else { PREFIX_PAGES[1] }, 0x1f),
                 (true, false, false) => (31884, 0x43),
                 (true, true, false) => (31888, 0x0b),
                 (true, false, true) => (31872, 0x43),
                 (true, true, true) => (31862, 0x0b),
-                (false, prefix, _) => (31087 - if prefix { 0 } else { PREFIX_PAGES[1] }, 0x5f),
+                (false, prefix, _) => (31127 - if prefix { 0 } else { PREFIX_PAGES[1] }, 0x5f),
             };
             let last = all.last().unwrap();
             assert_eq!((last.plan.footprint().command_pages, last.coverage.mask()), (pages, mask), "{p:?}");
@@ -1005,8 +1022,8 @@ mod tests {
     #[test]
     fn full_inventory_matches_the_measured_command_pages() -> Result<()> {
         for p in profiles() {
-            // What the card took with a drafter and every set, without the 104 of the prefix copies.
-            let taken = if p.fp8 { 23879 - 104 } else { 21632 - 104 };
+            // What a load with a drafter and every set is billed, summed over its groups, without the 104 of the prefix copies.
+            let taken = if p.fp8 { 23309 - 104 } else { 21682 - 104 };
             let max = p.choices()?.pop().unwrap().plan.footprint();
             let billed = max.command_pages - if p.prefix { PREFIX_PAGES[0] } else { 0 };
             assert!((taken..taken + 64).contains(&billed), "{p:?}: {billed} for {taken}");
@@ -1039,6 +1056,68 @@ mod tests {
         // Oversized observatory demand is refused upfront with command-page numbers.
         let err = Profile { observatory: 32_768, ..load(true, false, true) }.for_context(16).unwrap_err().to_string();
         assert!(err.contains("command pages"), "{err}");
+        Ok(())
+    }
+
+    /// What steering adds to a load, by whether its pages were counted, on one page of positions and
+    /// on a long context, over every form of the weights, the K/V, the tiles, images and kept prompts.
+    #[test]
+    fn steering_is_billed_once_in_every_uncounted_plan() -> Result<()> {
+        let (pages, windows) = (STEER_PAGES, STEER_WINDOWS);
+        // The first set has the required programs and the first forms alone.
+        let first = |p: Profile, groups| -> Result<CommandFootprint> { Ok(p.for_context(groups)?[0].plan.footprint()) };
+        let added = |p: Profile, groups| -> Result<(usize, usize)> {
+            let [off, on] = [first(p, groups)?, first(Profile { steer: true, ..p }, groups)?];
+            Ok((on.command_pages - off.command_pages, on.kernel_windows - off.kernel_windows))
+        };
+        for p in long_profiles() {
+            assert_eq!(added(p, 0)?, (pages, windows), "{p:?}");
+            for kv8 in [false, true] {
+                for drafter in [0, DFLASH2_WINDOWS] {
+                    let p = Profile { kv8, drafter, ..p };
+                    for groups in [2, 16, 32] {
+                        assert_eq!(added(p, groups)?, (pages, windows), "{groups} groups, {p:?}");
+                        let sets = Profile { steer: true, ..p }.for_context(groups)?;
+                        assert!(sets.iter().all(|c| c.plan.shared_bytes() <= MAX_STOCK_SHARED_BYTES));
+                    }
+                }
+            }
+            // The count of another model has the steering programs in it already.
+            let bill = super::super::step::Bill { required: 9000, groups: [100; 7], windows: 13, paged: [100; 5], routed: false };
+            let counted = Profile { counted: Some((bill, 0)), ..p };
+            assert_eq!([added(counted, 0)?, added(counted, 16)?], [(0, 0); 2]);
+        }
+        // Over FP8 K/V the last window of the bill is the steering kernel's: a load that prepares it is
+        // refused without steering in its bill, and taken with it.
+        for (fp8, tall) in [(false, false), (false, true), (true, true)] {
+            let p = load(fp8, true, tall);
+            let [off, on] = [false, true].map(|steer| Profile { steer, ..p }.for_context(16));
+            let (off, on) = (off?[0], on?[0]);
+            let full = off.plan.footprint();
+            let steered = CommandFootprint { command_pages: full.command_pages + pages, kernel_windows: full.kernel_windows + windows };
+            assert!(off.verify(full).is_ok() && off.verify(steered).is_err());
+            assert!(on.verify(steered).is_ok());
+            assert!(on.verify(CommandFootprint { kernel_windows: steered.kernel_windows + 1, ..steered }).is_err());
+        }
+        Ok(())
+    }
+
+    /// The window of the steering kernel is taken off a sum that has it twice, and off no other. The
+    /// pages of the lanes' launches and of the load's own are all there.
+    #[test]
+    fn lanes_share_the_window_of_the_steering_kernel_alone() -> Result<()> {
+        let own = CommandFootprint { command_pages: 2000, kernel_windows: 14 };
+        for p in long_profiles().flat_map(|p| [p, Profile { kv8: true, ..p }]) {
+            let of = |steer, steers| -> Result<CommandFootprint> {
+                let alone = Profile { steer, ..p }.for_context(4)?[0].plan.footprint();
+                let with = Profile { steer, lanes: Some(LaneBill { commands: own, steers }), ..p }.for_context(4)?[0].plan.footprint();
+                Ok(CommandFootprint { command_pages: with.command_pages - alone.command_pages, kernel_windows: with.kernel_windows - alone.kernel_windows })
+            };
+            for (steer, steers) in [(false, false), (false, true), (true, false)] {
+                assert_eq!(of(steer, steers)?, own, "{steer} {steers} {p:?}");
+            }
+            assert_eq!(of(true, true)?, CommandFootprint { kernel_windows: own.kernel_windows - STEER_WINDOWS, ..own }, "{p:?}");
+        }
         Ok(())
     }
 
@@ -1246,6 +1325,33 @@ mod tests {
                 Attention::select(0, 16, |v| sparse.includes(16, v))?,
                 Attention::Full
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kv8_long_choices_bill_steering_pages_and_window() -> Result<()> {
+        for p in long_profiles() {
+            for kv8 in [false, true] {
+                let plain = Profile { kv8, steer: false, ..p }.for_context(16)?;
+                let steered = Profile { kv8, steer: true, ..p }.for_context(16)?;
+                let a = plain.first().unwrap().plan.footprint();
+                let b = steered.first().unwrap().plan.footprint();
+                assert_eq!(
+                    b.command_pages,
+                    a.command_pages + STEER_PAGES,
+                    "kv8={kv8} fp8={} tall={}",
+                    p.fp8,
+                    p.tall
+                );
+                assert_eq!(
+                    b.kernel_windows,
+                    a.kernel_windows + STEER_WINDOWS,
+                    "kv8={kv8} fp8={} tall={}",
+                    p.fp8,
+                    p.tall
+                );
+            }
         }
         Ok(())
     }

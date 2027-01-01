@@ -88,7 +88,7 @@ pub(crate) struct Pipeline<'a, 'k> {
 
 impl<'a, 'k> Pipeline<'a, 'k> {
     /// `slots` (two or more, disjoint) hold the scores of one unit each, taken in turn.
-    // TODO(rusty-bends-overhaul): with two or more slots, a unit's scores are never
+    // TODO(proof #1217): with two or more slots, a unit's scores are never
     // overwritten before its own value product was issued.
     pub(crate) fn new(kernels: &'a PageKernels<'k>, geometry: Geometry, slots: &[Span]) -> Result<Self, Error> {
         let apart = slots.iter().enumerate().all(|(i, s)| slots[..i].iter().all(|o| !o.overlaps(*s)));
@@ -136,7 +136,7 @@ impl<'a, 'k> Pipeline<'a, 'k> {
         let g = self.geometry;
         let slot = self.next;
         self.next = (self.next + 1) % self.slots.len();
-        // TODO(rusty-bends-overhaul): a unit's views are exactly its operands' extents and its
+        // TODO(proof #1217): a unit's views are exactly its operands' extents and its
         // scores lie inside one slot.
         let score_bytes = matrix_bytes(u.key_rows, g.rows, 2);
         let scores = self.slots[slot]
@@ -196,16 +196,18 @@ impl<'a, 'k> Pipeline<'a, 'k> {
         nodes.push(Node { op: Operation::Tpc(exp), after: vec![qk_id] });
 
         // V^T P^T with the channels as the rows, reading dense `[u.key_rows x live]` weights.
-        let pv = Fp32Gemm::new(
-            g.dim,
-            u.key_rows,
-            live,
-            BLayout::Kn,
-            bf(values_t, u.key_rows),
-            bf(weights, live),
-            Fp32Matrix::new(product.address(), product.bytes(), live),
-        )
-        .map_err(|e| format!("value product {} x {} x {}: {e}", g.dim, u.key_rows, live))?;
+        let pv = crate::engine::direct_dense::preserve_qualified_short_rows(
+            Fp32Gemm::new(
+                g.dim,
+                u.key_rows,
+                live,
+                BLayout::Kn,
+                bf(values_t, u.key_rows),
+                bf(weights, live),
+                Fp32Matrix::new(product.address(), product.bytes(), live),
+            )
+            .map_err(|e| format!("value product {} x {} x {}: {e}", g.dim, u.key_rows, live))?,
+        );
         let pv = pv.with_tall_rows().unwrap_or(pv);
         self.held = Some((Operation::Fp32(pv), exp_id, slot));
         Ok(())

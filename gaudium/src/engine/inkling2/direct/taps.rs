@@ -86,7 +86,7 @@ fn app_of(d: &IkDims, unit: u64) -> Result<usize, String> {
 }
 
 /// The output rows of application `unit` after a step of `rows` rows in all.
-// TODO(rusty-bends-overhaul): the rows of the steered application are those the steering reads, of any other
+// TODO(proof #1217): the rows of the steered application are those the steering reads, of any other
 // one those the next application reads.
 fn hidden(d: &IkDims, p: &Plan, bufs: &Buffers, unit: u64, rows: u32) -> Result<Span, String> {
     leading(bufs, &p.step_residual_name(app_of(d, unit)?), u64::from(rows) * 2 * d.hid)
@@ -108,7 +108,7 @@ fn global(d: &IkDims, unit: u64, name: impl Fn(&TapModel) -> fn(u64) -> String) 
 
 /// The queries of global application `unit` in a step of `rows` rows a lane, which all chunks of its keys
 /// share: of the lane that takes the step alone, or of the one at `place` of a shared step.
-// TODO(rusty-bends-overhaul): a radar unit is a global application, whose queries no other one writes.
+// TODO(proof #1217): a radar unit is a global application, whose queries no other one writes.
 fn queries(d: &IkDims, bufs: &Buffers, unit: u64, place: Option<usize>, rows: u32) -> Result<Span, String> {
     let name = global(d, unit, |m| m.query_name)?;
     let [_, q] = blocks(d);
@@ -117,7 +117,7 @@ fn queries(d: &IkDims, bufs: &Buffers, unit: u64, place: Option<usize>, rows: u3
 
 /// The whole key cache of global application `unit`: of lane `lane`, or the one the prompts are read in,
 /// which a load of one lane has alone.
-// TODO(rusty-bends-overhaul): the keys are the load's positions in chunks of d.chunk.
+// TODO(proof #1217): the keys are the load's positions in chunks of d.chunk.
 fn keys(d: &IkDims, bufs: &Buffers, unit: u64, lane: Option<usize>) -> Result<Span, String> {
     let name = global(d, unit, |m| m.kcache_name)?;
     let name = lane.map_or(name.clone(), |i| Place::Lane(i).name(&name));
@@ -394,7 +394,7 @@ mod tests {
 
     /// Whatever is read behind a step a lane takes alone has a buffer in it, whichever readers a load has,
     /// steered or not, alone or beside other lanes; the rest is scratch, but for a dump.
-    // TODO(rusty-bends-overhaul): a tensor read behind the step that writes it is no scratch of the step.
+    // TODO(proof #1217): a tensor read behind the step that writes it is no scratch of the step.
     #[test]
     fn what_is_read_behind_a_step_outlives_it() {
         let ctx = 4 * IK_CHUNK;

@@ -19,11 +19,10 @@ do and the Direct engines cannot do yet. [Upgrading](upgrading.md) says how to m
 
 | Missing | Refused before the card | Now | Issue |
 |---|---|---|---|
-| Models from GGUF files (Qwen3.5 / 3.8, Qwen3.6, Inkling 2, Qwen3-VL-Embedding) | yes | `Direct GGUF loading is pending (#783)`. Use a checkpoint directory. `--inspect-model` still reads the file. | [#783](https://github.com/Josephur/Gaudium/issues/783) |
+| Models from GGUF files other than dense Qwen3 / Qwen3-VL embeddings (Qwen3 causal LMs, Qwen3.5 / 3.8, Qwen3.6, Inkling 2, plus Qwen3-VL GGUF vision projectors / mmproj) | yes | `Direct GGUF loading is pending (#783)`. Use a checkpoint directory. Dense Qwen3 / Qwen3-VL text embedding GGUFs load on Direct with an explicit card weight format (`--precision bf16`, or `--precision fp8` with an activation-scale table, #1203) and memory-planned `--parallel N` slots (#1213). `--inspect-model` still reads every GGUF file. | [#783](https://github.com/Josephur/Gaudium/issues/783) |
 | Weights in 2, 3 or 4 bits (AutoRound, GPTQ) | yes | `Direct does not load … weights yet (#1036)`. Use a BF16 or FP8 checkpoint. | [#1036](https://github.com/Josephur/Gaudium/issues/1036) |
 | The circuit breaker (`--circuit-breaker` and its settings) | yes | `--circuit-breaker has been retired`. [What does its work now, and what has no successor](server.md#79-the-repetition-guard---loop-guard) | will not come back ([#1120](https://github.com/Josephur/Gaudium/issues/1120)) |
-| The host's flight recorder (`--flight-recorder FILE`): a file of the counters and a coarse timeline | with one model yes, but the text does not name the option ([#1135](https://github.com/Josephur/Gaudium/issues/1135)). A server with several models starts and records nothing | `Direct requires --generate first or --serve first without global runtime options`. Old files can still be read. | [#1133](https://github.com/Josephur/Gaudium/issues/1133) |
-| The flight recorder of the network core (`--flight-recorder-nic`): a fine timeline of the counters | yes. With one model the text is the one above. With several it is `--flight-recorder-nic needs --nic-firmware`, and that option is refused as well | no replacement | [#1127](https://github.com/Josephur/Gaudium/issues/1127) |
+| The flight recorder (`--flight-recorder` and its settings) | yes | `--flight-recorder and its settings have been retired`. [Rapid](rapid.md) measures the steps of a Direct engine; `tools/flight_recorder.py` reads the old files | will not come back ([#1133](https://github.com/Josephur/Gaudium/issues/1133), [#1127](https://github.com/Josephur/Gaudium/issues/1127)) |
 | New captures for the Qwen4 replay tools (`GAUDIUM_Q4_CAPTURE_HOT`, `GAUDIUM_Q4_CAPTURE_W12`) | no: one line at the start says that the variable has no effect | Existing captures can still be replayed. | [#1074](https://github.com/Josephur/Gaudium/issues/1074) |
 
 ## Qwen3, Qwen3.5 and Qwen3.8 (dense)
@@ -32,11 +31,10 @@ do and the Direct engines cannot do yet. [Upgrading](upgrading.md) says how to m
 |---|---|---|---|
 | Drafts from the model's own MTP head (`--spec mtp`), also as a tree (`--tree`) | yes | `Direct checkpoint MTP for Qwen is pending (#784)`. Use DSpine, DFlash2 or no drafter. | [#784](https://github.com/Josephur/Gaudium/issues/784) |
 | Measuring FP8 scales for keys and values (`--kv-calibrate`), and loading such a table | yes | `Direct K/V scale calibration and reload are pending (#785)`. `--kv-scales auto`, the default, needs no table. | [#785](https://github.com/Josephur/Gaudium/issues/785) |
-| FP8 keys with INT4 values (`--kv-cache k8v4`) | yes, but the text names no option | `needs BF16 or FP8 K/V and a BF16 readout`. Use `--kv-cache fp8`. | [#447](https://github.com/Josephur/Gaudium/issues/447) |
-| An FP8 output layer (`--lm-head fp8`) | yes, with the same text | Leave the option out. | [#721](https://github.com/Josephur/Gaudium/issues/721) |
+| FP8 keys with INT4 values (`--kv-cache k8v4`) | yes | `Direct Qwen3 does not support --kv-cache k8v4: needs BF16 or FP8 K/V (#447)`. Use `--kv-cache fp8`. | [#447](https://github.com/Josephur/Gaudium/issues/447) |
 | FP8 calibration of a drafter (`--draft-fp8-calibrate`) and a format of its own for its output layer (`--draft-head`) | yes | `Direct Qwen3 does not support --draft-fp8-calibrate`, `does not support --draft-head`. An existing table still loads with `--draft-fp8-act`. Without one the scales come from the weights. | [#902](https://github.com/Josephur/Gaudium/issues/902) |
 | Dense Qwen3 in other sizes than 4,096 channels, such as Qwen3-4B, also as embedding models | yes | `has no kernels for a model of` … channels | [#1034](https://github.com/Josephur/Gaudium/issues/1034) |
-| Drafts from the model's own early layers (`--spec layerskip`) or from a file (`--spec oracle`) | yes, but the text does not name the method | `requires a DSpine or DFlash2 drafter or a DFusion seed`. `--spec oracle`, a tool for tests, will not come back. | [#1136](https://github.com/Josephur/Gaudium/issues/1136) |
+| Drafts from the model's own early layers (`--spec layerskip`) or from a file (`--spec oracle`) | yes | `Direct Qwen3 does not support --spec layerskip (requires a DSpine or DFlash2 drafter or a DFusion seed)`. `--spec oracle`, a tool for tests, will not come back. | [#1136](https://github.com/Josephur/Gaudium/issues/1136) |
 
 ## Qwen3.6-35B-A3B
 
@@ -44,7 +42,6 @@ do and the Direct engines cannot do yet. [Upgrading](upgrading.md) says how to m
 |---|---|---|---|
 | Drafts from the model's own MTP head, on one or more lanes | yes | as above | [#784](https://github.com/Josephur/Gaudium/issues/784) |
 | Part of the experts packed or in host memory (`--moe-cache-mb`, `--moe-cache-host-mb`) | yes | `--moe-cache-mb is not honoured for Direct Qwen3: this engine has no routed-expert cache`. All experts must fit on the card. | [#1035](https://github.com/Josephur/Gaudium/issues/1035) |
-| An FP8 output layer (`--lm-head fp8`) | yes | as for the dense models. Leave the option out. | [#721](https://github.com/Josephur/Gaudium/issues/721) |
 | The dense form of the experts (`--moe-form dense`) | yes | `does not support the dense form of the experts (--moe-form dense) yet`. It will not come back: the routed form gives the same model. | [#1136](https://github.com/Josephur/Gaudium/issues/1136) |
 | 9 to 16 lanes, and a DSpine drafter | yes | `Direct Qwen3.6 with routed experts runs 1 to 8 lanes`, `does not support a drafter but DFlash2 yet` | [#1136](https://github.com/Josephur/Gaudium/issues/1136) |
 
@@ -82,7 +79,9 @@ Nothing is missing: both ran on the Direct engines only.
 
 ## Running a release on a machine of your own
 
-A public archive or package of this version can open the card only where the driver library is one of the two builds
-it knows, and the models with routed experts need a firmware image that is in no package
-([#1132](https://github.com/Josephur/Gaudium/issues/1132)). See
+Stock-firmware models (such as Qwen3, Qwen3.8, Gemma 4 and Muse Glimmer) run from a public archive or package with
+`--own-card-lock` and `--h6 auto`; on a machine whose `habanalabs-thunk` package compiled a `libhl-thunk.so` build
+not in the built-in list, verify the file and pass `--accept-thunk-sha256 <sha256>` or set
+`GAUDIUM_ACCEPT_THUNK_SHA256=<sha256>`. Models with routed experts (Qwen3.6-35B-A3B, Qwen4-35B-A3B, Inkling 2 and
+NemoChonk) still need Gaudium's own firmware image from G2CFirm, which is in no public package. See
 [what a machine needs](upgrading.md#what-a-machine-needs).

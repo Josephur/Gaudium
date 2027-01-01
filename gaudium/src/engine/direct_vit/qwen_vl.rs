@@ -151,7 +151,7 @@ impl QwenVision {
         )?;
         let Some(parts) = parts else { return Ok(None) };
         let (out, all) = (self.biases[0].len(), self.biases.len());
-        // TODO(rusty-bends-overhaul): a token's row holds its part of every merger once, in order.
+        // TODO(proof #1217): a token's row holds its part of every merger once, in order.
         let image = |i: usize| -> super::Result<Vec<u16>> {
             let mut to = vec![0u16; parts[0][i].len() * all];
             rows::par_rows(&mut to, out * all, |token, to| {

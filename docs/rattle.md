@@ -1,12 +1,34 @@
 # OpenRattle Host Builds, Link Modes, and Proof Boundaries
 
-Gaudium builds and runs by default with ordinary Cargo and Rust. Optional host components written in OpenRattle (`gaudium/rattle/rt`) are enabled via `tools/rattle/cargo` and proved separately via `tools/rattle/prove`.
+Gaudium releases build by default with the native OpenRattle toolchain (`packaging/engine.py`, `tools/rattle/native`); developer builds and `--builder cargo` releases continue to use ordinary Cargo and Rust. Optional host components written in OpenRattle (`gaudium/rattle/rt`) are enabled in Cargo builds via `tools/rattle/cargo` and proved separately via `tools/rattle/prove`.
 
 This document specifies:
 
 1. How Gaudium pins and verifies the **OpenRattle** fork (no fallback to legacy/upstream Rattle, previous packages, or implicit `PATH` installs).
 2. What each build, link, and proof mode establishes — and why they must never be conflated.
 3. What executes for an `asm fn` in the mixed-host link path versus a proved standalone verdict binary.
+
+### Checking a proof claim
+
+Gaudium removed the RustyBends build scripts and law lock in [#1227](https://github.com/Josephur/Gaudium/pull/1227).
+Plain `cargo check` type-checks Rust. To check a safety claim, locate the corresponding
+`ensures` clause under `gaudium/rattle/rt/src/`, run [the prover](#running-proofs-toolsrattleprove)
+and compare the Rust and OpenRattle implementations on boundary inputs. For example,
+`grammar/schema.rt` models trie charges and `tries_are_the_same_in_both_languages`
+compares the resulting ledgers. The theorem covers the OpenRattle function only.
+[Issue #1217](https://github.com/Josephur/Gaudium/issues/1217) tracks remaining gaps.
+
+If a diagnostic mentions the old builder, run these from the affected checkout:
+
+```sh
+git rev-parse --show-toplevel HEAD
+cargo tree --manifest-path gaudium/Cargo.toml --locked --workspace --all-features -e normal,build,dev
+cargo check --manifest-path gaudium/Cargo.toml --locked --message-format=short
+```
+
+Check the emitting package and the first warning line. Old worktrees can still
+have the optional builder. A kernel comment or a quotation in a calibration input
+does not enable a Cargo dependency. Keep those inputs byte-for-byte stable.
 
 ## 1. Required Fork and Toolchain Identity
 
@@ -47,7 +69,7 @@ The stamp override takes exactly one value. Without it a candidate compiler's pr
 
 ## 2. Cargo and Native OpenRattle Builds
 
-- **Ordinary Cargo build (default)** uses the Rust build's CPU baseline and runtime dispatch, with no OpenRattle installation required. Run `cargo check --locked`, `cargo test --locked`, or `cargo build --release --locked` inside `gaudium/`.
+- **Cargo build** is the one for development and tests, and the way back from the release. It uses the Rust build's CPU baseline and runtime dispatch, with no OpenRattle installation required. Run `cargo check --locked`, `cargo test --locked`, or `cargo build --release --locked` inside `gaudium/`.
 - **Mixed-host OpenRattle build:** Run `tools/rattle/cargo` with `RATTLE_HOME` set:
 
   ```bash
@@ -56,7 +78,7 @@ The stamp override takes exactly one value. Without it a candidate compiler's pr
   ```
 
   Cargo still compiles the Rust host and keeps its runtime dispatch. The resulting binary also contains OpenRattle-generated code. The reference body used for an `asm fn` can still contain instructions emitted by the pinned OpenRattle compiler.
-- **Native OpenRattle build** uses `tools/rattle/native` and compiles the host program with OpenRattle. See the [native build and runtime prerequisites](reference.md#native-openrattle-prerequisites).
+- **Native OpenRattle build** uses `tools/rattle/native` and compiles the host program with OpenRattle. **The release is this build**, and its link is unproved ([releasing](releasing.md)). See the [native build and runtime prerequisites](reference.md#native-openrattle-prerequisites).
 
 ### Native host check
 
@@ -73,7 +95,41 @@ With `--sdk-source`, the command builds the SDK libraries from the Git commit in
 
 The default builds without a crate cache. On a trusted runner, add `--cache DIRECTORY` to keep crate objects between runs and compare the engine byte for byte with a separate `--no-cache` build. Use a cache writable only by trusted builds. A cache miss recompiles the affected crates. Budget roughly five minutes for each clean engine build on a development machine, plus SDK and contract time. The command prints wall time for each phase and the driver reports crate cache hits.
 
-The gate builds the native engine, runs its version and linked decoder checks, and runs the allocator and signals, startup environment, subprocess, panic-guard, stream copy, checkpoint, and decoder contracts on the CPU. Exit status 0 means all requested checks passed, 1 identifies the failed phase, and 2 means the command-line arguments were invalid. Hosted CI runs `tools/check-native --source-only`, which catches Rust-only Unix process launch extensions outside the shared process boundary and test-only code.
+The gate builds the native engine, runs its version and linked decoder checks, and runs the allocator and signals, startup environment, subprocess, panic-guard, checkpoint, and decoder contracts on the CPU. Exit status 0 means all requested checks passed, 1 identifies the failed phase, and 2 means the command-line arguments were invalid. Hosted CI runs `tools/check-native --source-only`, which catches Rust-only Unix process launch extensions outside the shared process boundary and test-only code.
+
+### Unit tests with OpenRattle
+
+`tools/rattle/native test` compiles the inner crates with their `#[cfg(test)]` code and runs their `#[test]` functions. It uses the pinned compiler and the test harness of the same checkout. Cargo and rustc take no part.
+
+```sh
+export RATTLE_HOME=/path/to/openrattle/rattle
+tools/rattle/native test --sdk /path/to/built/sdk    # all inner crates
+tools/rattle/native test files text                  # these need no SDK
+```
+
+The crates are `decisions`, `files`, `text`, `both`, `base`, `pictures`, `video` and `card`. The engine crate and the tests in the `tests/` folders are not covered. Before any test starts, the compiler's test list is compared with the `#[test]` functions that the runner finds in the sources by itself: the same qualified names, and for each the same `#[ignore]` and `#[should_panic]`. If they differ, no test of that crate starts. Ignored tests never run here, because some open a card. A `#[should_panic]` test passes when it panics; if it names an expected message, the panic message on standard error must contain those bytes. Each test runs in a process of its own with the crate's folder as its working directory and a limit of 120 seconds. It gets none of the caller's `GAUDIUM_`, `GAUDI_`, `HABANA_` and `HLS_` variables, so `GAUDIUM_TEST_CARDS` cannot reach it. Every crate is compiled from its sources, without the crate cache. The link is unproved, so a pass is a test result and no proof.
+
+[`native_units.json`](../tools/rattle/native_units.json) states what is expected, each entry with its reason:
+
+- `known_failures`: a test that fails, and a text that it prints. It must panic and print that text.
+- `left_out`: a `#[test]` in the sources that this build does not contain, for example behind the feature `rattle`.
+- `does_not_build`: a crate whose tests the compiler refuses, with the step and a part of the message. The run names it as not covered.
+
+Every difference fails the run: a new failure, a known failure that passes or fails in another way, a disagreement between the compiler's list and the sources, a crate that builds again, and an entry that matches nothing. So does a crate that builds and has no passing test, and a run in which no test passed. Remove an entry in the change that repairs its test.
+
+`tools/check-native --unit-tests` runs the same command after the host contracts. Without that option neither the host check nor hosted CI runs these tests.
+
+### Linting with OpenRattle
+
+`tools/rattle/native lint` runs `rattle lint` across the inner crates (`decisions`, `files`, `text`, `both`, `base`, `pictures`, `video`, `card`), the `engine` crate across all three program feature sets (`release`, `rapid-stage`, `rapid-family`), the three executables (`bins`), and the standalone host contracts (`contracts`). Each crate and binary is checked both without `--tests` and with `--tests` (unless `--no-tests` is passed), and any warning or parse error fails the command.
+
+```sh
+export RATTLE_HOME=/path/to/openrattle/rattle
+tools/rattle/native lint                  # all 38 passes across crates, binaries and contracts
+tools/rattle/native lint engine video     # selected targets only
+```
+
+Because `rattle lint` parses staged sources without reading standard-library interfaces or linking foreign objects, `tools/rattle/native lint` verifies the OpenRattle checkout and compiler in `prove` mode and requires neither built Bazel stdlib artifacts nor `--sdk`. `tools/check-native --lint` runs the same command after the host contracts. `rattle lint` is syntax-only and does not replace `RUSTFLAGS=-Dwarnings cargo check --locked --all-targets` for type-checked dead-code warnings.
 
 ### How `tools/rattle/cargo` and `tools/rattle/join-cc` Work
 
@@ -190,5 +246,4 @@ tools/rattle/verify --inspect-binary /path/to/binary --provenance /path/to/binar
 ## 5. Preserved Boundaries
 
 - **Panic guards and `rattle-trial`**: Unchanged; `gaudium/both/src/panic_guard.rs` and `rattle-trial` remain intact.
-- **RustyBends**: Paused and untouched; OpenRattle host checks do not alter `.bend` files, Lean proofs, or `gaudium/rusty-bends.lock`.
 - **No device or serving semantic changes**: These wrappers and fixtures operate offline on CPU and do not alter model math, kernel execution, or default serving builds.
