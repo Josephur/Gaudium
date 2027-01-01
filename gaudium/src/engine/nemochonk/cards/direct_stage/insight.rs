@@ -591,6 +591,9 @@ pub(in crate::engine::nemochonk) fn write_frames(
     items: Vec<crate::nic::insight::Item>,
 ) -> Result<(), String> {
     for item in items {
+        if matches!(item, crate::nic::insight::Item::Steer(_)) {
+            return Err("unexpected NemoChonk steering readout".into());
+        }
         let (step, from, 1) = link::extent_of(&item).ok_or("unexpected tap")? else {
             return Err("invalid committed frame".into());
         };
@@ -598,6 +601,7 @@ pub(in crate::engine::nemochonk) fn write_frames(
         link::write_items(&mut row, [item], true, |kind| match kind {
             link::Kind::Radar => 1,
             link::Kind::Probes => 2,
+            link::Kind::Steer => 4,
         })
         .map_err(|e| e.to_string())?;
         bytes.push(row[0]);

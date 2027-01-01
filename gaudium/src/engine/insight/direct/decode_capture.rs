@@ -1,11 +1,15 @@
 //! Capture the committed BF16 rows that a Direct model already retains until its next decode.
 
-use super::{TapSource, View, source::Step};
+use super::{
+    host_rows::{BufferSpan, HostRows, TapKey},
+    lanes::StepPlanes,
+    source::Step,
+    TapSource,
+};
 use crate::core::kv_cache;
 use crate::engine::insight::{TapModel, tap_file};
 use crate::nic::options::{self, CAPTURE_FLAG, Options, TapKind};
-use g2cf_exec::{arena::Span, runtime::dag::DagSession};
-use std::collections::BTreeMap;
+use g2cf_exec::runtime::dag::DagSession;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -73,43 +77,38 @@ impl Plan {
         self.tensors.iter().map(|(_, unit)| *unit as usize)
     }
 
-    pub(crate) fn bind(self, source: &dyn TapSource) -> Result<Capture, String> {
+    pub(crate) fn bind_rows(&self, source: &dyn TapSource) -> Result<HostRows, String> {
         let width_bytes = u64::from(self.geometry.hidden) * 2;
-        if width_bytes == 0 || width_bytes > self.hidden_stride {
-            return Err(format!("{CAPTURE_FLAG}: invalid stride of a hidden row"));
-        }
-        let mut planes = BTreeMap::new();
-        for width in source.widths() {
-            for &odd in source.parities() {
-                let row_views = self
-                    .tensors
-                    .iter()
-                    .map(|(_, unit)| {
-                        let view = source.hidden(u64::from(*unit), 0, width, odd)?;
-                        checked(
-                            view.0.span(),
-                            view.1,
-                            width,
-                            width_bytes,
-                            self.hidden_stride,
-                        )?;
-                        Ok(view)
-                    })
-                    .collect::<Result<_, String>>()?;
-                planes.insert((width, odd), row_views);
-            }
-        }
-        if planes.is_empty() {
-            return Err(format!("{CAPTURE_FLAG}: no bound decode width"));
-        }
+        let keys: Vec<TapKey> = self.units().map(|unit| TapKey::hidden(unit as u64)).collect();
+        HostRows::bind(source, 1, width_bytes, self.hidden_stride, &keys)
+            .map_err(|e| format!("{CAPTURE_FLAG}: {e}"))
+    }
+
+    pub(crate) fn bind(self, source: &dyn TapSource) -> Result<Capture, String> {
+        let rows = self.bind_rows(source)?;
+        let keys: Vec<TapKey> = self.units().map(|unit| TapKey::hidden(unit as u64)).collect();
+        self.open_with_rows(keys, Some(rows))
+    }
+
+    /// Opens the capture file without binding a private [`HostRows`] reader, for callers that
+    /// drive [`Capture::step_on_rows`] with a [`HostRows`] shared beside [`SteerReadout`].
+    pub(crate) fn open_shared(self) -> Result<Capture, String> {
+        let keys: Vec<TapKey> = self
+            .tensors
+            .iter()
+            .map(|(_, unit)| TapKey::hidden(u64::from(*unit)))
+            .collect();
+        self.open_with_rows(keys, None)
+    }
+
+    fn open_with_rows(self, keys: Vec<TapKey>, rows: Option<HostRows>) -> Result<Capture, String> {
         let (path, writer) = open_writer(self.dir, self.geometry, &self.tensors);
         Ok(Capture {
             writer,
             request_open: false,
             path,
-            planes,
-            row_bytes: width_bytes,
-            stride: self.hidden_stride,
+            keys,
+            rows,
         })
     }
 }
@@ -135,54 +134,27 @@ fn open_writer(
     };
     (path, writer)
 }
-
-// TODO(proof #1217): the visible bytes of every bound row lie within both the tensor
-// view and its resident allocation, and fit in a GDMTAPS1 record.
-fn checked(
-    buffer: Span,
-    span: Span,
-    width: u32,
-    row_bytes: u64,
-    stride: u64,
-) -> Result<(), String> {
-    let extent = u64::from(width.saturating_sub(1))
-        .checked_mul(stride)
-        .and_then(|n| n.checked_add(row_bytes));
-    let end = span
-        .address()
-        .checked_sub(buffer.address())
-        .and_then(|offset| offset.checked_add(span.bytes()));
-    if width == 0
-        || extent.is_none_or(|n| n > span.bytes())
-        || end.is_none_or(|end| end > buffer.bytes())
-        || row_bytes
-            .checked_mul(u64::from(width))
-            .is_none_or(|n| n > u64::from(u32::MAX))
-    {
-        return Err(format!(
-            "{CAPTURE_FLAG}: hidden rows exceed their bound view"
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) struct Capture<W: Write = File> {
     writer: Option<tap_file::Writer<W>>,
     request_open: bool,
     path: PathBuf,
-    planes: BTreeMap<(u32, bool), Vec<View>>,
-    row_bytes: u64,
-    stride: u64,
+    keys: Vec<TapKey>,
+    rows: Option<HostRows>,
 }
 
 impl<W: Write> Capture<W> {
     #[cfg(test)]
     pub(crate) fn for_test(output: W, name: &str, unit: u32) -> io::Result<Self> {
+        Self::for_test_hidden(output, name, unit, 2)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_hidden(output: W, name: &str, unit: u32, hidden: u32) -> io::Result<Self> {
         Ok(Self {
             writer: Some(tap_file::Writer::new(
                 output,
                 tap_file::Geometry {
-                    hidden: 2,
+                    hidden,
                     kv_heads: 1,
                     query_heads_per_kv_head: 1,
                     head_dim: 2,
@@ -192,9 +164,8 @@ impl<W: Write> Capture<W> {
             )?),
             request_open: false,
             path: "taps.bin".into(),
-            planes: BTreeMap::new(),
-            row_bytes: 4,
-            stride: 4,
+            keys: vec![TapKey::hidden(u64::from(unit))],
+            rows: None,
         })
     }
 
@@ -213,9 +184,8 @@ impl<W: Write> Capture<W> {
             writer,
             request_open: false,
             path,
-            planes: BTreeMap::new(),
-            row_bytes: 4,
-            stride: 4,
+            keys: vec![TapKey::hidden(u64::from(unit))],
+            rows: None,
         }
     }
 
@@ -243,6 +213,36 @@ impl<W: Write> Capture<W> {
         if self.writer.is_none() {
             return Ok(());
         }
+        let mut rows = self
+            .rows
+            .take()
+            .ok_or_else(|| self.failed("missing bound host row reader"))?;
+        rows.begin_step();
+        let res = self.step_on_rows(&mut rows, step, input, output, logprobs, |buf, off, n| {
+            session.download_range(buf, off, n).map_err(|e| e.to_string())
+        });
+        self.rows = Some(rows);
+        res
+    }
+
+    /// Writes one drained step using a caller-owned shared [`HostRows`] reader (without resetting
+    /// its intra-step download cache so sibling consumers share identical slice transfers).
+    pub(crate) fn step_on_rows<B, F>(
+        &mut self,
+        rows: &mut HostRows<B>,
+        step: Step,
+        input: &[i32],
+        output: &[i32],
+        logprobs: &[f32],
+        mut download: F,
+    ) -> Result<(), String>
+    where
+        B: BufferSpan,
+        F: FnMut(B, u64, u64) -> Result<Vec<u8>, String>,
+    {
+        if self.writer.is_none() {
+            return Ok(());
+        }
         let accepted = step.committed;
         if step.lane != 0
             || accepted == 0
@@ -252,10 +252,6 @@ impl<W: Write> Capture<W> {
         {
             return Err(self.failed("invalid decode metadata"));
         }
-        let planes = self
-            .planes
-            .get(&(step.width, step.odd))
-            .ok_or_else(|| self.failed("unbound decode width or parity"))?;
         let metadata = tap_file::Step {
             path_code: u32::from(step.width > 1),
             slot: u32::from(step.odd),
@@ -265,19 +261,15 @@ impl<W: Write> Capture<W> {
             toks_out: output,
             top1: logprobs,
         };
-        let raw = planes.iter().map(|&(buffer, span)| {
-            let offset = span.address() - buffer.address();
-            let bytes = (accepted as u64 - 1) * self.stride + self.row_bytes;
-            session
-                .download_range(buffer, offset, bytes)
-                .map_err(|e| self.failed(e))
-        });
-        let record = encode(
-            &metadata,
-            self.row_bytes as usize,
-            self.stride as usize,
-            raw,
-        )?;
+        let of = StepPlanes::Own { width: step.width, odd: step.odd };
+        let mut record = tap_file::StepRecord::new(&metadata, accepted, 0);
+        for &key in &self.keys {
+            let packed = rows
+                .read_key_with(of, step.lane, accepted, key, &mut download)
+                .map_err(|e| self.failed(e))?
+                .ok_or_else(|| self.failed("unbound decode tap key"))?;
+            record.tensor(packed);
+        }
         self.write(|file| file.step(record));
         Ok(())
     }
@@ -318,35 +310,26 @@ fn disabled(path: &Path, error: io::Error) {
     );
 }
 
-fn encode(
-    meta: &tap_file::Step<'_>,
-    row_bytes: usize,
-    stride: usize,
-    raw: impl Iterator<Item = Result<Vec<u8>, String>>,
-) -> Result<tap_file::StepRecord, String> {
-    let accepted = meta.toks_in.len();
-    let expected = (accepted - 1) * stride + row_bytes;
-    let mut record = tap_file::StepRecord::new(meta, accepted, 0);
-    for bytes in raw {
-        let mut bytes = bytes?;
-        if bytes.len() != expected {
-            return Err(format!("{CAPTURE_FLAG}: incomplete hidden rows"));
-        }
-        // Keep the leading committed rows and strip their HBM row padding.
-        if row_bytes != stride {
-            for row in 1..accepted {
-                bytes.copy_within(row * stride..row * stride + row_bytes, row * row_bytes);
-            }
-            bytes.truncate(accepted * row_bytes);
-        }
-        record.tensor(&bytes);
-    }
-    Ok(record)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::insight::direct::host_rows::{checked, pack_rows};
+
+    fn encode(
+        meta: &tap_file::Step<'_>,
+        row_bytes: usize,
+        stride: usize,
+        raw: impl Iterator<Item = Result<Vec<u8>, String>>,
+    ) -> Result<tap_file::StepRecord, String> {
+        let accepted = meta.toks_in.len();
+        let mut record = tap_file::StepRecord::new(meta, accepted, 0);
+        for bytes in raw {
+            let packed = pack_rows(bytes?, accepted, row_bytes, stride)
+                .map_err(|e| format!("{CAPTURE_FLAG}: {e}"))?;
+            record.tensor(&packed);
+        }
+        Ok(record)
+    }
 
     #[test]
     fn a_hidden_view_must_fit_its_allocation_and_the_wire_lengths() {
@@ -521,6 +504,72 @@ mod tests {
                 8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 0, 0, 0, 11, 12, 13, 14, 15, 16, 17, 18,
             ]
         );
+
+        // Running Capture::step_on_rows over a shared HostRows produces byte-for-byte identical
+        // GDMTAPS1 output and shares a single download with a second reader of the same view.
+        let backing = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, 4096)?.backing();
+        let s2 = backing.subspan(64, 64)?;
+        let s0 = backing.subspan(128, 64)?;
+        let mut own = std::collections::BTreeMap::new();
+        own.insert((0, 4, false), vec![Some((backing, s2)), Some((backing, s0))]);
+        let mut shared_rows = HostRows::bind_with_views(
+            1,
+            4,
+            6,
+            vec![TapKey::hidden(2), TapKey::hidden(0)],
+            own,
+            std::collections::BTreeMap::new(),
+        )?;
+        let mut file_via_shared = Vec::new();
+        {
+            let mut capture = Capture {
+                writer: Some(tap_file::Writer::new(
+                    &mut file_via_shared,
+                    tap_file::Geometry {
+                        hidden: 2,
+                        kv_heads: 1,
+                        query_heads_per_kv_head: 1,
+                        head_dim: 2,
+                        kv_elem_bytes: 2,
+                    },
+                    [("L2_out", TapKind::Hidden, 2), ("L0_out", TapKind::Hidden, 0)].into_iter(),
+                )?),
+                request_open: false,
+                path: "taps.bin".into(),
+                keys: vec![TapKey::hidden(2), TapKey::hidden(0)],
+                rows: None,
+            };
+            capture.begin(&[7, 8]);
+            shared_rows.begin_step();
+            let calls = std::cell::Cell::new(0usize);
+            let mut dl = |_: g2cf_exec::arena::Span, off: u64, n: u64| -> Result<Vec<u8>, String> {
+                calls.set(calls.get() + 1);
+                assert_eq!(n, 10);
+                if off == 64 {
+                    Ok(vec![1, 2, 3, 4, 99, 99, 5, 6, 7, 8])
+                } else {
+                    Ok(vec![11, 12, 13, 14, 99, 99, 15, 16, 17, 18])
+                }
+            };
+            capture.step_on_rows(
+                &mut shared_rows,
+                Step { lane: 0, pos: 2, width: 4, committed: 2, odd: false },
+                &[9, 10],
+                &[10, 11],
+                &[-0.5, -0.25],
+                &mut dl,
+            )?;
+            assert_eq!(calls.get(), 2);
+            // A sibling consumer reading L2_out in the same drained step reuses the cached transfer.
+            let sibling = shared_rows
+                .read_key_with(StepPlanes::Own { width: 4, odd: false }, 0, 2, TapKey::hidden(2), &mut dl)?
+                .unwrap();
+            assert_eq!(sibling, &[1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(calls.get(), 2, "sibling consumer must reuse the same HostRows download");
+            // Flush without end record to compare byte-for-byte against `file` above.
+            capture.writer.as_mut().unwrap().flush()?;
+        }
+        assert_eq!(file_via_shared, file, "HostRows capture output must match byte for byte");
         Ok(())
     }
 }

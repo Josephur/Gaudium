@@ -194,8 +194,9 @@ pub(crate) trait LaneServer {
     fn check_healthy(&self) -> Reply<()> {
         Ok(())
     }
-    /// Sets the steering dose to apply to the next request admitted on `lane`.
-    fn set_steer_dose_next(&mut self, _lane: usize, _dose: f32) -> Reply<()> {
+    /// Sets the steering dose and wire mode (`direct_steer::WIRE_MODE_*`) to apply to the next
+    /// request admitted on `lane`.
+    fn set_steer_dose_next(&mut self, _lane: usize, _dose: f32, _mode: u8) -> Reply<()> {
         Ok(())
     }
     /// Queues a Phase-1 `Mode::Auto` prompt-boundary probe for the next request admitted on `lane`.
@@ -207,8 +208,8 @@ pub(crate) trait LaneServer {
     ) -> Reply<()> {
         Err("Mode::Auto steering is not wired on this Direct worker".into())
     }
-    /// Updates `lane`'s steering dose between drained steps of an active request.
-    fn set_steer_dose_live(&mut self, _lane: usize, _dose: f32) -> Reply<()> {
+    /// Updates `lane`'s steering dose and wire mode between drained steps of an active request.
+    fn set_steer_dose_live(&mut self, _lane: usize, _dose: f32, _mode: u8) -> Reply<()> {
         Ok(())
     }
     /// Work for the time between two requests; it ends soon after `stop` says that one waits.
@@ -255,7 +256,7 @@ pub(crate) fn open_serve_close<S: BatchLaneServer>(o: Opening<'_>, serve: Serve<
     both(served.map(drop), closed.map_err(|e| format!("Direct batch close: {e}"))).map_err(|e| e.to_string())
 }
 
-/// Human-readable representation of a worker wire version (`G4DRAW06`, or hex if non-ASCII).
+/// Human-readable representation of a worker wire version (`G4DRAW07`, or hex if non-ASCII).
 pub(super) fn format_wire_version(version: u64) -> String {
     let bytes = version.to_le_bytes();
     if bytes.iter().all(|b| b.is_ascii_graphic()) {

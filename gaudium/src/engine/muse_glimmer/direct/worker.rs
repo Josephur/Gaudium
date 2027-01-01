@@ -17,7 +17,7 @@ use super::batch::BatchLaneServer;
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, Stepped, Environment, Features, WorkerProfile};
 
 const BATCH: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"MGBDRAW2"),
+    version: u64::from_le_bytes(*b"MGBDRAW3"),
     worker_arg: "--mg-direct-worker",
     long_name: "Muse Glimmer Direct batch",
     short_name: "Muse Glimmer",
@@ -67,7 +67,7 @@ impl direct_batch_worker::LaneServer for BatchLaneServer {
         self.check_healthy()
     }
 
-    fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.set_steer_dose_next(lane, dose)
     }
 
@@ -75,7 +75,7 @@ impl direct_batch_worker::LaneServer for BatchLaneServer {
         self.set_steer_auto_next(lane, reading, verdict_row)
     }
 
-    fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.set_steer_dose_live(lane, dose)
     }
 
@@ -707,6 +707,7 @@ impl Readouts {
         let seen = match kind {
             taps::Kind::Radar => radar,
             taps::Kind::Probes => probes,
+            taps::Kind::Steer => return Err(bad("unexpected Muse steering readout")),
         };
         if std::mem::replace(seen, true) {
             return Err(bad("repeated worker readout"));
@@ -972,10 +973,7 @@ impl Proxy {
         if !self.tapped {
             crate::engine::direct_steer::note_untapped_insight(
                 p.insight.as_ref(),
-                steer_init.as_ref().map(|s| crate::engine::direct_steer::ResolvedStart {
-                    start: s.2,
-                    prior_verdict: s.3,
-                }),
+                steer_init.as_ref().map(|s| (s.2, s.3)),
             );
         }
         let p_insight = p.insight.as_ref().filter(|_| self.tapped);
@@ -1451,6 +1449,7 @@ impl LinkHost<'_> {
         taps::write_items(&mut self.link.write, due, true, |kind| match kind {
             taps::Kind::Radar => T_RADAR,
             taps::Kind::Probes => T_PROBES,
+            taps::Kind::Steer => 34,
         })
     }
 

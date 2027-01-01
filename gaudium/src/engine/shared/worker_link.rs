@@ -38,6 +38,7 @@ pub(in crate::engine) const SHORTLIST: u8 = 21;
 pub(in crate::engine) const NEED_ROW: u8 = 22;
 /// The card's list of a row's best scores ([`direct_row_list`]) in place of the row.
 pub(in crate::engine) const LIST: u8 = 33;
+pub(in crate::engine) const STEER: u8 = 34;
 const MAX_TEXT: usize = 16 * 1024;
 pub(in crate::engine) const VOCAB: usize = 248_320;
 pub(in crate::engine) fn bad(why: &str) -> io::Error {
@@ -340,6 +341,7 @@ impl Link {
         shared::write_frames(&mut self.write, tap, grouped, |kind| match kind {
             shared::Kind::Radar => RADAR,
             shared::Kind::Probes => PROBES,
+            shared::Kind::Steer => STEER,
         })
     }
     pub(in crate::engine) fn receive(
@@ -354,6 +356,7 @@ impl Link {
         let kind = match code {
             RADAR => shared::Kind::Radar,
             PROBES => shared::Kind::Probes,
+            STEER => shared::Kind::Steer,
             _ => return Err(bad("unknown Direct readout")),
         };
         let expect = shared::Expect {

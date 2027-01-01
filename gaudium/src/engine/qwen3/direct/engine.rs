@@ -1551,7 +1551,7 @@ impl GenEngine for Engine {
             }
         };
         if !self.ready.tapped && self.steer.is_some() {
-            crate::engine::direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved);
+            crate::engine::direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved.map(|s| (s.start, s.prior_verdict)));
         }
         crate::engine::shared::sampling::validate_sampler(p)?;
         // a request that fits the model's own context keeps its own positions, also on a longer

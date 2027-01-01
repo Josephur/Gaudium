@@ -145,10 +145,11 @@ export function applySteer(seg, member, known) {
     let s = seg.insight.steer;
     if (!s) { s = seg.insight.steer = newSteer(); if (Array.isArray(known)) known.forEach((x, i) => { s.tokens[i] = x || ''; }); }
     const applied = f.applied != null && Number.isFinite(+f.applied) ? +f.applied : null;
+    const cellNum = (x) => (x == null ? null : (+x || 0));
     if (f.prompt === true) {
-      // the prompt's last token: one row, of which the trigger layer's cell is a reading
-      const row = Array.isArray(f.dot[0]) ? f.dot[0].map((x) => +x || 0) : [];
-      s.prompt = { dot: row, norm: Array.isArray(f.norm[0]) ? f.norm[0].map((x) => +x || 0) : row.map(() => 0), applied, armed: f.armed === true, mode: typeof f.mode === 'string' ? f.mode : 'off', coreUs: +f.core_us || 0, reading: f.reading && Number.isInteger(f.reading.i) && Number.isFinite(+f.reading.x) ? { i: f.reading.i, x: +f.reading.x } : null };
+      // the prompt's last token: one row, of which the trigger layer's cell is a reading (unread layers stay null)
+      const row = Array.isArray(f.dot[0]) ? f.dot[0].map(cellNum) : [];
+      s.prompt = { dot: row, norm: Array.isArray(f.norm[0]) ? f.norm[0].map(cellNum) : row.map(() => null), applied, armed: f.armed === true, mode: typeof f.mode === 'string' ? f.mode : 'off', coreUs: +f.core_us || 0, reading: f.reading && Number.isInteger(f.reading.i) && Number.isFinite(+f.reading.x) ? { i: f.reading.i, x: +f.reading.x } : null };
       s.armed = f.armed === true;
       s.frames += 1; s.sat += f.sat | 0;
       changed = true;
@@ -159,8 +160,8 @@ export function applySteer(seg, member, known) {
     f.dot.forEach((row, i) => {
       if (!Array.isArray(row)) return;
       const at = f.from + i;
-      s.dot[at] = row.map((x) => +x || 0);
-      s.norm[at] = Array.isArray(f.norm[i]) ? f.norm[i].map((x) => +x || 0) : row.map(() => 0);
+      s.dot[at] = row.map(cellNum);
+      s.norm[at] = Array.isArray(f.norm[i]) ? f.norm[i].map(cellNum) : row.map(() => null);
       const after = Number.isFinite(+doses[i]) ? +doses[i] : before;
       s.doseAt[at] = before; s.doseAfter[at] = after; s.applied[at] = applied; s.mode[at] = typeof f.mode === 'string' ? f.mode : 'off';
       before = after;
@@ -220,7 +221,7 @@ export function doseOf(st, i) {
 // out there. Where no dose is applied the numbers are what the rule's dose would take at every layer.
 export function cell(st, info, i, l) {
   const row = st && st.dot[i];
-  if (!row || l >= row.length || l >= info.layers.length) return null;
+  if (!row || l >= row.length || l >= info.layers.length || row[l] == null) return null;
   const layer = info.layers[l];
   const pre = row[l];
   const { dose, real } = doseOf(st, i);
@@ -294,7 +295,7 @@ export function verdict(st, info) {
   if (!st || !info) return null;
   const t = info.trigger, layer = info.layers[t];
   const p = st.prompt, cal = promptCal(p, info);
-  if (p && cal && t < p.dot.length) {
+  if (p && cal && t < p.dot.length && p.dot[t] != null) {
     const own = p.dot[t], x = p.reading ? p.reading.x : own, norm = p.norm[t] || 0;
     const dose = p.applied != null ? p.applied : 0;
     // (the dose takes the trigger layer's direction out; a reading along another one falls by what the two share)
@@ -307,12 +308,12 @@ export function verdict(st, info) {
     };
   }
   let at = -1;
-  for (let i = 0; i < st.dot.length; i++) if (st.dot[i] && t < st.dot[i].length && (at < 0 || st.dot[i][t] > st.dot[at][t])) at = i;
+  for (let i = 0; i < st.dot.length; i++) if (st.dot[i] && t < st.dot[i].length && st.dot[i][t] != null && (at < 0 || st.dot[i][t] > st.dot[at][t])) at = i;
   if (at < 0) return null;
   const c = cell(st, info, at, t);
-  let peak = 0;
+  let peak = t;
   const row = st.dot[at];
-  for (let l = 1; l < info.layers.length && l < row.length; l++) if (stand(row[l], info.layers[l]) > stand(row[peak], info.layers[peak])) peak = l;
+  for (let l = 0; l < info.layers.length && l < row.length; l++) if (row[l] != null && stand(row[l], info.layers[l]) > stand(row[peak], info.layers[peak])) peak = l;
   return {
     at: 'reply', token: at, real: c.real, armed: st.armed, mode: st.mode[at] || 'off', threshold: layer.threshold, back: 0,
     pre: { x: c.pre, chance: targetChance(c.pre, layer), z: zScore(c.pre, layer) },
@@ -372,7 +373,7 @@ export const STEER_KEEP = 400;
 export function steerSnapshot(st, info) {
   if (!st || (!st.rows && !st.prompt) || !info) return null;
   const w = mapWindow(st, STEER_KEEP);
-  const r2 = (x) => Math.round(x * 100) / 100;
+  const r2 = (x) => (x == null ? null : Math.round(x * 100) / 100);
   const cut = (a, f) => Array.from(a.slice(w.from, w.to), f);
   return {
     tokens: Array.from({ length: w.to - w.from }, (_, i) => st.tokens[w.from + i] || ''),

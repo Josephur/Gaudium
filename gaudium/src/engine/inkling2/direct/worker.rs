@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"IK2DRAF2"),
+    version: u64::from_le_bytes(*b"IK2DRAF3"),
     worker_arg: "--ik2-direct-worker",
     long_name: "Inkling 2 Direct",
     short_name: "Inkling 2",
@@ -688,7 +688,7 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
         self.check_steer_fault()
     }
 
-    fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.check_steer_fault()?;
         if lane != 0 {
             return Err(format!("Inkling 2 Direct runs one lane, not {lane}"));
@@ -706,7 +706,7 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
         Ok(())
     }
 
-    fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.check_steer_fault()?;
         if lane != 0 {
             return Err(format!("Inkling 2 Direct runs one lane, not {lane}"));
@@ -913,7 +913,7 @@ pub fn serve_worker() -> Reply<()> {
 
 #[test]
 fn the_worker_profile_is_its_own() {
-    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"IK2DRAF2"));
+    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"IK2DRAF3"));
     assert_eq!(PROFILE.worker_arg, "--ik2-direct-worker");
     assert!(PROFILE.environment == Environment::Routed && PROFILE.dense_conversion);
 }

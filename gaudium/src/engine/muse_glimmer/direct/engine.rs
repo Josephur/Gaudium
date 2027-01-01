@@ -2227,7 +2227,7 @@ impl Engine {
             },
         };
         if !self.tapped && self.steer.is_some() {
-            direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved);
+            direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved.map(|s| (s.start, s.prior_verdict)));
         }
         let plain = p.non_speculative || p.draft_tokens == crate::engine::shared::spec::DraftTokens::Off;
         let route = fusion::route(self.mode, plain, p.force_tokens.is_some(), pace);

@@ -532,7 +532,7 @@ fn a_turn_is_read_ahead_without_the_dose_of_the_server() {
     impl LaneServer for Lanes {
         fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
         fn clear_all(&mut self) { self.run = None; }
-        fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+        fn set_steer_dose_next(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
             self.next = Some((lane, Some(dose.to_bits())));
             Ok(())
         }
@@ -540,7 +540,7 @@ fn a_turn_is_read_ahead_without_the_dose_of_the_server() {
             self.next = Some((lane, None));
             Ok(())
         }
-        fn set_steer_dose_live(&mut self, _: usize, dose: f32) -> Reply<()> {
+        fn set_steer_dose_live(&mut self, _: usize, dose: f32, _mode: u8) -> Reply<()> {
             self.live.lock().unwrap().push(dose);
             Ok(())
         }
@@ -1243,11 +1243,11 @@ fn lane_session_routes_initial_and_live_steer_doses_per_lane() -> io::Result<()>
     impl LaneServer for RecordingServer {
         fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
         fn clear_all(&mut self) {}
-        fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+        fn set_steer_dose_next(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
             self.next.push((lane, dose));
             Ok(())
         }
-        fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
+        fn set_steer_dose_live(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
             self.live.push((lane, dose));
             Ok(())
         }
@@ -1266,9 +1266,11 @@ fn lane_session_routes_initial_and_live_steer_doses_per_lane() -> io::Result<()>
     client.tag(STEER_DOSE)?;
     client.send_u64(0)?;
     client.send_f32(0.0)?;
+    client.tag(crate::engine::direct_steer::WIRE_MODE_OFF)?;
     client.tag(STEER_DOSE)?;
     client.send_u64(1)?;
     client.send_f32(3.5)?;
+    client.tag(crate::engine::direct_steer::WIRE_MODE_MANUAL)?;
     client.tag(LANE_STEP)?;
     client.send_u64(0)?;
     client.send_u64(0)?;
@@ -1283,6 +1285,7 @@ fn lane_session_routes_initial_and_live_steer_doses_per_lane() -> io::Result<()>
     client.tag(STEER_DOSE_LIVE)?;
     client.send_u64(0)?;
     client.send_f32(2.0)?;
+    client.tag(crate::engine::direct_steer::WIRE_MODE_MANUAL)?;
     client.tag(LANE_SESSION_END)?;
     client.flush()?;
     assert_eq!(client.code()?, DONE);
@@ -1510,10 +1513,9 @@ fn a_refused_step_of_the_lanes_ends_the_worker_without_an_error() -> io::Result<
     Ok(())
 }
 
-/// Finding 5: on a steered, untapped batched server, a streamed request with
-/// `gaudium_insight=true` receives an explicit `unavailable` reason on its tap.
+/// A batched load without capture reports that per-token steering is unavailable.
 #[test]
-fn steered_untapped_lanes_report_no_readout_reason_for_insight_requests() {
+fn steered_untapped_lanes_report_that_per_token_readouts_are_unavailable() {
     const PROFILE: WorkerProfile = WorkerProfile {
         version: u64::from_le_bytes(*b"STEERIN1"),
         worker_arg: "--test-insight-worker",
@@ -1530,6 +1532,7 @@ fn steered_untapped_lanes_report_no_readout_reason_for_insight_requests() {
         fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Stepped {
             let mut r = BatchLaneStepResult::default();
             for a in admits {
+                assert!(a.params.insight.is_none(), "unsupported workers need no tap");
                 r.tokens.push((a.lane, 7));
                 r.dones.push((a.lane, GenReport { generated_tokens: vec![7], ..Default::default() }));
             }
@@ -1570,9 +1573,8 @@ fn steered_untapped_lanes_report_no_readout_reason_for_insight_requests() {
         out: Box::new(|_| {}),
     };
     proxy.serve_lanes(&mut Once(Some(job))).unwrap();
-    let why = tap.take_no_readout().expect("untapped steered lane must record a no_readout reason");
-    assert!(why.contains("steering readouts"), "{why}");
-    assert!(tap.take_no_readout().is_none(), "reason is delivered once");
+    assert_eq!(tap.take_no_readout().as_deref(), Some(crate::engine::direct_steer::NO_READOUT_REASON));
+    assert!(tap.drain().is_empty());
     drop(proxy);
     let _ = worker.join().unwrap().unwrap();
 }
@@ -1601,7 +1603,7 @@ fn generate_cancellable_preserves_pinned_steer_dose_across_clear_all_on_two_lane
         fn clear_all(&mut self) {
             self.next_dose = [None; 2];
         }
-        fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+        fn set_steer_dose_next(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
             self.next_dose[lane] = Some(dose);
             Ok(())
         }
@@ -1683,7 +1685,7 @@ fn steer_auto_wire_round_trip_and_verdict_persists_across_runs() {
             self.next_auto = [None; 2];
             self.next_dose = [None; 2];
         }
-        fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+        fn set_steer_dose_next(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
             self.next_dose[lane] = Some(dose);
             self.next_auto[lane] = None;
             Ok(())
@@ -1944,7 +1946,7 @@ fn auto_steer_prompt_frame_counts_isolates_lanes_and_handles_cancel_and_resume()
             self.next_dose = [None; 2];
             self.pending = [None; 2];
         }
-        fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+        fn set_steer_dose_next(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
             self.dose_calls.fetch_add(1, Ordering::Relaxed);
             self.next_dose[lane] = Some(dose);
             self.next_auto[lane] = None;
@@ -2039,14 +2041,14 @@ fn auto_steer_prompt_frame_counts_isolates_lanes_and_handles_cancel_and_resume()
     }
 
     // 2. Counting + Resume: Mode::Off and Mode::Manual send 0 STEER_AUTO / 0 verdicts;
-    //    Mode::Auto Run 1 with insight emits 1 prompt frame and suppresses NO_READOUT_REASON;
+    //    Mode::Auto Run 1 with insight emits 1 prompt frame and reports unavailable decode readouts;
     //    Mode::Auto Run 1 without insight emits 0 frames;
     //    Mode::Auto Run 2 (resumed) sends 0 STEER_AUTO / 0 verdicts and emits 0 duplicate frames.
     {
         let (mut proxy, worker, auto_calls, dose_calls, verdicts_sent) =
             spawn_proxy([Some((true, 9.5, 2.5)), None], None, Some(test_steering(1.0, 2.5)));
 
-        // Off with insight: 0 auto probes, 0 verdicts, NO_READOUT_REASON still recorded.
+        // Off with insight on a steered worker: 0 auto probes and 0 verdicts.
         let tap_off = InsightTap::new();
         let p_off = GenParams {
             max_new: 1,
@@ -2058,9 +2060,9 @@ fn auto_steer_prompt_frame_counts_isolates_lanes_and_handles_cancel_and_resume()
         assert_eq!(auto_calls.load(Ordering::Relaxed), 0);
         assert_eq!(verdicts_sent.load(Ordering::Relaxed), 0);
         assert!(tap_off.drain().is_empty());
-        assert_eq!(tap_off.take_no_readout().as_deref(), Some(crate::engine::direct_steer::NO_READOUT_REASON));
+        assert!(tap_off.take_no_readout().is_some());
 
-        // Mode::Auto Run 1 WITH insight: 1 auto probe, 1 verdict, 1 prompt frame, NO unavailable reason.
+        // Mode::Auto Run 1 WITH insight: 1 auto probe, 1 verdict and 1 prompt frame.
         let req = Request::new(Some(Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }));
         let tap_auto = InsightTap::new();
         let p_r1 = GenParams {
@@ -2072,14 +2074,14 @@ fn auto_steer_prompt_frame_counts_isolates_lanes_and_handles_cancel_and_resume()
         proxy.generate_cancellable(&[10, 20, 30, 40], &p_r1, None, &mut |_| {}).unwrap();
         assert_eq!(auto_calls.load(Ordering::Relaxed), 1);
         assert_eq!(verdicts_sent.load(Ordering::Relaxed), 1);
-        assert!(tap_auto.take_no_readout().is_none(), "prompt frame must suppress NO_READOUT_REASON");
+        assert!(tap_auto.take_no_readout().is_some(), "decode remains unavailable alongside the prompt frame");
         let frames = tap_auto.drain();
         assert_eq!(frames.len(), 1);
         match &frames[0] {
             Item::Steer(f) => {
                 assert!(f.prompt && f.armed && f.mode == "auto");
                 assert_eq!(f.applied, Some(2.5));
-                assert_eq!(f.dot, vec![vec![9.5]]);
+                assert_eq!(f.dot, vec![vec![Some(9.5)]]);
             }
             other => panic!("expected prompt SteerFrame, got {other:?}"),
         }
@@ -2174,12 +2176,12 @@ fn auto_steer_prompt_frame_counts_isolates_lanes_and_handles_cancel_and_resume()
         let f1 = tap1.drain();
         assert_eq!(f0.len(), 1);
         assert_eq!(f1.len(), 1);
-        assert!(tap0.take_no_readout().is_none());
-        assert!(tap1.take_no_readout().is_none());
+        assert!(tap0.take_no_readout().is_some());
+        assert!(tap1.take_no_readout().is_some());
         match (&f0[0], &f1[0]) {
             (Item::Steer(a), Item::Steer(b)) => {
-                assert!(a.prompt && a.armed && a.applied == Some(2.5) && a.dot == vec![vec![9.5]]);
-                assert!(b.prompt && !b.armed && b.applied == Some(0.0) && b.dot == vec![vec![-1.5]]);
+                assert!(a.prompt && a.armed && a.applied == Some(2.5) && a.dot == vec![vec![Some(9.5)]]);
+                assert!(b.prompt && !b.armed && b.applied == Some(0.0) && b.dot == vec![vec![Some(-1.5)]]);
             }
             other => panic!("expected isolated SteerFrames, got {other:?}"),
         }
@@ -2234,6 +2236,105 @@ fn auto_steer_prompt_frame_counts_isolates_lanes_and_handles_cancel_and_resume()
         let _ = worker.join().unwrap().unwrap();
         assert_eq!(verdicts_sent.load(Ordering::Relaxed), 0);
         assert!(tap.drain().is_empty(), "cancelled request before verdict must emit no prompt frame");
+    }
+
+    // Per-token wire streaming on a capture-enabled Gemma worker, with quiet opt-out.
+    {
+        struct SteerFrameMock {
+            taps: [Option<InsightTap>; 2],
+            doses: [f32; 2],
+            modes: [u8; 2],
+            emitted: Arc<AtomicUsize>,
+        }
+        impl LaneServer for SteerFrameMock {
+            fn hbm_bytes(&self) -> [u64; 5] { [0; 5] }
+            fn clear_all(&mut self) { self.taps = [None, None]; }
+            fn set_steer_dose_next(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
+                self.doses[lane] = dose;
+                self.modes[lane] = mode;
+                Ok(())
+            }
+            fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, _: &[usize], _: HostRows<'_>) -> Stepped {
+                let mut r = BatchLaneStepResult::default();
+                for a in admits {
+                    let lane = a.lane;
+                    let base = a.params.insight.as_ref().map_or(0, InsightTap::base);
+                    if let Some(tap) = a.params.insight {
+                        self.emitted.fetch_add(1, Ordering::Relaxed);
+                        tap.push(Item::Steer(crate::nic::insight::SteerFrame {
+                            step: 0,
+                            base,
+                            gen_from: base,
+                            dot: vec![vec![None, Some(if lane == 0 { 12.5 } else { -3.25 }), Some(0.0)]],
+                            norm: vec![vec![None, Some(40.0), Some(10.0)]],
+                            alpha_in: self.doses[lane],
+                            alpha: vec![self.doses[lane]],
+                            armed: false,
+                            fired: 0,
+                            fired_all: 0,
+                            rows_all: 1,
+                            mode: if self.modes[lane] == crate::engine::direct_steer::WIRE_MODE_MANUAL { "manual" } else { "off" },
+                            saturated: 0,
+                            core_us: 0.0,
+                            applied: Some(self.doses[lane]),
+                            prompt: false,
+                            reading: None,
+                        }));
+                        self.taps[lane] = Some(tap);
+                    }
+                    r.tokens.push((lane, 5));
+                    r.dones.push((lane, GenReport { generated_tokens: vec![5], ..Default::default() }));
+                }
+                Ok(r)
+            }
+        }
+        let emitted = Arc::new(AtomicUsize::new(0));
+        let em_w = emitted.clone();
+        let (parent, child) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut srv = SteerFrameMock { taps: [None, None], doses: [0.0; 2], modes: [0; 2], emitted: em_w };
+            serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut srv)
+        });
+        let mut link = Link::new(parent).unwrap();
+        assert_eq!(link.code().unwrap(), READY);
+        for _ in 0..6 { let _ = link.recv_u64().unwrap(); }
+        let _ = link.recv_prefix().unwrap();
+        let _ = link.recv_widths().unwrap();
+        assert_eq!(link.code().unwrap(), 0);
+        let mut proxy = proxy_on(WorkerProfile { worker_arg: "--g4-direct-worker", ..PROFILE }, link, 1);
+        proxy.capture = true;
+        proxy.tapped = false;
+        proxy.steer = Some(test_steering(1.0, 1.25));
+
+        // 1-lane: with insight -> receives exact SteerFrame preserving None vs Some(0.0); without insight -> 0 frames.
+        let tap = InsightTap::new();
+        tap.set_base(11);
+        let p_in = GenParams {
+            max_new: 1,
+            steer: Some(Request::new(Some(Ask { enabled: Some(true), mode: Some(Mode::Manual), alpha: Some(1.25) }))),
+            insight: Some(tap.clone()),
+            ..Default::default()
+        };
+        proxy.generate_cancellable(&[1, 2, 3], &p_in, None, &mut |_| {}).unwrap();
+        assert!(tap.take_no_readout().is_none());
+        let got = tap.drain();
+        assert_eq!(got.len(), 1);
+        match &got[0] {
+            Item::Steer(f) => {
+                assert_eq!((f.base, f.gen_from, f.mode, f.applied), (11, 11, "manual", Some(1.25)));
+                assert_eq!(f.dot, vec![vec![None, Some(12.5), Some(0.0)]]);
+                assert_eq!(f.norm, vec![vec![None, Some(40.0), Some(10.0)]]);
+            }
+            other => panic!("expected SteerFrame, got {other:?}"),
+        }
+
+        let before = emitted.load(Ordering::Relaxed);
+        let p_no_in = GenParams { max_new: 1, ..Default::default() };
+        proxy.generate_cancellable(&[1, 2, 3], &p_no_in, None, &mut |_| {}).unwrap();
+        assert_eq!(emitted.load(Ordering::Relaxed), before, "request without insight must emit zero SteerFrames");
+
+        drop(proxy);
+        let _ = worker.join().unwrap().unwrap();
     }
 }
 
@@ -2404,22 +2505,22 @@ fn proxy_generate_and_serve_lanes_answer_row_logprob_for_unmasked_and_masked_req
     }
 }
 
-/// A mismatch between parent and worker wire versions (for example G4DRAW05 vs G4DRAW06) is
+/// A mismatch between parent and worker wire versions (for example G4DRAW06 vs G4DRAW07) is
 /// refused in both directions at the start, before any card is opened, with a clear message naming
 /// both versions.
 #[test]
 fn wire_version_mismatch_is_refused_in_both_directions_before_card_open() {
     let old_profile = WorkerProfile {
-        version: u64::from_le_bytes(*b"G4DRAW05"),
+        version: u64::from_le_bytes(*b"G4DRAW06"),
         ..crate::engine::gemma4::direct::worker::PROFILE
     };
     let new_profile = crate::engine::gemma4::direct::worker::PROFILE;
-    assert_eq!(new_profile.version, u64::from_le_bytes(*b"G4DRAW06"));
+    assert_eq!(new_profile.version, u64::from_le_bytes(*b"G4DRAW07"));
 
     // Both open-frame directions: old parent -> new worker, and new parent -> old worker.
     for (label, parent_prof, worker_prof, want_got, want_exp) in [
-        ("old-parent-new-worker", old_profile, new_profile, "G4DRAW05", "G4DRAW06"),
-        ("new-parent-old-worker", new_profile, old_profile, "G4DRAW06", "G4DRAW05"),
+        ("old-parent-new-worker", old_profile, new_profile, "G4DRAW06", "G4DRAW07"),
+        ("new-parent-old-worker", new_profile, old_profile, "G4DRAW07", "G4DRAW06"),
     ] {
         let (a, b) = UnixStream::pair().unwrap();
         let opened = Arc::new(AtomicBool::new(false));
@@ -2452,7 +2553,7 @@ fn wire_version_mismatch_is_refused_in_both_directions_before_card_open() {
     // Also cover the parent's READY check if a mismatched peer ever replies READY with an old version.
     let err = check_wire_version(new_profile, old_profile.version).unwrap_err();
     assert!(
-        err.contains("incompatible") && err.contains("G4DRAW05") && err.contains("G4DRAW06"),
+        err.contains("incompatible") && err.contains("G4DRAW06") && err.contains("G4DRAW07"),
         "READY version check mismatch text unclear: {err}"
     );
     assert!(check_wire_version(new_profile, new_profile.version).is_ok());

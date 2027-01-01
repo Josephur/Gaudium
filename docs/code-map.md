@@ -1286,6 +1286,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 - `capture.rs`: The rows a calibrating load keeps for its model's probes
 - `decode_capture.rs`: Capture the committed BF16 rows that a Direct model already retains until its next decode
+- `host_rows.rs`: Shared host-side reader for committed BF16 hidden rows retained in HBM until step drain
 - `lanes.rs`: Context radar, mind reader and observatory for a load with several lanes
 - `link.rs`: What crosses a Direct worker's private socket for the taps: the features its parent selected for the model, and the readouts it sends back
 - `observer.rs`: A single read-only ARC follows retained Direct target rows

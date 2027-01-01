@@ -121,7 +121,11 @@ export function SteerMap({ info, st, view, themeKey }) {
   const tipText = () => {
     if (!tip) return ' ';
     const i = w.from + tip.col, c = cell(st, info, i, tip.row);
-    if (!c) return `token ${fmtInt(i + 1 + ((st && st.dropped) || 0))}: no reading`;
+    if (!c) {
+      const layer = info.layers[tip.row];
+      if (st && st.dot[i] && layer) return `token ${fmtInt(i + 1 + (st.dropped || 0))} · L${layer.layer}: not read`;
+      return `token ${fmtInt(i + 1 + ((st && st.dropped) || 0))}: no reading`;
+    }
     const lab = tokenLabel(st.tokens[i]).text;
     const head = `token ${fmtInt(i + 1 + (st.dropped || 0))}${lab ? ` “${lab}”` : ''} · L${c.layer}: h·r ${num2(c.pre)}`;
     if (!c.projected) return `${head}, as measured (the projection runs at L${info.layers[info.trigger].layer})`;

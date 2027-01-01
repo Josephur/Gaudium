@@ -405,10 +405,21 @@ pub fn radar_heat(scores: &[i32]) -> Vec<u8> {
         .collect()
 }
 
-fn rows_json(rows: &[Vec<f32>]) -> String {
+fn rows_json(rows: &[Vec<Option<f32>>]) -> String {
     let rows: Vec<String> = rows
         .iter()
-        .map(|r| format!("[{}]", r.iter().map(|x| format!("{:.3}", if x.is_finite() { *x } else { 0.0 })).collect::<Vec<_>>().join(",")))
+        .map(|r| {
+            format!(
+                "[{}]",
+                r.iter()
+                    .map(|x| match x {
+                        Some(v) => format!("{:.3}", if v.is_finite() { *v } else { 0.0 }),
+                        None => "null".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        })
         .collect();
     format!("[{}]", rows.join(","))
 }
@@ -692,8 +703,8 @@ mod tests {
                 step,
                 base: 0,
                 gen_from: from,
-                dot: vec![vec![1.5, -0.25], vec![f32::NAN, 12.0]],
-                norm: vec![vec![40.0, 41.0], vec![42.0, 43.5]],
+                dot: vec![vec![Some(1.5), Some(-0.25)], vec![Some(f32::NAN), Some(12.0)]],
+                norm: vec![vec![Some(40.0), Some(41.0)], vec![Some(42.0), Some(43.5)]],
                 alpha_in: 0.0,
                 alpha: vec![0.5, 1.0],
                 armed: true,
@@ -742,8 +753,8 @@ mod tests {
                 step: 0,
                 base: 0,
                 gen_from: 0,
-                dot: vec![vec![72.1]],
-                norm: vec![vec![140.0]],
+                dot: vec![vec![None, Some(72.1), Some(0.0)]],
+                norm: vec![vec![None, Some(140.0), Some(10.0)]],
                 alpha_in: 0.0,
                 alpha: vec![1.0],
                 armed: true,
@@ -767,6 +778,11 @@ mod tests {
         // a dose of 0 that ran is said (it is not "no dose applied"), and a step frame carries no "prompt"
         assert_eq!(frames[1].get("applied").and_then(JsonValue::as_f64), Some(0.0));
         assert!(frames[1].get("prompt").is_none());
+        // an unread layer serializes as JSON null, distinct from a real 0.0 measurement
+        let dot0 = frames[0].get("dot").and_then(JsonValue::as_array).unwrap()[0].as_array().unwrap();
+        assert_eq!((matches!(dot0[0], JsonValue::Null), dot0[1].as_f64(), dot0[2].as_f64()), (true, Some(72.1), Some(0.0)));
+        let norm0 = frames[0].get("norm").and_then(JsonValue::as_array).unwrap()[0].as_array().unwrap();
+        assert_eq!((matches!(norm0[0], JsonValue::Null), norm0[1].as_f64(), norm0[2].as_f64()), (true, Some(140.0), Some(10.0)));
         // which of the patch's prompt readings the prompt's row was read with
         let r = frames[0].get("reading").unwrap();
         assert_eq!((r.get("i").and_then(JsonValue::as_f64), r.get("x").and_then(JsonValue::as_f64)), (Some(1.0), Some(52.5)));

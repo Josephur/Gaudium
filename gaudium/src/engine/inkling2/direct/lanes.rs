@@ -704,7 +704,7 @@ impl LaneServer for Server {
         self.engine.check_steer_fault().map_err(|e| e.to_string())
     }
 
-    fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())?;
         let Some(st) = &mut self.engine.steer else {
             return Ok(());
@@ -720,7 +720,7 @@ impl LaneServer for Server {
         st.set_next_start(lane, SteerStart::Auto { reading, verdict_row })
     }
 
-    fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())?;
         let Some(st) = &mut self.engine.steer else {
             return Ok(());

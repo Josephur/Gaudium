@@ -175,7 +175,7 @@ pub(super) fn serve_on_link(
             profile.short_name
         ));
     }
-    let mut pending_steer: Option<(usize, super::super::direct_steer::SteerStart)> = None;
+    let mut pending_steer: Option<(usize, super::super::direct_steer::SteerStart, u8)> = None;
     let mut ahead = None;
     loop {
         link.stay_awake(false);
@@ -198,8 +198,14 @@ pub(super) fn serve_on_link(
             Ok(STEER_DOSE) => {
                 // Hold until serve_one runs clear_all(), so a single-request GENERATE /
                 // HOST_GENERATE on a multi-lane worker does not wipe the pending dose.
-                let (Ok(lane), Ok(dose)) = (link.recv_u64(), link.recv_f32()) else { return Ok(Left::Whole) };
-                pending_steer = Some((lane as usize, super::super::direct_steer::SteerStart::Fixed(dose)));
+                let (Ok(lane), Ok(dose), Ok(mode)) = (
+                    link.recv_u64(),
+                    link.recv_f32(),
+                    link.code().and_then(super::super::direct_steer::decode_wire_mode),
+                ) else {
+                    return Ok(Left::Whole);
+                };
+                pending_steer = Some((lane as usize, super::super::direct_steer::SteerStart::Fixed(dose), mode));
                 Ok(())
             }
             Ok(STEER_AUTO) => {
@@ -209,7 +215,11 @@ pub(super) fn serve_on_link(
                 else {
                     return Ok(Left::Whole);
                 };
-                pending_steer = Some((lane as usize, super::super::direct_steer::SteerStart::Auto { reading, verdict_row }));
+                pending_steer = Some((
+                    lane as usize,
+                    super::super::direct_steer::SteerStart::Auto { reading, verdict_row },
+                    super::super::direct_steer::WIRE_MODE_AUTO_UNARMED,
+                ));
                 Ok(())
             }
             Ok(code @ (GENERATE | HOST_GENERATE)) => serve_one(link, srv, code == HOST_GENERATE, pending_steer.take(), ahead.take()),
@@ -253,7 +263,11 @@ pub(super) fn serve_session(
             STEER_DOSE => {
                 let lane = link.recv_u64().map_err(Failed::link)? as usize;
                 let dose = link.recv_f32().map_err(Failed::link)?;
-                srv.set_steer_dose_next(lane, dose)?;
+                let mode = link
+                    .code()
+                    .and_then(super::super::direct_steer::decode_wire_mode)
+                    .map_err(Failed::link)?;
+                srv.set_steer_dose_next(lane, dose, mode)?;
             }
             STEER_AUTO => {
                 let lane = link.recv_u64().map_err(Failed::link)? as usize;
@@ -265,7 +279,11 @@ pub(super) fn serve_session(
             STEER_DOSE_LIVE => {
                 let lane = link.recv_u64().map_err(Failed::link)? as usize;
                 let dose = link.recv_f32().map_err(Failed::link)?;
-                srv.set_steer_dose_live(lane, dose)?;
+                let mode = link
+                    .code()
+                    .and_then(super::super::direct_steer::decode_wire_mode)
+                    .map_err(Failed::link)?;
+                srv.set_steer_dose_live(lane, dose, mode)?;
             }
             code @ (LANE_STEP | HOST_STEP) => {
                 let (mut mask, mut lists) = (0, 0);
@@ -355,14 +373,19 @@ pub(super) fn serve_session(
 /// stops the request.
 // TODO(proof #1217): every STEPPED frame is answered once and every answer is read
 // before the next request, so no answer is ever taken for a pick or a command.
-pub(super) fn answers(link: &mut Link, owed: &mut u32, keep: u32, live_dose: &mut Option<f32>) -> Result<bool, Failed> {
+pub(super) fn answers(link: &mut Link, owed: &mut u32, keep: u32, live_dose: &mut Option<(f32, u8)>) -> Result<bool, Failed> {
     let mut stop = false;
     while *owed > keep {
         match link.code().map_err(Failed::link)? {
             GO => {}
             STOP => stop = true,
             GO_DOSE => {
-                *live_dose = Some(link.recv_f32().map_err(Failed::link)?);
+                let dose = link.recv_f32().map_err(Failed::link)?;
+                let mode = link
+                    .code()
+                    .and_then(super::super::direct_steer::decode_wire_mode)
+                    .map_err(Failed::link)?;
+                *live_dose = Some((dose, mode));
             }
             _ => return Err("unexpected answer to a Direct step".into()),
         }
@@ -378,7 +401,7 @@ pub(super) fn serve_one(
     link: &mut Link,
     srv: &mut dyn LaneServer,
     host: bool,
-    pending_steer: Option<(usize, super::super::direct_steer::SteerStart)>,
+    pending_steer: Option<(usize, super::super::direct_steer::SteerStart, u8)>,
     ahead_in: Option<usize>,
 ) -> Result<(), Failed> {
     link.stay_awake(true);
@@ -389,9 +412,9 @@ pub(super) fn serve_one(
     let (started, mut begun, mut read) = (Instant::now(), false, None);
     srv.clear_all();
     srv.check_healthy()?;
-    if let Some((lane, start)) = pending_steer {
+    if let Some((lane, start, mode)) = pending_steer {
         match start {
-            super::super::direct_steer::SteerStart::Fixed(dose) => srv.set_steer_dose_next(lane, dose)?,
+            super::super::direct_steer::SteerStart::Fixed(dose) => srv.set_steer_dose_next(lane, dose, mode)?,
             super::super::direct_steer::SteerStart::Auto { reading, verdict_row } => {
                 srv.set_steer_auto_next(lane, reading, verdict_row)?;
             }
@@ -402,8 +425,8 @@ pub(super) fn serve_one(
     let mut live_dose = None;
     loop {
         stop |= answers(link, &mut owed, ahead, &mut live_dose)?;
-        if let Some(d) = live_dose.take() {
-            srv.set_steer_dose_live(0, d)?;
+        if let Some((d, m)) = live_dose.take() {
+            srv.set_steer_dose_live(0, d, m)?;
         }
         let step = srv.step_lanes(
             std::mem::take(&mut admits),
