@@ -4562,12 +4562,141 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    fn wait_for_pid_record(path: &Path, timeout: std::time::Duration) -> Result<i32, String> {
+        let deadline = Instant::now() + timeout;
+        let mut last_seen = None;
+        loop {
+            if let Ok(raw) = fs::read_to_string(path) {
+                if raw.ends_with('\n') {
+                    if let Ok(pid) = raw.trim().parse::<i32>() {
+                        if pid > 0 {
+                            return Ok(pid);
+                        }
+                    }
+                }
+                last_seen = Some(raw);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for complete PID record in {} (last_seen={last_seen:?})",
+                    path.display()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    struct CoordinatedTestGuard {
+        dir: PathBuf,
+        stop_file: PathBuf,
+        stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        coord: Option<std::thread::JoinHandle<Result<WorkerWait, String>>>,
+    }
+
+    impl CoordinatedTestGuard {
+        fn spawn(mut cmd: gaudium_base::process::Command, dir: PathBuf) -> Self {
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            };
+            let stop_file = dir.join("STOP");
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_check = Arc::clone(&stop_flag);
+            let stop_path = stop_file.clone();
+            let _ = &mut cmd;
+            let coord = std::thread::spawn(move || {
+                run_coordinated_worker(cmd, &stop_path, move || stop_check.load(Ordering::Acquire))
+            });
+            Self {
+                dir,
+                stop_file,
+                stop_flag,
+                coord: Some(coord),
+            }
+        }
+
+        fn stop_and_join(&mut self) -> Result<WorkerWait, String> {
+            self.stop_flag.store(true, std::sync::atomic::Ordering::Release);
+            self.coord
+                .take()
+                .expect("coordinator handle already joined")
+                .join()
+                .map_err(|_| "coordinator thread panicked".to_string())?
+        }
+    }
+
+    impl Drop for CoordinatedTestGuard {
+        fn drop(&mut self) {
+            self.stop_flag.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(coord) = self.coord.take() {
+                let _ = fs::write(&self.stop_file, b"");
+                let _ = coord.join();
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn pid_record_wait_ignores_empty_or_partial_writes_and_guard_reaps_on_drop() {
+        use std::time::Duration;
+
+        let dir = session().root;
+        let pid_file = dir.join("partial.pid");
+        fs::write(&pid_file, b"").unwrap();
+        assert!(
+            wait_for_pid_record(&pid_file, Duration::from_millis(20)).is_err(),
+            "empty file must not parse or succeed"
+        );
+        let writer_path = pid_file.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            fs::write(&writer_path, b"4242").unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+            fs::write(&writer_path, b"4242\n").unwrap();
+        });
+        assert_eq!(
+            wait_for_pid_record(&pid_file, Duration::from_secs(2)).unwrap(),
+            4242
+        );
+        writer.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        // Dropping CoordinatedTestGuard without calling stop_and_join (simulating an early failure)
+        // must still signal STOP, drain and reap the child, and remove the session root.
+        let guard_dir = session().root;
+        let guard_ready = guard_dir.join("ready.pid");
+        let guard_stop = guard_dir.join("STOP");
+        let guard_drained = guard_dir.join("drained");
+        let mut cmd = gaudium_base::process::Command::new("/bin/bash");
+        cmd.arg("-c")
+            .arg(
+                r#"set -eu
+got_term=0
+trap 'got_term=1' TERM
+printf '%s\n' "$$" > "$1.tmp"
+mv -f "$1.tmp" "$1"
+while (( ! got_term )); do sleep 0.01; done
+test -f "$2"
+printf 'ok\n' > "$3.tmp"
+mv -f "$3.tmp" "$3"
+exit 0"#,
+            )
+            .arg("_")
+            .arg(&guard_ready)
+            .arg(&guard_stop)
+            .arg(&guard_drained);
+        let guard = CoordinatedTestGuard::spawn(cmd, guard_dir.clone());
+        let child_pid = wait_for_pid_record(&guard_ready, Duration::from_secs(5)).unwrap();
+        drop(guard);
+        assert!(
+            !Path::new(&format!("/proc/{child_pid}")).exists(),
+            "drop guard must drain and reap child {child_pid}"
+        );
+        assert!(!guard_dir.exists(), "drop guard must remove temporary dir");
+    }
+
     #[test]
     fn coordinator_forwards_parent_term_drains_and_reaps_child() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
         use std::time::Duration;
 
         let dir = session().root;
@@ -4575,39 +4704,31 @@ mod tests {
         let ready_file = dir.join("ready.pid");
         let drained_file = dir.join("drained");
         let mut cmd = gaudium_base::process::Command::new("/bin/bash");
-        cmd.arg("-c").arg(
-            r#"set -eu
+        cmd.arg("-c")
+            .arg(
+                r#"set -eu
 got_term=0
 trap 'got_term=1' TERM
-printf '%s\n' "$$" > "$1"
+printf '%s\n' "$$" > "$1.tmp"
+mv -f "$1.tmp" "$1"
 while (( ! got_term )); do sleep 0.02; done
 test -f "$2"
 sleep 0.06
-printf 'ok\n' > "$3"
+printf 'ok\n' > "$3.tmp"
+mv -f "$3.tmp" "$3"
 exit 0"#,
-        )
-        .arg("_")
-        .arg(&ready_file)
-        .arg(&stop_file)
-        .arg(&drained_file);
+            )
+            .arg("_")
+            .arg(&ready_file)
+            .arg(&stop_file)
+            .arg(&drained_file);
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_check = Arc::clone(&stop_flag);
-        let stop_path = stop_file.clone();
-        let coord = std::thread::spawn(move || {
-            run_coordinated_worker(cmd, &stop_path, move || stop_check.load(Ordering::Relaxed))
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !ready_file.is_file() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(ready_file.is_file(), "child did not reach ready state");
-        let child_pid: i32 = fs::read_to_string(&ready_file).unwrap().trim().parse().unwrap();
+        let mut ready_guard = CoordinatedTestGuard::spawn(cmd, dir.clone());
+        let child_pid = wait_for_pid_record(&ready_file, Duration::from_secs(5))
+            .expect("child did not publish a complete ready PID");
 
         let t0 = Instant::now();
-        stop_flag.store(true, Ordering::Relaxed);
-        let wait = coord.join().unwrap().unwrap();
+        let wait = ready_guard.stop_and_join().unwrap();
         assert!(
             t0.elapsed() < Duration::from_secs(3),
             "coordinator took too long after stop: {:?}",
@@ -4628,6 +4749,12 @@ exit 0"#,
             "child {child_pid} must be reaped before coordinator returns"
         );
 
+        // Pre-spawn stop skips launching any worker at all (STOP exists in `dir`).
+        let skipped_cmd = gaudium_base::process::Command::new("/bin/false");
+        let skipped = run_coordinated_worker(skipped_cmd, &stop_file, || true).unwrap();
+        assert!(matches!(skipped, WorkerWait::SkippedStop));
+        drop(ready_guard);
+
         // Parent stop during startup (BEFORE child installs its SIGTERM handler):
         // stop_child must wait until the child catches SIGTERM rather than killing it abruptly,
         // while STOP is written immediately and the child exits cleanly after installing its handler.
@@ -4640,40 +4767,27 @@ exit 0"#,
             .arg("-c")
             .arg(
                 r#"set -eu
-printf '%s\n' "$$" > "$1"
-sleep 0.12
+printf '%s\n' "$$" > "$1.tmp"
+mv -f "$1.tmp" "$1"
+while [[ ! -f "$2" ]]; do sleep 0.01; done
+sleep 0.06
 got_term=0
 trap 'got_term=1' TERM
 while (( ! got_term )); do sleep 0.02; done
 test -f "$2"
-printf 'ok\n' > "$3"
+printf 'ok\n' > "$3.tmp"
+mv -f "$3.tmp" "$3"
 exit 0"#,
             )
             .arg("_")
             .arg(&startup_started)
             .arg(&startup_stop)
             .arg(&startup_drained);
-        let startup_flag = Arc::new(AtomicBool::new(false));
-        let startup_check = Arc::clone(&startup_flag);
-        let startup_stop_c = startup_stop.clone();
-        let startup_coord = std::thread::spawn(move || {
-            run_coordinated_worker(startup_cmd, &startup_stop_c, move || {
-                startup_check.load(Ordering::Relaxed)
-            })
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !startup_started.is_file() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(startup_started.is_file(), "startup child never started");
-        let startup_pid: i32 = fs::read_to_string(&startup_started)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        // Flip stop flag immediately during startup, before the child installs its TERM trap.
-        startup_flag.store(true, Ordering::Relaxed);
-        let startup_wait = startup_coord.join().unwrap().unwrap();
+        let mut startup_guard = CoordinatedTestGuard::spawn(startup_cmd, startup_dir);
+        let startup_pid = wait_for_pid_record(&startup_started, Duration::from_secs(5))
+            .expect("startup child did not publish a complete started PID");
+        // Flip stop flag immediately during startup, guaranteed before the child installs its TERM trap.
+        let startup_wait = startup_guard.stop_and_join().unwrap();
         match startup_wait {
             WorkerWait::Exited(st) => assert!(
                 st.success(),
@@ -4684,13 +4798,6 @@ exit 0"#,
         assert!(startup_stop.is_file());
         assert!(startup_drained.is_file());
         assert!(!Path::new(&format!("/proc/{startup_pid}")).exists());
-        fs::remove_dir_all(&startup_dir).unwrap();
-
-        // Pre-spawn stop skips launching any worker at all.
-        let skipped_cmd = gaudium_base::process::Command::new("/bin/false");
-        let skipped = run_coordinated_worker(skipped_cmd, &stop_file, || true).unwrap();
-        assert!(matches!(skipped, WorkerWait::SkippedStop));
-
-        fs::remove_dir_all(&dir).unwrap();
+        drop(startup_guard);
     }
 }

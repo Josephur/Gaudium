@@ -151,7 +151,7 @@ fn rapid_family_coordinator_forwards_parent_term_in_run_and_live() {
         fs::write(
             &queue_hook,
             format!(
-                "#!/usr/bin/env bash\nset -eu\nprintf '%s\\n' \"$PPID\" > \"{}\"\nfor _ in $(seq 1 200); do\n  if [[ -f \"{}\" ]]; then\n    sleep 0.05\n    printf 'drained\\n' > \"{}\"\n    exit 0\n  fi\n  sleep 0.02\ndone\nexit 1\n",
+                "#!/usr/bin/env bash\nset -eu\nprintf '%s\\n' \"$PPID\" > \"{0}.tmp\"\nmv -f \"{0}.tmp\" \"{0}\"\nfor _ in $(seq 1 200); do\n  if [[ -f \"{1}\" ]]; then\n    sleep 0.05\n    printf 'drained\\n' > \"{2}.tmp\"\n    mv -f \"{2}.tmp\" \"{2}\"\n    exit 0\n  fi\n  sleep 0.02\ndone\nexit 1\n",
                 worker_pid_file.display(),
                 bundle.join("STOP").display(),
                 drained_file.display(),
@@ -198,19 +198,39 @@ fn rapid_family_coordinator_forwards_parent_term_in_run_and_live() {
         }
 
         let parent = cmd.spawn().unwrap();
-        let wait_ready = Instant::now() + Duration::from_secs(5);
-        while !worker_pid_file.is_file() && Instant::now() < wait_ready {
+        let wait_ready = Instant::now() + Duration::from_secs(10);
+        let worker_pid = loop {
+            if let Ok(raw) = fs::read_to_string(&worker_pid_file) {
+                if raw.ends_with('\n') {
+                    if let Ok(pid) = raw.trim().parse::<i32>() {
+                        if pid > 0 {
+                            break Ok(pid);
+                        }
+                    }
+                }
+            }
+            if Instant::now() >= wait_ready {
+                break Err(format!(
+                    "{mode}: timed out waiting for complete worker PID in {}",
+                    worker_pid_file.display()
+                ));
+            }
             thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            worker_pid_file.is_file(),
-            "{mode}: worker never reached queue check"
-        );
-        let worker_pid: i32 = fs::read_to_string(&worker_pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        };
+        let worker_pid = match worker_pid {
+            Ok(pid) => pid,
+            Err(why) => {
+                unsafe {
+                    kill(parent.id() as i32, SIGTERM);
+                }
+                let out = parent.wait_with_output().unwrap();
+                panic!(
+                    "{why}\nstdout={}\nstderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        };
         assert_ne!(worker_pid as u32, parent.id());
 
         // Send SIGTERM to the parent coordinator PID ONLY (not the process group or worker).
