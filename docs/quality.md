@@ -185,8 +185,9 @@ tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary
     --long-rows 8000 --rows-tokens 640 --rows-window 80 --out <new dir> -- --cards <pci,pci,pci,pci>
 ```
 
-`hybrid-repeat` has to show a KL of 0 and no differing token. If it does not, no comparison with `hybrid`
-counts. This size (2,560 tokens, 2.5 GiB for two files of rows) shows that the path works. It qualifies nothing: for
+For `--long-rows`, put `hybrid-repeat` directly after `hybrid` at the start of the list. When selected,
+the repeat must match every stored BF16 logit. A mismatch stops the run before another variant loads.
+The JSON field `repeat_exact` records this check. This size (2,560 tokens, 2.5 GiB for two files of rows) shows that the path works. It qualifies nothing: for
 that, use the default `--rows-tokens` and the lengths up to the model's limit.
 
 - **Schedule.** The engine may order a hybrid and an FP8 load differently. That changes time, not

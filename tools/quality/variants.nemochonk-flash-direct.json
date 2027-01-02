@@ -6,8 +6,8 @@
  "final_marker": "[/THINK]",
  "variants": [
   {"name": "hybrid", "args": ["--precision", "hybrid-moe-fp8", "--kv-cache", "bf16"]},
+  {"name": "hybrid-repeat", "full": true, "repeat_of": "hybrid", "args": ["--precision", "hybrid-moe-fp8", "--kv-cache", "bf16"]},
   {"name": "fp8-all", "args": ["--precision", "fp8", "--attention", "fp8", "--latent", "fp8", "--kv-cache", "bf16"]},
-  {"name": "hybrid-repeat", "full": true, "args": ["--precision", "hybrid-moe-fp8", "--kv-cache", "bf16"]},
   {"name": "head", "full": true, "args": ["--precision", "hybrid-moe-fp8", "--lm-head", "fp8", "--kv-cache", "bf16"]},
   {"name": "dense", "full": true, "args": ["--precision", "hybrid-moe-fp8", "--dense", "fp8", "--kv-cache", "bf16"]},
   {"name": "recurrent", "full": true, "args": ["--precision", "hybrid-moe-fp8", "--recurrent", "fp8", "--kv-cache", "bf16"]},

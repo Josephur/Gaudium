@@ -545,6 +545,52 @@ class LongRowsTest(FakeEngine):
         finally:
             quality.Suite.run = run
 
+    def test_a_repeat_stops_on_one_changed_logit_even_when_the_best_token_stays_the_same(self):
+        path = self.config()
+        cfg = load_json(path)
+        cfg["variants"][1]["repeat_of"] = "bf16"
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        for bad in ("again", "fp8,again", "bf16,fp8,again", "bf16,again,again"):
+            with self.assertRaisesRegex(SystemExit, "immediately after|distinct"):
+                self.long_rows("--config", path, "--variants", bad)
+        run = quality.Suite.run
+        def change(suite, cmd, name):
+            result = run(suite, cmd, name)
+            if name == "again-rows":
+                with open(os.path.join(suite.a.out, "again.rows"), "r+b") as f:
+                    byte = f.read(1)
+                    f.seek(0)
+                    f.write(bytes([byte[0] ^ 1]))
+            return result
+        quality.Suite.run = change
+        try:
+            rc, out = self.long_rows("--config", path)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("stored logits differ", out)
+            self.assertNotIn("== fp8", out)
+            self.assertFalse(load_json(os.path.join(self.tmp, "out", "long-rows.json"))["repeat_exact"])
+        finally:
+            quality.Suite.run = run
+
+    def test_partial_rows_are_removed_before_the_next_load_and_width_cannot_change(self):
+        run, path = quality.Suite.run, self.config()
+        def partial(suite, cmd, name):
+            self.assertFalse(os.path.exists(os.path.join(suite.a.out, "again.rows")))
+            result = run(suite, cmd, name)
+            if name in ("again-rows", "fp8-rows"):
+                with open(cmd[cmd.index("--score-rows") + 1], "ab") as f:
+                    f.write(b"x" if name == "again-rows" else bytes(3840 * 2))
+            return result
+        quality.Suite.run = partial
+        try:
+            rc, out = self.long_rows("--config", path)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("FAIL again: exit 0", out)
+            self.assertIn("1001 logits per row against 1000", out)
+        finally:
+            quality.Suite.run = run
+
     def test_a_kl_bar_is_held_with_its_bound(self):
         rc, out = self.long_rows("--config", self.config(ppl_ratio_max=1.01, kl_mean_max=0.01), "--variants", "bf16,again")
         self.assertEqual(rc, 0, out)
@@ -710,6 +756,7 @@ class TekkenTest(FakeEngine):
         rc, out = self.run_suite("--long-rows", "2000", *ask)
         self.assertEqual(rc, 0, out)
         self.assertIn("pass: hybrid-repeat, all: delta NLL +0.0000", out)
+        self.assertTrue(load_json(os.path.join(self.tmp, "out", "long-rows.json"))["repeat_exact"])
         self.assertEqual(out.count("--max-ctx 4000"), 2)        # no multiple of 4,096 over the model's limit
         ids, settings = self.saved("rows-prose-1000-0.prefix.ids"), self.ids('{"reasoning_effort": "low"}')
         head = [1, 36] + settings + [37, 3] + self.ids(quality.ROWS_ASK)

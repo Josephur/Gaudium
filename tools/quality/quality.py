@@ -52,6 +52,7 @@ This opens the card: run it under the card lock of your site, with nothing else 
 
 import argparse
 import datetime
+import filecmp
 import hashlib
 import json
 import math
@@ -903,6 +904,11 @@ def run_long_rows(a, cfg, variants):
     head, tail = rows_frame(a, suite.model_dir)
     pairs = [tuple(p.split(":")) for p in a.rows_pairs.split(",")] if a.rows_pairs else []
     names = [v["name"] for v in variants]
+    if len(set(names)) != len(names):
+        raise SystemExit("quality: --long-rows needs distinct variant names for its row files")
+    for i, v in enumerate(variants):
+        if "repeat_of" in v and (i != 1 or v["repeat_of"] != names[0]):
+            raise SystemExit(f"quality: put {v['name']} immediately after its reference {v['repeat_of']} at the start of --variants")
     if any(len(p) != 2 or not set(p) <= set(names) for p in pairs):
         raise SystemExit(f"quality: --rows-pairs takes <variant>:<variant> of {names}")
     parts = []
@@ -979,10 +985,23 @@ def run_long_rows(a, cfg, variants):
             if rc != 0 or not size or size % (len(forced) * 2):
                 print(f"FAIL {v['name']}: exit {rc}, {size} bytes of rows for {len(forced)} tokens")
                 failed.add(v["name"])
-                if v is variants[0]:
+                if v is variants[0] or "repeat_of" in v:
                     return 1
+                if v["name"] not in stay and os.path.exists(path[v["name"]]):
+                    os.remove(path[v["name"]])
                 continue
-            wide = size // (len(forced) * 2)
+            width = size // (len(forced) * 2)
+            if v is not variants[0] and width != wide:
+                print(f"FAIL {v['name']}: {width} logits per row against {wide} in the reference")
+                return 1
+            wide = width
+            if "repeat_of" in v:
+                # Stream the two files. A single changed logit can disappear in rounded averages.
+                same = filecmp.cmp(path[names[0]], path[v["name"]], shallow=False)
+                out["repeat_exact"] = same
+                if not same:
+                    print(f"FAIL {v['name']}: stored logits differ from {names[0]}, stopping before comparisons")
+                    return 1
             if wide < (tc.get("unpadded_vocab_size") or vocab):
                 print(f"FAIL {v['name']}: rows of {wide} logits, the vocabulary has {vocab}: no KL can be taken from a part of it")
                 failed.add(v["name"])
@@ -1008,6 +1027,8 @@ def run_long_rows(a, cfg, variants):
                     verdict, why = rows_bounded(s, bar, kl_bar) if kl_bar else (rows_verdict(s, bar), f"perplexity ratio {s['ppl_ratio']:.4f} (bar {bar})")
                     bad |= verdict != "pass"
                     print(f"{verdict}: {v['name']}, {part}: {why}")
+                if "repeat_of" in v and (bad or failed):
+                    return 1
                 if v["name"] not in stay:
                     os.remove(path[v["name"]])
         for one, other in pairs:
