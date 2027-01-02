@@ -127,7 +127,7 @@ impl DirectStageBackend {
                 && !has_soft_override
                 && unified_rows_ok
                 && self.tap_writer.is_none()
-                && ((expert_class == ExpertClass::Writing && self.arena.step_readers.is_some())
+                && ((expert_class == ExpertClass::Writing && rows <= self.arena.reader_rows && self.arena.step_readers.is_some())
                     || !self.observations.as_ref().is_some_and(|o| o.active(lane))),
         )
     }
@@ -154,6 +154,11 @@ impl DirectStageBackend {
         }
         if rows == 0 {
             return Ok(LaneRowsOutput::default());
+        }
+        if expert_class == ExpertClass::Writing && self.arena.step_readers.is_some() {
+            if let Some(obs) = &self.observations {
+                obs.check_proposal(lane, start_pos)?;
+            }
         }
         if mtp_prime_tokens.len() > rows as usize {
             return Err(format!(

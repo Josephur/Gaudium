@@ -10,6 +10,7 @@ extern "C" {
     fn gr_radar_first_row(c: u64, per: u64, tokens: u64) -> Num;
     fn gr_radar_head_off(chunk: u64, head: u64, heads: u64, bytes: u64) -> Num;
     fn gr_radar_lane_place(lane: u64, per: u64, c: u64) -> Num;
+    fn gr_radar_plane_extent(planes: u64, stride: u64, tail: u64, free: u64) -> Num;
     fn gr_radar_key_word(held: u64, held_bytes: u64, at: u64, bytes: u64) -> Num;
     fn gr_radar_takes_attention(ordered: bool, known: bool, kv: u64, width: u64, per_kv: u64, most_kv: u64, most_row: u64, most_per_kv: u64) -> bool;
     fn gr_radar_takes_hidden(bf16: bool, file_hidden: u64, file_layer: u64, hidden: u64, layers: u64, stride: u64, most: u64) -> u8;
@@ -81,4 +82,10 @@ pub fn takes_attention(ordered: bool, known: bool, kv: u64, width: u64, per_kv: 
 #[inline]
 pub fn takes_hidden(bf16: bool, file_hidden: u64, file_layer: u64, hidden: u64, layers: u64, stride: u64, most: u64) -> Option<bool> {
     yes_no(unsafe { gr_radar_takes_hidden(bf16, file_hidden, file_layer, hidden, layers, stride, most) })
+}
+
+/// As `rd_plane_extent`.
+#[inline]
+pub fn plane_extent(planes: u64, stride: u64, tail: u64, free: u64) -> Option<u64> {
+    unsafe { gr_radar_plane_extent(planes, stride, tail, free) }.get()
 }

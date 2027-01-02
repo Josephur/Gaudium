@@ -70,3 +70,15 @@ fn chunks_rows_and_ranges_are_the_same() {
     }
     seen.each_at_least(200);
 }
+
+#[test]
+fn retained_planes_fit_in_the_same_bytes() {
+    let mut d = Dice(0xf132f07a);
+    for _ in 0..20_000 {
+        let (n, stride, tail) = (num(&mut d), num(&mut d), num(&mut d));
+        let end = n.saturating_mul(stride).saturating_add(tail);
+        for free in [0, end.saturating_sub(1), end, end.saturating_add(1), u64::MAX] {
+            alike(|| v::rd_plane_extent(n, stride, tail, free), || radar::plane_extent(n, stride, tail, free));
+        }
+    }
+}

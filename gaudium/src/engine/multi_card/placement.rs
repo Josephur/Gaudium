@@ -292,6 +292,7 @@ fn eval_stage(
     rank: usize,
     block_start: usize,
     block_end: usize,
+    workspace: Option<BlockWorkspace>,
 ) -> Result<CardStagePlan, String> {
     let world_size = req.cards.len();
     let card = &req.cards[rank];
@@ -357,6 +358,17 @@ fn eval_stage(
         add_boundary(&req.drafter)?;
     }
 
+    if let Some(w) = workspace {
+        // Writing keeps the residuals and optional query until the end of
+        // the step. Peers keep their local layers even without a reader core.
+        let kept = w.step_bytes(req, block_start..block_end, has_final_head)?;
+        if kept != 0 {
+            step_scratch = page_align(add(step_scratch.max(16 << 20), kept)?)?;
+            if req.lanes == 1 {
+                scratch_bytes = scratch_bytes.max(step_scratch);
+            }
+        }
+    }
     let kv_cache_bytes = mul(kv_per_lane, req.lanes as u64)?;
     let lane_state = mul(state_per_lane, req.lanes as u64)?;
     let prefix_state = mul(prefix_per_slot, req.prefix_slots as u64)?;
@@ -423,11 +435,27 @@ pub fn plan_placement(req: &PlacementRequest) -> Result<PlacementPlan, String> {
     plan_placement_in(req, None, None)
 }
 
-/// Session memory needed on the stage containing one particular block.
-#[derive(Clone, Copy, Debug)]
+/// The owner keeps a mirror and reader buffers. Every stage may also
+/// have local outputs that must survive the last block of a writing step.
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct BlockWorkspace {
     pub block: usize,
     pub bytes: u64,
+    pub keep_all: bool,
+    pub keep_one: Option<usize>,
+    pub owner_row_bytes: u64,
+}
+
+impl BlockWorkspace {
+    fn step_bytes(self, req: &PlacementRequest, blocks: std::ops::Range<usize>, last: bool) -> Result<u64, String> {
+        let rows = req.max_step_rows;
+        // The last output on a transmitting stage already lives in the border buffer.
+        let local = blocks.start..blocks.end.saturating_sub(usize::from(!last));
+        let planes = if self.keep_all { local.len() } else { usize::from(self.keep_one.is_some_and(|i| local.contains(&i))) };
+        let tail = if blocks.contains(&self.block) { mul(u64::from(rows), self.owner_row_bytes)? } else { 0 };
+        crate::decisions::rd_plane_extent(planes as u64, req.residual.bytes_for_rows(rows)?, tail, u64::MAX)
+            .ok_or_else(|| "step reader extent overflow".into())
+    }
 }
 
 /// [`plan_placement`] with session memory beside one block, and with a wish of the caller's own: a
@@ -439,11 +467,13 @@ pub(crate) fn plan_placement_in(
     workspace: Option<BlockWorkspace>,
     score: Option<&dyn Fn(&CardStagePlan) -> u64>,
 ) -> Result<PlacementPlan, String> {
-    if workspace.is_some_and(|w| w.block >= req.blocks.len() || w.bytes == 0) {
+    if workspace.is_some_and(|w| {
+        w.block >= req.blocks.len() || w.bytes == 0 || w.keep_one.is_some_and(|i| i >= req.blocks.len())
+    }) {
         return Err("invalid block workspace".into());
     }
     let evaluate = |rank, start, end| -> Result<CardStagePlan, String> {
-        let mut s = eval_stage(req, rank, start, end)?;
+        let mut s = eval_stage(req, rank, start, end, workspace)?;
         if let Some(w) = workspace.filter(|w| (start..end).contains(&w.block)) {
             s.session_reserve_bytes = add(s.session_reserve_bytes, w.bytes)?;
             s.total_hbm_bytes = add(s.total_hbm_bytes, w.bytes)?;
@@ -721,7 +751,7 @@ pub(crate) fn plan_weight_upgrades(
         bytes.weights = add(bytes.weights, item.extra_bytes)?;
         bytes.host_upload_scratch = before.host_upload_scratch.max(item.host_staging);
 
-        let next = eval_stage(&trial, rank, stage.block_start, stage.block_end)?;
+        let next = eval_stage(&trial, rank, stage.block_start, stage.block_end, None)?;
         let upload = peak[rank].max(item.upload_hbm);
         let host = add(
             plan.host_upload_parallel_bytes - stage.host_upload_scratch_bytes,

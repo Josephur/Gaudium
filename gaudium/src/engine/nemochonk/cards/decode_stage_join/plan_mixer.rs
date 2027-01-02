@@ -53,6 +53,9 @@ pub(super) fn emit_block_mixer(
 ) -> Result<MixerUpdate, String> {
     Ok(match &blk_plan.mixer {
         MixerWeightsPlan::Gdp(gp) => {
+            if retained_query.is_some() {
+                return Err("cannot read a sparse query from a recurrent block".into());
+            }
             let gw = gp.bind(
                 arena_base
                     .subspan(blk_plan.mixer_slice.offset, gp.total_bytes)

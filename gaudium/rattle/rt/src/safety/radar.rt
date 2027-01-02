@@ -118,6 +118,32 @@ pub(crate) fn lane_place(lane: u64, per: u64, c: u64) -> Option<u64>
     sum(before, c)
 }
 
+/// A writing step reserves this entire interval before allocating transient work.
+/// The allocator supplies the aligned remaining capacity. It must not rewind past
+/// the returned extent until all readers of the step have finished.
+pub(crate) fn plane_extent(planes: u64, stride: u64, tail: u64, free: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ planes * stride + tail }
+    ensures fits { (r : ℕ) → result ≡ Some r → (0 < stride) × (r ≤ free) }
+    ensures before_query {
+        (r : ℕ) → (i : ℕ) → result ≡ Some r → i < planes → i * stride + stride + tail ≤ r
+    }
+    ensures disjoint {
+        (r : ℕ) → (i : ℕ) → (j : ℕ) → result ≡ Some r → i < j → j < planes →
+        i * stride + stride ≤ j * stride
+    }
+    ensures complete { result ≡ None → 0 < stride → free < planes * stride + tail }
+{
+    if stride == 0 {
+        return None;
+    }
+    let Some(before) = product(planes, stride) else { return None };
+    let Some(bytes) = sum(before, tail) else { return None };
+    if free < bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// `rd_key_word`: how far into its handle (`held_bytes` bytes from `held` on) a key plane of `bytes` bytes at `at` begins.
 /// The plane, and the word of 4 bytes that is read of it, lie inside the handle.
 ///
@@ -228,4 +254,9 @@ pub extern "C" fn gr_radar_takes_attention(ordered: bool, known: bool, kv: u64, 
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_radar_takes_hidden(bf16: bool, file_hidden: u64, file_layer: u64, hidden: u64, layers: u64, stride: u64, most: u64) -> u8 {
     takes_hidden(bf16, file_hidden, file_layer, hidden, layers, stride, most)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_plane_extent(planes: u64, stride: u64, tail: u64, free: u64) -> Num {
+    num(plane_extent(planes, stride, tail, free))
 }

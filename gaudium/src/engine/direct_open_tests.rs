@@ -2024,7 +2024,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
                         let bare = plan(DrafterKind::None, false, None);
                         assert!(sum(&bare) < sum(&staged), "{what}: the MTP block was not counted");
                     }
-                    let ws = crate::engine::multi_card::placement::BlockWorkspace { block: 0, bytes: 64 << 20 };
+                    let ws = crate::engine::multi_card::placement::BlockWorkspace { block: 0, bytes: 64 << 20, ..Default::default() };
                     let read = plan(active_drafter, launch.include_mtp, Some(ws));
                     assert_eq!(sum(&read), sum(&staged) + (64 << 20), "{what}: the readers");
                     told.push((precision, drafts, bytes));

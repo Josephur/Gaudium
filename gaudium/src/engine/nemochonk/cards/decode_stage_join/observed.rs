@@ -26,7 +26,8 @@ pub(in crate::engine::nemochonk::cards) struct ReaderOutputs {
 }
 
 impl StepReaders {
-    // TODO(proof #1681): fixed planes are disjoint and precede all resettable block work.
+    // rd_plane_extent bounds the planes and query. ScratchBump advances past
+    // all of them before the planner creates the resettable work area.
     pub(super) fn reserve(
         &self,
         fixed: &mut ScratchBump,
@@ -40,7 +41,7 @@ impl StepReaders {
             || (!self.hidden.is_empty() && (self.hidden.start < blocks.start || self.hidden.end > blocks.end))
             || self.query.is_some_and(|q| !blocks.contains(&q))
             || per_block == 0 || !per_block.is_multiple_of(CACHE_LINE)
-            || query_bytes == 0 || !query_bytes.is_multiple_of(CACHE_LINE)
+            || (self.query.is_some() && (query_bytes == 0 || !query_bytes.is_multiple_of(CACHE_LINE)))
         {
             return Err("invalid writing reader layout".into());
         }
@@ -50,9 +51,10 @@ impl StepReaders {
             return Err("writing reader transmit size mismatch".into());
         }
         let count = self.hidden.len() - usize::from(border.is_some());
-        let bytes = per_block.checked_mul(count as u64).ok_or("writing reader plane overflow")?;
-        let want = bytes.checked_add(if self.query.is_some() { query_bytes } else { 0 })
-            .ok_or("writing reader allocation overflow")?;
+        let tail = if self.query.is_some() { query_bytes } else { 0 };
+        let want = crate::decisions::rd_plane_extent(count as u64, per_block, tail, fixed.remaining_bytes())
+            .ok_or("writing reader planes exceed fixed scratch")?;
+        let bytes = want - tail;
         let region = if want > 0 { Some(fixed.alloc(want)?) } else { None };
         let query = match (region, self.query) {
             (Some(span), Some(q)) => Some((q, span.subspan(bytes, query_bytes).map_err(|e| e.to_string())?)),
@@ -151,7 +153,7 @@ mod tests {
     fn step_readers_bound_the_selection_before_launch() {
         let sel = StepReaders { hidden: 3..4, query: None };
         let mut sc = ScratchBump::new(backing(512));
-        let out = sel.reserve(&mut sc, 1..5, None, 512, 128).unwrap();
+        let out = sel.reserve(&mut sc, 1..5, None, 512, 0).unwrap();
         assert_eq!(out.hidden(3).unwrap().unwrap(), out.region.unwrap());
         assert_eq!(sc.remaining_bytes(), 0);
         assert!(sel.reserve(&mut sc, 1..5, None, 128, 128).is_err());

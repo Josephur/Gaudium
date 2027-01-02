@@ -34,13 +34,16 @@ pub(crate) fn select(
     Ok((ask, workspace(plan.as_ref())?))
 }
 
-// Peer rows are retained in host Vecs from the existing trunk output. Only
-// the owner allocates additional HBM for a mirror and reader planes.
+// Only the owner needs the mirror. Peer stages retain their selected
+// outputs in writing scratch until the transfer to host memory.
 pub(super) fn workspace(plan: Option<&DirectPlan>) -> Result<Option<BlockWorkspace>, String> {
     let Some(p) = plan else { return Ok(None) };
     Ok(Some(BlockWorkspace {
         block: reader_unit(p),
         bytes: bytes(Some(p))?,
+        keep_all: p.observes(),
+        keep_one: p.probe_unit().map(|u| u as usize),
+        owner_row_bytes: p.row_bytes().0,
     }))
 }
 
@@ -231,6 +234,9 @@ const OWN: StepPlanes = StepPlanes::Own {
 struct Nic {
     planes: Planes,
     readers: Readers,
+    /// One contiguous upload from the first hidden layer through the query.
+    /// No row of the key mirror lies in this host staging area.
+    row: Vec<u8>,
 }
 
 // Observe can interrupt a different lane between programs of one prompt tile.
@@ -294,6 +300,8 @@ impl Nic {
                 keys.push(take(key)?);
             }
         }
+        let data_end = keys.first().map_or(offset, |k| k.address() - buf.address());
+        let row = vec![0; usize::try_from(data_end).map_err(|_| "reader row too large")?];
         let planes = Planes {
             buf,
             hidden,
@@ -316,7 +324,7 @@ impl Nic {
         } else {
             Readers::Many(LaneTaps::bind(p, &planes, model, s, arcs)?)
         };
-        Ok(Self { planes, readers })
+        Ok(Self { planes, readers, row })
     }
 
     // Rebuild from the actual bound cache after restore. The existing DSA gather
@@ -401,24 +409,12 @@ impl Nic {
     ) -> Result<(), String> {
         let p = &self.planes;
         for i in 0..n {
+            r.stage_row(i, &p.hidden, p.query, &mut self.row)?;
             match &mut self.readers {
-                Readers::Single(t) => t.run(|| ())?,
+                Readers::Single(t) => t.before_buffered_row(i != 0)?,
                 Readers::Many(t) => t.told(s, LaneEvent::Runs, OWN),
             }
-            let mut put = |span: Span, data: &[u8]| -> Result<(), String> {
-                let size = span.bytes() as usize;
-                let row = data
-                    .get(i * size..(i + 1) * size)
-                    .ok_or("missing committed tap row")?;
-                direct_load::upload(s, p.buf, span.address() - p.buf.address(), row)
-                    .map_err(|e| e.to_string())
-            };
-            for (&unit, &span) in &p.hidden {
-                put(span, r.hidden.get(&unit).ok_or("missing tap block")?)?;
-            }
-            if let Some(q) = p.query {
-                put(q, &r.query)?;
-            }
+            direct_load::upload(s, p.buf, 0, &self.row).map_err(|e| e.to_string())?;
             let pos = r.pos as usize + i;
             match &mut self.readers {
                 Readers::Single(t) => t.step(s, pos, 1, 1)?,
@@ -620,6 +616,35 @@ pub(in crate::engine::nemochonk) fn write_frames(
 }
 
 impl Request {
+    /// The order is the one used by Nic::bind. Every plane contributes
+    /// exactly one accepted row. Never stage a suffix after a rejection.
+    fn stage_row(
+        &self, i: usize, hidden: &BTreeMap<usize, Span>, query: Option<Span>, mut row: &mut [u8],
+    ) -> Result<(), String> {
+        let mut put = |span: Span, data: &[u8]| -> Result<(), String> {
+            let size = span.bytes() as usize;
+            let start = i.checked_mul(size).ok_or("tap row offset overflow")?;
+            let src = data.get(start..).and_then(|v| v.get(..size)).ok_or("missing committed tap row")?;
+            if size > row.len() {
+                return Err("tap plane exceeds staged row".into());
+            }
+            let (dst, next) = std::mem::take(&mut row).split_at_mut(size);
+            dst.copy_from_slice(src);
+            row = next;
+            Ok(())
+        };
+        for (&unit, &span) in hidden {
+            put(span, self.hidden.get(&unit).ok_or("missing tap block")?)?;
+        }
+        if let Some(q) = query {
+            put(q, &self.query)?;
+        }
+        if !row.is_empty() {
+            return Err("incomplete committed reader row".into());
+        }
+        Ok(())
+    }
+
     fn frames(&self) -> Result<Vec<u8>, String> {
         let mut bytes = vec![];
         link::write_observations(&mut bytes, 0).map_err(|e| e.to_string())?;
@@ -740,6 +765,17 @@ impl Observations {
                                 s.observe || s.probe.is_some_and(|u| s.local.contains(&u))
                             })))
             })
+    }
+
+    // Only the outer request owns the proposed rows. A fragmented step may
+    // append several segments but a second step must wait for Commit or End.
+    pub(super) fn check_proposal(&self, lane: usize, pos: u64) -> Result<(), String> {
+        if let Some(r) = self.lanes.get(lane).and_then(Option::as_ref).filter(|r| r.tapped) {
+            if r.pos != pos || !r.hidden.is_empty() || !r.query.is_empty() {
+                return Err("observation proposal overlaps an unresolved step".into());
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn wants(&self, lane: usize, unit: usize) -> bool {
@@ -926,6 +962,35 @@ impl Observations {
 mod tests {
     use super::*;
     use crate::engine::nemochonk::cards::{pci::parse_pci_list, placement::plan_placement_in};
+
+    #[test]
+    fn step_readers_stage_only_committed_rows_in_layer_order() {
+        let base = g2cf_exec::arena::Arena::hbm(0x1001_6080_0000_0000, 1024).unwrap().backing();
+        let layers = BTreeMap::from([(4, base.subspan(0, 128).unwrap()), (10, base.subspan(128, 128).unwrap())]);
+        let query = base.subspan(256, 256).unwrap();
+        let mut r = Request {
+            tapped: true, id: 7, pos: 1024, tap: None, writer: None,
+            hidden: BTreeMap::from([
+                (10, [[3; 128], [4; 128], [255; 128]].concat()),
+                (4, [[1; 128], [2; 128], [255; 128]].concat()),
+            ]),
+            query: [[5; 256], [6; 256], [255; 256]].concat(),
+        };
+        let mut row = [0; 512];
+        for i in [0, 1] {
+            r.stage_row(i, &layers, Some(query), &mut row).unwrap();
+            assert_eq!(row[..128], [1 + i as u8; 128]);
+            assert_eq!(row[128..256], [3 + i as u8; 128]);
+            assert_eq!(row[256..], [5 + i as u8; 256]);
+        }
+        r.stage_row(1, &layers, None, &mut row[..256]).unwrap();
+        r.stage_row(1, &BTreeMap::new(), Some(query), &mut row[..256]).unwrap();
+        assert!(r.stage_row(1, &layers, Some(query), &mut row[..511]).is_err());
+        assert!(r.stage_row(1, &layers, None, &mut row).is_err());
+        assert!(r.stage_row(3, &layers, Some(query), &mut row).is_err());
+        r.hidden.remove(&4);
+        assert!(r.stage_row(0, &layers, Some(query), &mut row).is_err());
+    }
 
     #[test]
     fn missing_or_unverified_reader_images_are_refused_before_open() {
