@@ -452,8 +452,16 @@ fn every_live_engine_runs_the_shared_taps_or_refuses_them() {
             assert!(before.contains("insight::select(") && before.contains("insight::capture("));
             assert!(src.contains("sched.committed_observations = observe"));
             assert!(before.contains("nic_policy.nic_cores_available_for_tools"));
-            assert!(taps.contains("if available") && taps.contains("DirectPlan::select("));
-            assert!(taps.contains("stock::preflight(") && taps.contains("check_routed_images()"));
+            let (before_readers, with_readers) = taps
+                .split_once("let plan = if available")
+                .expect("NemoChonk reader selection");
+            // Idle workers inherit the routed profile too. Check it first,
+            // then authenticate the requested reader images when selected.
+            assert!(before_readers.contains("direct_owner::check_nemo_routed_images()?"));
+            assert!(with_readers.contains("DirectPlan::select("));
+            assert!(with_readers.contains("verify_images(profile, direct_owner::routed_nic_root().as_deref())?"));
+            assert!(with_readers.contains("nic_profile::check_reports(routed)"));
+            assert!(with_readers.contains("stock::preflight(profile)?"));
             assert!(taps.contains("s.exchange(") && src.contains("sched.reader_rank"));
             assert!(taps.contains("impl TapSource for ") && taps.contains("OneLane::new(Taps::bind("));
             assert!(taps.contains("LaneTaps::bind(") && taps.contains("t.begin(") && taps.contains("t.step("));
