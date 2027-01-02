@@ -2152,7 +2152,7 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
             let mut arena = Arena::hbm(0x1001_6008_0000_0000, 24 << 30).unwrap();
             let w_span = arena.persistent(cfg.weights_plan.total_bytes, CACHE_LINE).unwrap();
             let w_spans = cfg.weights_plan.bind(w_span).unwrap();
-            let st_bytes = u64::from(cfg.dim) * u64::from(cfg.num_streams) * 1024 * 2;
+            let st_bytes = u64::from(cfg.dim) * u64::from(cfg.num_streams) * 4096 * 2;
             let r_bi = arena.persistent(st_bytes, CACHE_LINE).unwrap();
             let r_pm = arena.persistent(st_bytes, CACHE_LINE).unwrap();
             let r_out = arena.persistent(st_bytes, CACHE_LINE).unwrap();
@@ -2161,7 +2161,7 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
             for &d_exp_live in d_lives {
                 let mut v2_arena = Arena::hbm(0x1001_6008_0000_0000 + (24 << 30), 16 << 30).unwrap();
                 let v2_spans = v2_weights(&mut v2_arena, &cfg, d_exp_live, false);
-                let chain_sc_bytes = super::chain::chained_scratch(&cfg, 1024, 64)
+                let chain_sc_bytes = super::chain::chained_scratch(&cfg, 4096, 64)
                     .unwrap()
                     .max(super::chain::chained_scratch(&cfg, 1024, 32).unwrap());
                 let v2_sc_span = v2_arena.persistent(chain_sc_bytes, CACHE_LINE).unwrap();
@@ -2391,7 +2391,12 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
                 //    full chunks, and partial final chunks where n_waves % c_waves != 0)
                 //    for BOTH unchained and chained prefill groups.
                 let mut saw_partial_chunk = false;
-                for &t in &[16u32, 64, 192, 300, 1024] {
+                let mut cases = vec![(16u32, 32), (64, 32), (192, 32), (300, 32), (1024, 32)];
+                if label == "Flash" && prec == DensePrecision::Bf16 && d_exp_live >= 2048 {
+                    cases.extend([(256, 64), (512, 64), (1024, 64), (2048, 64), (4096, 64)]);
+                }
+                for (t, height) in cases {
+                    let mut routes = Routes::new(words_buf);
                     let row_b = u64::from(cfg.dim) * u64::from(cfg.num_streams) * u64::from(t) * 2;
                     let streams = [
                         r_bi.subspan(0, row_b).unwrap(),
@@ -2405,7 +2410,7 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
                         t,
                         opts,
                         WideMoeBackend::V2Fp8(v2_spans),
-                        32,
+                        height,
                     )
                     .unwrap_or_else(|e| panic!("{label} {prec:?} live={d_exp_live} T={t}: {e}"));
                     let vp_cur = sched.v2.unwrap().0;
@@ -2435,6 +2440,9 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
                     assert!(!sched.is_v2_compact_program(n_p - 1));
 
                     for chain in [false, true] {
+                        if height == 64 && !chain {
+                            continue;
+                        }
                         let groups: Vec<_> = sched.prefill_groups(chain).collect();
                         assert!(groups.iter().cloned().flatten().eq(0..n_p));
                         assert_eq!(groups.last(), Some(&((n_p - 1)..n_p)));
@@ -2534,6 +2542,16 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
                                 routed_pages +=
                                     Dag::tiled_window_pages(&wired, reuse, 128).unwrap();
                             }
+                        }
+                        // Check the geometry used on the card, including the last partial group.
+                        // Charging one page per physical slot covers both resident widths on
+                        // this SDK. The session still has to check the actual compiled programs.
+                        if height == 64 && matches!(t, 1024 | 4096) {
+                            let slots = vp_cur.n_waves as usize * vp_cur.w_exp as usize;
+                            assert!(
+                                routed_pages <= slots,
+                                "live={d_exp_live} T={t} H64 needs {routed_pages} pages for {slots} slots"
+                            );
                         }
                         assert!(
                             routed_pages > 0 && routed_pages < 4096,
