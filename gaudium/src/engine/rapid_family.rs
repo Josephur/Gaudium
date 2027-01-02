@@ -2869,8 +2869,26 @@ fn run_coordinated_worker(
     }
 }
 
+fn read_bytes(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| std::io::Read::take(f, limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(format!("{} must contain 1..{limit} bytes", path.display()));
+    }
+    Ok(bytes)
+}
+
 pub fn command() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 3 && args[0] == "compare-records" {
+        let a = read_bytes(Path::new(&args[1]), group::MAX_RECORD_BYTES)?;
+        let b = read_bytes(Path::new(&args[2]), group::MAX_RECORD_BYTES)?;
+        println!("{}", group::compare_record_bytes(&a, &b)?);
+        return Ok(());
+    }
     let [mode, dir, model, kernels, prompt, rest @ ..] = args.as_slice() else {
         return Err("use tools/rapid".into());
     };

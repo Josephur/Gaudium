@@ -947,6 +947,12 @@ fn command(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
+    if args.len() == 3 && args[0] == "compare-records" {
+        let a = read_limit(Path::new(&args[1]), group::MAX_RECORD_BYTES)?;
+        let b = read_limit(Path::new(&args[2]), group::MAX_RECORD_BYTES)?;
+        println!("{}", group::compare_record_bytes(&a, &b)?);
+        return Ok(());
+    }
     let [mode, root, model, kernels, prompt, rest @ ..] = args else {
         return Err("use tools/rapid. The private runner expects check DIR MODEL KERNELS PROMPT or run DIR MODEL KERNELS PROMPT PCI DEADLINE QUEUE_HOOK H6".into());
     };
@@ -1138,7 +1144,7 @@ mod tests {
                 "prefill cache",
                 include_str!("../nemochonk/cards/prefill_cache/compile.rs"),
                 issue,
-                &["order.issue("][..],
+                &["issued)"][..],
             ),
             (
                 "joined decode",

@@ -824,6 +824,389 @@ pub fn record_bytes(w: &Walk, replay: plan::Replay) -> Vec<u8> {
     out
 }
 
+/// Upper bound on a serialized `RAPIDREC` file (covers 256 blocks at `MAX_GENERATE = 512`).
+pub const MAX_RECORD_BYTES: usize = 64 << 20;
+const MAX_RECORD_NEAR: usize = 256;
+const RECORD_HEADER_BYTES: usize = 28;
+
+/// A decoded `RAPIDREC` control replay record (`replay-NNN.record`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    pub blocks: usize,
+    pub generate: usize,
+    pub near: usize,
+    pub picks: Vec<i32>,
+    pub marks: Vec<u64>,
+    pub rows: Vec<Near>,
+    pub finite: bool,
+}
+
+impl Record {
+    /// Raw little-endian `picks || marks` bytes hashed into the `RAPID\treplay` control digest.
+    #[cfg(test)]
+    pub fn digest_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.picks.len() * 12);
+        out.extend(self.picks.iter().flat_map(|x| x.to_le_bytes()));
+        out.extend(self.marks.iter().flat_map(|x| x.to_le_bytes()));
+        out
+    }
+}
+
+/// First checked position where two replay records disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordMismatch {
+    pub position: usize,
+    pub block: usize,
+    pub check: usize,
+    pub control: i32,
+    pub got: i32,
+}
+
+/// Cross-session / cross-build comparison between two `RAPIDREC` control records.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordComparison {
+    pub status: &'static str,
+    pub checked: usize,
+    pub wrong: usize,
+    pub first: Option<RecordMismatch>,
+    /// Mismatches on checks `0..generate` whose token is fed into the next generated step.
+    pub fed_wrong: usize,
+    pub first_fed: Option<RecordMismatch>,
+    pub differ: usize,
+    pub first_differ: Option<(usize, usize, usize)>,
+    pub apart: f64,
+    pub furthest: f64,
+    pub places: usize,
+    pub base_loss: f64,
+    pub other_loss: f64,
+}
+
+/// Parse and validate a `RAPIDREC` v1 file written by [`record_bytes`].
+// TODO(proof #1217): every accepted record has exact header and payload bounds, rising-rank finite top lists on finite rows, and round-trips `picks || marks` identically.
+pub fn read_record(bytes: &[u8]) -> Result<Record, String> {
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err("Rapid replay record exceeds 64 MiB".into());
+    }
+    if bytes.len() < RECORD_HEADER_BYTES || &bytes[..8] != b"RAPIDREC" {
+        return Err("not a Rapid replay record (missing RAPIDREC header)".into());
+    }
+    let u32_at = |off: usize| -> u32 {
+        u32::from_le_bytes(bytes[off..off + 4].try_into().expect("4-byte slice"))
+    };
+    let version = u32_at(8);
+    if version != 1 {
+        return Err(format!("unsupported Rapid replay record version {version}"));
+    }
+    let blocks = u32_at(12) as usize;
+    let generate = u32_at(16) as usize;
+    let near = u32_at(20) as usize;
+    let count = u32_at(24) as usize;
+    let max_blocks = plan::MAX_CONTEXT / plan::BLOCK_ROWS;
+    if !(1..=max_blocks).contains(&blocks)
+        || generate > plan::MAX_GENERATE
+        || !(1..=MAX_RECORD_NEAR).contains(&near)
+    {
+        return Err("Rapid replay record header out of bounds".into());
+    }
+    let checks = 1 + generate;
+    if blocks.checked_mul(checks) != Some(count) {
+        return Err("Rapid replay record row count does not match blocks * (1 + generate)".into());
+    }
+    let row_stride = 20usize
+        .checked_add(8usize.checked_mul(near).ok_or("record stride overflow")?)
+        .ok_or("record stride overflow")?;
+    let expected = RECORD_HEADER_BYTES
+        .checked_add(count.checked_mul(row_stride).ok_or("record size overflow")?)
+        .ok_or("record size overflow")?;
+    if bytes.len() != expected {
+        return Err(format!(
+            "Rapid replay record size mismatch: expected {expected} bytes, got {}",
+            bytes.len()
+        ));
+    }
+
+    let mut off = RECORD_HEADER_BYTES;
+    let picks: Vec<i32> = bytes[off..off + 4 * count]
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().expect("i32")))
+        .collect();
+    off += 4 * count;
+
+    let marks: Vec<u64> = bytes[off..off + 8 * count]
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().expect("u64")))
+        .collect();
+    off += 8 * count;
+
+    let lses: Vec<f32> = bytes[off..off + 4 * count]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().expect("f32")))
+        .collect();
+    off += 4 * count;
+
+    let mut losses = Vec::with_capacity(count);
+    for c in bytes[off..off + 4 * count].chunks_exact(4) {
+        let v = f32::from_le_bytes(c.try_into().expect("f32"));
+        if v.is_nan() {
+            losses.push(None);
+        } else if v.is_finite() {
+            losses.push(Some(f64::from(v)));
+        } else {
+            return Err("invalid infinite loss in Rapid replay record".into());
+        }
+    }
+    off += 4 * count;
+
+    let mut rows = Vec::with_capacity(count);
+    let mut finite = true;
+    for r in 0..count {
+        let row_bytes = &bytes[off + r * near * 8..off + (r + 1) * near * 8];
+        let mut row_finite = lses[r].is_finite();
+        let mut padded = false;
+        let mut seen = BTreeSet::new();
+        let mut prev_score: Option<f32> = None;
+        let mut top = Vec::with_capacity(near);
+        for pair in row_bytes.chunks_exact(8) {
+            let id = u32::from_le_bytes(pair[..4].try_into().expect("u32"));
+            let score = f32::from_le_bytes(pair[4..].try_into().expect("f32"));
+            if id == u32::MAX {
+                if !score.is_nan() {
+                    return Err("corrupt padding entry in Rapid replay record".into());
+                }
+                padded = true;
+                continue;
+            }
+            if padded {
+                return Err("entry after padding in Rapid replay record".into());
+            }
+            if !seen.insert(id) {
+                return Err("duplicate token id in Rapid replay record top list".into());
+            }
+            if !score.is_finite() {
+                row_finite = false;
+            } else if row_finite {
+                if let Some(prev) = prev_score {
+                    if score > prev {
+                        return Err("unsorted top scores in Rapid replay record".into());
+                    }
+                }
+                prev_score = Some(score);
+            }
+            top.push((id, score));
+        }
+        if row_finite && (top.is_empty() || picks[r] < 0) {
+            return Err("empty top list or negative token choice on finite Rapid replay row".into());
+        }
+        finite &= row_finite;
+        rows.push(Near {
+            lse: f64::from(lses[r]),
+            top,
+            loss: if row_finite { losses[r] } else { None },
+        });
+    }
+
+    Ok(Record {
+        blocks,
+        generate,
+        near,
+        picks,
+        marks,
+        rows,
+        finite,
+    })
+}
+
+/// Non-negative Bregman KL lower bound `<= D_KL(base || other)` in nats from two recorded top-K rows.
+// TODO(proof #1217): every summed Bregman term `p * ln(p / q) - p + q` is over disjoint vocabulary subsets and bounded by the true token probability, so the sum is non-negative and never exceeds full `D_KL(base || other)` (up to `f32` `lse` rounding).
+pub fn record_row_divergence(
+    base: &Near,
+    base_cap: usize,
+    other: &Near,
+    other_cap: usize,
+) -> Result<f64, String> {
+    let base_map: BTreeMap<u32, f32> = base.top.iter().copied().collect();
+    let other_map: BTreeMap<u32, f32> = other.top.iter().copied().collect();
+    let base_exhaustive = base.top.len() < base_cap;
+    let other_exhaustive = other.top.len() < other_cap;
+    let q_tail_log = (!other_exhaustive)
+        .then(|| other.top.last().map(|&(_, s)| f64::from(s) - other.lse))
+        .flatten();
+    let p_tail_log = (!base_exhaustive)
+        .then(|| base.top.last().map(|&(_, s)| f64::from(s) - base.lse))
+        .flatten();
+
+    let bregman = |p: f64, lp: f64, q: f64, lq: f64| -> f64 { (p * (lp - lq) - p + q).max(0.0) };
+    let mut sum = 0.0f64;
+
+    for &(id, s_p) in &base.top {
+        let lp = f64::from(s_p) - base.lse;
+        let p = lp.exp();
+        if let Some(&s_q) = other_map.get(&id) {
+            let lq = f64::from(s_q) - other.lse;
+            sum += bregman(p, lp, lq.exp(), lq);
+        } else {
+            let Some(lq_cap) = q_tail_log else {
+                return Err("compared record has a narrower vocabulary than the reference record".into());
+            };
+            if lp > lq_cap {
+                sum += bregman(p, lp, lq_cap.exp(), lq_cap);
+            }
+        }
+    }
+
+    for &(id, s_q) in &other.top {
+        if base_map.contains_key(&id) {
+            continue;
+        }
+        let Some(lp_cap) = p_tail_log else {
+            return Err("replay records have different vocabulary sizes".into());
+        };
+        let lq = f64::from(s_q) - other.lse;
+        if lq > lp_cap {
+            sum += bregman(lp_cap.exp(), lp_cap, lq.exp(), lq);
+        }
+    }
+
+    Ok(sum.max(0.0))
+}
+
+/// Compare `other` against `base` across every checked position of a replay.
+// TODO(proof #1217): `status == "ok"` iff every pick and score digest matches across identical `(blocks, generate)` geometry on finite records.
+pub fn compare_records(base: &Record, other: &Record) -> Result<RecordComparison, String> {
+    if (base.blocks, base.generate) != (other.blocks, other.generate)
+        || base.picks.len() != other.picks.len()
+    {
+        return Err(format!(
+            "incompatible replay records: reference has {} blocks with generate={}, compared has {} blocks with generate={}",
+            base.blocks, base.generate, other.blocks, other.generate
+        ));
+    }
+    if !base.finite {
+        return Err("reference replay record contains nonfinite scores".into());
+    }
+    let checked = base.picks.len();
+    if !other.finite {
+        return Ok(RecordComparison {
+            status: "nonfinite",
+            checked,
+            wrong: 0,
+            first: None,
+            fed_wrong: 0,
+            first_fed: None,
+            differ: 0,
+            first_differ: None,
+            apart: 0.0,
+            furthest: 0.0,
+            places: 0,
+            base_loss: 0.0,
+            other_loss: 0.0,
+        });
+    }
+    let replay = plan::Replay {
+        generate: base.generate,
+        window: 0,
+    };
+    let per = replay.checks();
+    let mut wrong = 0usize;
+    let mut first = None;
+    let mut fed_wrong = 0usize;
+    let mut first_fed = None;
+    let mut differ = 0usize;
+    let mut first_differ = None;
+    let mut apart = 0.0f64;
+    let mut furthest = 0.0f64;
+    let mut places = 0usize;
+    let mut base_loss = 0.0f64;
+    let mut other_loss = 0.0f64;
+
+    for block in 0..base.blocks {
+        for k in 0..per {
+            let idx = block * per + k;
+            let pos = replay.predicted(block, k);
+            if base.picks[idx] != other.picks[idx] {
+                wrong += 1;
+                let mismatch = RecordMismatch {
+                    position: pos,
+                    block,
+                    check: k,
+                    control: base.picks[idx],
+                    got: other.picks[idx],
+                };
+                first = first.or(Some(mismatch));
+                if k < base.generate {
+                    fed_wrong += 1;
+                    first_fed = first_fed.or(Some(mismatch));
+                }
+            }
+            if base.marks[idx] != other.marks[idx] {
+                differ += 1;
+                first_differ = first_differ.or(Some((pos, block, k)));
+                let far = record_row_divergence(
+                    &base.rows[idx],
+                    base.near,
+                    &other.rows[idx],
+                    other.near,
+                )?;
+                apart += far;
+                furthest = furthest.max(far);
+            }
+            if let (Some(bl), Some(ol)) = (base.rows[idx].loss, other.rows[idx].loss) {
+                places += 1;
+                base_loss += bl;
+                other_loss += ol;
+            }
+        }
+    }
+
+    let status = if wrong != 0 {
+        "wrong-tokens"
+    } else if differ != 0 {
+        "same-tokens"
+    } else {
+        "ok"
+    };
+
+    Ok(RecordComparison {
+        status,
+        checked,
+        wrong,
+        first,
+        fed_wrong,
+        first_fed,
+        differ,
+        first_differ,
+        apart,
+        furthest,
+        places,
+        base_loss,
+        other_loss,
+    })
+}
+
+/// Format a `RAPID\trecord-compare` protocol line comparing two raw `RAPIDREC` byte slices.
+pub fn compare_record_bytes(base: &[u8], other: &[u8]) -> Result<String, String> {
+    let a = read_record(base)?;
+    let b = read_record(other)?;
+    let cmp = compare_records(&a, &b)?;
+    let miss = cmp.first.map_or_else(
+        || "-\t-\t-".to_string(),
+        |m| format!("{}\t{}\t{}", m.position, m.control, m.got),
+    );
+    Ok(format!(
+        "RAPID\trecord-compare\t{}\t{}\t{}\t{}\t{miss}\t{}\t{:.9}\t{:.9}\t{}\t{:.6}\t{:.6}",
+        cmp.status,
+        a.blocks,
+        cmp.checked,
+        cmp.wrong,
+        cmp.differ,
+        cmp.apart,
+        cmp.furthest,
+        cmp.places,
+        cmp.other_loss,
+        cmp.base_loss,
+    ))
+}
+
 /// The stretches of blocks of a replay, as a line names them.
 pub fn stretches(spans: &[(usize, usize)]) -> String {
     let all: Vec<_> = spans.iter().map(|(a, b)| format!("{a}-{b}")).collect();
@@ -1862,5 +2245,197 @@ mod tests {
         assert!(receipt(ok, 3, 418, 1).is_err());
         assert!(receipt(ok, 3, 418, 13).is_err());
         assert!(receipt("0 0 1\t", 0, 0, 1).is_err());
+    }
+
+    fn make_walk_from_rows(
+        blocks: usize,
+        generate: usize,
+        vocab_rows: &[Vec<f32>],
+        texts: &[Option<i32>],
+    ) -> (Walk, plan::Replay) {
+        let replay = plan::Replay { generate, window: 0 };
+        let mut w = Walk {
+            spans: vec![(0, blocks)],
+            finite: true,
+            ..Default::default()
+        };
+        assert_eq!(vocab_rows.len(), blocks * replay.checks());
+        assert_eq!(texts.len(), vocab_rows.len());
+        for (scores, &text) in vocab_rows.iter().zip(texts) {
+            let pick = scores
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as i32)
+                .unwrap_or(-1);
+            w.note(scores, pick, text, None).unwrap();
+        }
+        (w, replay)
+    }
+
+    #[test]
+    fn record_bytes_round_trips_and_rejects_damaged_files() {
+        for (vocab, generate) in [(5usize, 0usize), (64, 2)] {
+            let blocks = 2;
+            let count = blocks * (1 + generate);
+            let rows: Vec<Vec<f32>> = (0..count)
+                .map(|r| (0..vocab).map(|v| ((v * 7 + r * 3) % 19) as f32 * 0.25 - 1.5).collect())
+                .collect();
+            let texts: Vec<Option<i32>> = (0..count)
+                .map(|r| (r % (1 + generate) == generate && r + 1 < count).then_some(1))
+                .collect();
+            let (w, replay) = make_walk_from_rows(blocks, generate, &rows, &texts);
+            let raw = record_bytes(&w, replay);
+            let rec = read_record(&raw).unwrap();
+            assert_eq!((rec.blocks, rec.generate, rec.near, rec.finite), (blocks, generate, NEAR, true));
+            assert_eq!(rec.picks, w.picks);
+            assert_eq!(rec.marks, w.marks);
+            assert_eq!(rec.rows.len(), count);
+            for r in 0..count {
+                assert_eq!(rec.rows[r].top.len(), vocab.min(NEAR));
+                assert_eq!(rec.rows[r].top, w.near[r].top);
+                assert_eq!(rec.rows[r].loss.is_some(), texts[r].is_some());
+            }
+            assert_eq!(&rec.digest_bytes()[..], &raw[28..28 + 12 * count]);
+
+            // Corrupt magic, version, length, row count, infinite loss, unsorted top, duplicate id, entry after pad.
+            let mut bad_magic = raw.clone();
+            bad_magic[0] = b'X';
+            assert!(read_record(&bad_magic).is_err());
+
+            let mut bad_ver = raw.clone();
+            bad_ver[8..12].copy_from_slice(&2u32.to_le_bytes());
+            assert!(read_record(&bad_ver).is_err());
+
+            assert!(read_record(&raw[..raw.len() - 1]).is_err());
+            let mut extra = raw.clone();
+            extra.push(0);
+            assert!(read_record(&extra).is_err());
+
+            let mut bad_count = raw.clone();
+            bad_count[24..28].copy_from_slice(&(count as u32 + 1).to_le_bytes());
+            assert!(read_record(&bad_count).is_err());
+
+            let loss_off = 28 + 16 * count;
+            let mut inf_loss = raw.clone();
+            inf_loss[loss_off..loss_off + 4].copy_from_slice(&f32::INFINITY.to_le_bytes());
+            assert!(read_record(&inf_loss).is_err());
+
+            let top_off = 28 + 20 * count;
+            let mut dup_id = raw.clone();
+            let first_id = u32::from_le_bytes(dup_id[top_off..top_off + 4].try_into().unwrap());
+            dup_id[top_off + 8..top_off + 12].copy_from_slice(&first_id.to_le_bytes());
+            assert!(read_record(&dup_id).is_err());
+
+            let mut unsorted = raw.clone();
+            unsorted[top_off + 4..top_off + 8].copy_from_slice(&(-10.0f32).to_le_bytes());
+            unsorted[top_off + 12..top_off + 16].copy_from_slice(&(10.0f32).to_le_bytes());
+            assert!(read_record(&unsorted).is_err());
+
+            if vocab < NEAR {
+                let mut after_pad = raw.clone();
+                let pad_slot = top_off + (vocab + 1) * 8;
+                after_pad[pad_slot..pad_slot + 4].copy_from_slice(&99u32.to_le_bytes());
+                after_pad[pad_slot + 4..pad_slot + 8].copy_from_slice(&0.0f32.to_le_bytes());
+                assert!(read_record(&after_pad).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn compare_records_tracks_exact_same_tokens_diverged_and_bounds_full_kl() {
+        let blocks = 2;
+        let generate = 2;
+        let count = blocks * (1 + generate);
+        let vocab = 128usize;
+        let base_scores: Vec<Vec<f32>> = (0..count)
+            .map(|r| {
+                (0..vocab)
+                    .map(|v| if v == r + 3 { 8.0 } else { -0.05 * (v as f32) + 0.01 * (r as f32) })
+                    .collect()
+            })
+            .collect();
+        let texts: Vec<Option<i32>> = (0..count)
+            .map(|r| (r % (1 + generate) == generate && r + 1 < count).then_some(10))
+            .collect();
+        let (w_base, replay) = make_walk_from_rows(blocks, generate, &base_scores, &texts);
+        let raw_base = record_bytes(&w_base, replay);
+        let rec_base = read_record(&raw_base).unwrap();
+
+        // 1. Bit-exact record -> status "ok".
+        let exact = compare_records(&rec_base, &rec_base).unwrap();
+        assert_eq!((exact.status, exact.wrong, exact.fed_wrong, exact.differ, exact.places), ("ok", 0, 0, 0, 1));
+        assert_eq!(exact.apart, 0.0);
+        let exact_line = super::compare_record_bytes(&raw_base, &raw_base).unwrap();
+        assert!(exact_line.starts_with("RAPID\trecord-compare\tok\t2\t6\t0\t-\t-\t-\t0\t0.000000000\t0.000000000\t1\t"), "{exact_line}");
+
+        // 2. Same greedy tokens, perturbed tail logits -> status "same-tokens", 0 <= bound <= full KL.
+        let mut same_tok_scores = base_scores.clone();
+        for v in 20..vocab {
+            same_tok_scores[1][v] -= 0.4;
+            same_tok_scores[2][v] += 0.25;
+        }
+        let (w_same, _) = make_walk_from_rows(blocks, generate, &same_tok_scores, &texts);
+        let rec_same = read_record(&record_bytes(&w_same, replay)).unwrap();
+        let cmp_same = compare_records(&rec_base, &rec_same).unwrap();
+        assert_eq!((cmp_same.status, cmp_same.wrong, cmp_same.fed_wrong, cmp_same.differ), ("same-tokens", 0, 0, 2));
+        assert_eq!(cmp_same.first_differ, Some((replay.predicted(0, 1), 0, 1)));
+        assert!(cmp_same.apart > 0.0 && cmp_same.furthest > 0.0);
+
+        // 3. Unfed block-end prediction (k == generate == 2) wrong -> wrong == 1, fed_wrong == 0.
+        let mut unfed_scores = base_scores.clone();
+        unfed_scores[2][90] = 15.0; // outside base's top-32!
+        let (w_unfed, _) = make_walk_from_rows(blocks, generate, &unfed_scores, &texts);
+        let raw_unfed = record_bytes(&w_unfed, replay);
+        let rec_unfed = read_record(&raw_unfed).unwrap();
+        let cmp_unfed = compare_records(&rec_base, &rec_unfed).unwrap();
+        let unfed_line = super::compare_record_bytes(&raw_base, &raw_unfed).unwrap();
+        assert!(unfed_line.starts_with(&format!("RAPID\trecord-compare\twrong-tokens\t2\t6\t1\t{}\t", replay.predicted(0, 2))), "{unfed_line}");
+        assert_eq!((cmp_unfed.status, cmp_unfed.wrong, cmp_unfed.fed_wrong), ("wrong-tokens", 1, 0));
+        assert_eq!(cmp_unfed.first.unwrap().position, replay.predicted(0, 2));
+        assert!(cmp_unfed.first_fed.is_none());
+
+        // 4. Fed check (k == 0 < generate) wrong -> wrong == 1, fed_wrong == 1.
+        let mut fed_scores = base_scores.clone();
+        fed_scores[0][100] = 20.0;
+        let (w_fed, _) = make_walk_from_rows(blocks, generate, &fed_scores, &texts);
+        let rec_fed = read_record(&record_bytes(&w_fed, replay)).unwrap();
+        let cmp_fed = compare_records(&rec_base, &rec_fed).unwrap();
+        assert_eq!((cmp_fed.status, cmp_fed.wrong, cmp_fed.fed_wrong), ("wrong-tokens", 1, 1));
+        assert_eq!(cmp_fed.first_fed.unwrap().position, replay.predicted(0, 0));
+
+        // 5. Verify Bregman KL lower bound <= true full-vocabulary KL across all differing cases.
+        let full_kl = |p_scores: &[f32], q_scores: &[f32]| -> f64 {
+            let lp_z = lse(p_scores);
+            let lq_z = lse(q_scores);
+            p_scores
+                .iter()
+                .zip(q_scores)
+                .map(|(&sp, &sq)| {
+                    let lp = f64::from(sp) - lp_z;
+                    let lq = f64::from(sq) - lq_z;
+                    lp.exp() * (lp - lq)
+                })
+                .sum()
+        };
+        for other_scores in [&same_tok_scores, &unfed_scores, &fed_scores] {
+            let (w_o, _) = make_walk_from_rows(blocks, generate, other_scores, &texts);
+            let rec_o = read_record(&record_bytes(&w_o, replay)).unwrap();
+            for i in 0..count {
+                let bound = record_row_divergence(&rec_base.rows[i], rec_base.near, &rec_o.rows[i], rec_o.near).unwrap();
+                let truth = full_kl(&base_scores[i], &other_scores[i]);
+                assert!(bound >= 0.0 && bound <= truth + 1e-5, "row {i}: bound={bound} truth={truth}");
+            }
+        }
+
+        // 6. Incompatible geometry and narrower vocabulary are refused.
+        let (w_short, rep_short) = make_walk_from_rows(1, generate, &base_scores[..3], &texts[..3]);
+        let rec_short = read_record(&record_bytes(&w_short, rep_short)).unwrap();
+        assert!(compare_records(&rec_base, &rec_short).is_err());
+
+        let narrow_scores: Vec<Vec<f32>> = (0..count).map(|_| vec![1.0, 0.5, 0.0, -0.5]).collect();
+        let (w_narrow, _) = make_walk_from_rows(blocks, generate, &narrow_scores, &texts);
+        let rec_narrow = read_record(&record_bytes(&w_narrow, replay)).unwrap();
+        assert!(compare_records(&rec_base, &rec_narrow).is_err());
     }
 }
