@@ -138,19 +138,21 @@ static inline int64 selected_lane(int64 rank, unsigned lo, unsigned hi, int nlo)
 #endif
 
 #if defined(PACK_STAGE1) || defined(PACK_STAGE2)
-// Single-shuffle quarter-word-guarded gather: bit 5 of each shuffle byte selects upper/lower
-// 8-lane group inside the 16-lane dual group (same encoding as dsa_idx_select xor_pat and
-// draft_groups HITS), halving VPU shuffles and eliminating the inner b8 select.
+// Keep bit 5 uniform in each shuffle. Mixed source halves can redirect
+// another lane. Select the required half only after the two uniform shuffles.
 static inline int64 gather_masked(int64 x, int64 index, unsigned lo, unsigned hi) {
-    int64 p = (index & 7) | v_i32_shl_b(index & 8, 2) | 0x80;
+    int64 p = (index & 7) | 0x80;
     p = p | v_i32_shl_b(p, 8);
     p = p | v_i32_shl_b(p, 16);
+    const int64 q = p | 0x20202020;
     const int64 group = index >> 4;
+    const int64 b8 = index & 8;
     int64 out = 0;
 #define PICK(g, qw) if (qw) { \
     const int64 d = MOVDG_ALLI(x, g, g, g, g); \
     const int64 a = v_i32_shuffle_b(d, *(const uchar256*)&p, 0, 0); \
-    out = v_i32_sel_eq_i32_b(group, g, a, out); \
+    const int64 b = v_i32_shuffle_b(d, *(const uchar256*)&q, 0, 0); \
+    out = v_i32_sel_eq_i32_b(group, g, v_i32_sel_eq_i32_b(b8, 0, a, b), out); \
 }
     PICK(0, lo & 0xFFFFu)
     PICK(1, lo >> 16)
@@ -269,13 +271,8 @@ void main(tensor bm, tensor cursor, tensor out_pos,
     const int NG = get_dim_size(bm, 1);
     const int64 lane = (int64)read_lane_id_4b_b();
     const int nvec = K >> 6;
-#ifdef PACK_STAGE1
-    const int ukey_len = get_dim_size(ukey, 0);
-    const int cur = s_i32_ld_g(gen_addr((int5){0, 0, 0, 0, 0}, cursor)) + coff;
-#else
     (void)cursor;
     (void)coff;
-#endif
 
 #ifdef PACK_STAGE1
     for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
@@ -293,46 +290,8 @@ void main(tensor bm, tensor cursor, tensor out_pos,
             const int r1 = (((s + 1) * nvec) / NS) << 6;
             if (r0 >= r1) continue;
 
-#ifdef PACK_STAGE1
-            // Match dsa_idx_select(mode=1) compute_nb exactly:
-            //   nb <= 0: empty chunk strictly past cur+t (skip all bm/ukey loads).
-            //   0 < nb <= K: contiguous [0, nb) selected (direct vector copy, skip all bm loads).
-            //   nb > K: clamp bitmap scan to ng_eff = ceil(nb / 2048) <= NG.
-            const int rem_k = (cur + t + 1) - orig_base;
-            int nb = (rem_k <= 0) ? 0 : ((rem_k < chunk_len) ? rem_k : chunk_len);
-            if (nb > ukey_len) nb = ukey_len;
-            if (nb <= K) {
-                int out_r = r0;
-                const int copy_end = (nb < r1) ? nb : r1;
-                for (; out_r + 64 <= copy_end; out_r += 64) {
-                    const int5 oc = {out_r, out_ch, t, 0, 0};
-                    v_i32_st_tnsr(oc, cand_ukey, v_i32_ld_tnsr_b((int5){out_r, ch, t, 0, 0}, ukey, SW_L0CS));
-                    v_i32_st_tnsr(oc, cand_pos,  lane + (orig_base + out_r));
-                }
-                if (out_r < copy_end) {
-                    const int rem_v = copy_end - out_r;
-                    const int64 u = v_i32_ld_tnsr_b((int5){out_r, ch, t, 0, 0}, ukey, SW_L0CS);
-                    const int5 oc = {out_r, out_ch, t, 0, 0};
-                    v_i32_st_tnsr(oc, cand_ukey, v_i32_sel_less_i32_b(lane, rem_v, u, 0));
-                    v_i32_st_tnsr(oc, cand_pos,  v_i32_sel_less_i32_b(lane, rem_v, lane + (orig_base + out_r), -1));
-                    out_r += 64;
-                }
-                const int64 zm1 = -1;
-                const int64 z0 = 0;
-                for (; out_r < r1; out_r += 64) {
-                    const int5 oc = {out_r, out_ch, t, 0, 0};
-                    v_i32_st_tnsr(oc, cand_ukey, z0);
-                    v_i32_st_tnsr(oc, cand_pos,  zm1);
-                }
-                continue;
-            }
-            const int ng_act = (nb + 2047) >> 11;
-            const int ng_eff = (ng_act < NG) ? ng_act : NG;
-#elif defined(PACK_STAGE2)
-            const int ng_eff = NG;
-#endif
 #if defined(PACK_STAGE1) || defined(PACK_STAGE2)
-            const int pf_init = (ng_eff < BM_PREFETCH_WIN) ? ng_eff : BM_PREFETCH_WIN;
+            const int pf_init = (NG < BM_PREFETCH_WIN) ? NG : BM_PREFETCH_WIN;
             for (int gs = 0; gs < pf_init; ++gs) {
 #else
             for (int gs = 0; gs < NG; ++gs) {
@@ -360,8 +319,8 @@ void main(tensor bm, tensor cursor, tensor out_pos,
 #endif
 
 #if defined(PACK_STAGE1) || defined(PACK_STAGE2)
-            for (int gs = 0; gs < ng_eff && cnt < r1; ++gs) {
-                if (gs + BM_PREFETCH_WIN < ng_eff) {
+            for (int gs = 0; gs < NG && cnt < r1; ++gs) {
+                if (gs + BM_PREFETCH_WIN < NG) {
                     int5 pc = {0, gs + BM_PREFETCH_WIN, ch, t, 0};
                     prefetch((__global__ void*)gen_addr(pc, bm));
                     pc[0] = 32;
