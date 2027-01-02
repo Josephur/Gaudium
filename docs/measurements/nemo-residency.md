@@ -8,6 +8,8 @@ python3 -B tools/bench/nemo_residency.py server.log --stages 4 --expect compact 
 
 Use `--expect static` for the static control or `--expect mixed` when both kinds of wide V2 programs must execute on every stage. Omit the expectation to inspect the actual paths. The count for short static programs is separate. A nonzero status indicates a failed check or an invalid capture. Read the problems on each stage before interpreting timing.
 
+Use `--expect compact` when every executed wide tile must be routed. Automatic prompt routing can leave the ordinary 32-row switch off. In that case check the stage's routing scope, the 64-row controller capability and the corresponding builds. The checker accepts a 4,096-row build under `auto_wide_read` and a 1,024-row build when `v2_narrow_h64=true` in either automatic read scope. Prewarming a routed tile alone cannot pass an execution check.
+
 Each stage reports the following.
 
 - `expert_builds` records a successfully bound ordinary expert group before insertion, including prewarm groups. The record includes the physical slot height, live expert width, wave count, actual dispatch and command capacity at build time. Later kernel windows can shrink the pool. A replacement can coexist with its predecessor. Never sum these observations as a resident set. Both on-demand cache builds and uncached builds have `warm=false`. Check cache misses and evictions separately. Packed expert builds are outside this series, so `--require-pool` will reject a resident set consisting only of packed experts.

@@ -53,6 +53,7 @@ pub use joined::{joined_bf16_plan, JoinedWords, JOINED_BF16_MAX_ROWS};
 pub use mtp::WideMtpSchedule;
 pub use mtp_inline::emit_bf16_sram_mtp_moe_inline;
 pub use paired_v2::check_v2_overlap;
+pub(crate) use paired_v2::v2_overlap;
 pub use plan::{WideMoeScratchLayout, WidePlan};
 pub(crate) use plan_v2::{session_mme_pair_caps, v2_compact_mme_from_env, V2Dispatch};
 pub use plan_v2::{

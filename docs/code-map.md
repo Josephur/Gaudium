@@ -1017,6 +1017,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `heads.rs`: The final norm and the output head, and the reading of what they return
 - `insight.rs`: What a card stage reads for the radar, the mind reader and the observatory
 - `live_worker.rs`: The card worker of a served model and the start of its cluster
+- `mixer_timing.rs`: Opt-in wall times of the mixers of a prompt tile (`GAUDIUM_NEMO_MIXER_TIMING`): what each program took as submitted, and queue bounds for the index scan …
 - `mixers.rs`: The two mixers of a trunk block, step by step: the GDP recurrence and sparse attention
 - `mod.rs`: Live Direct-SCAL per-card stage execution backend (`DirectStageBackend`) for NemoChonk
 - `pipeline_check.rs`: The check of the multi-user pipeline and its drafters (`--nemochonk-pipeline-check`)
@@ -1025,6 +1026,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `prefill_room.rs`: Which prompt and wide expert programs a stage prepares at the start, keeps, and builds from one another
 - `reclaim.rs`: The order in which idle programs give up their command pages
 - `ref_check.rs`: The check of 1 to N cards against the CPU reference (`--nemochonk-ref-check`) and its card worker
+- `route_capture.rs`: Bounded opt-in served prefill V2 route capture (`GAUDIUM_NEMO_SERVED_ROUTE_CAPTURE`)
 - `session.rs`: The card session a stage shares with its transport, the kernels staged on it and the scratch allocator
 - `wire.rs`: Numbers, strings and arrays on the socket between the reference check and its workers
 
@@ -1085,6 +1087,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `plan_dsa.rs`: The sparse attention of a prompt tile: its index scan and its attention
 - `plan_gdp.rs`: The GDP recurrence of a prompt tile, wave after wave
 - `record.rs`: Kernel launches a planner names before their kernels are on the card, and what two programs must have in common to be one
+- `roles.rs`: Names what each step of a prompt program does (index scan, selection, gather, recurrence), so that `super::super::direct_stage::mixer_timing` can price them
 - `split.rs`: Mixers of a tile wider than 1,024 rows whose programs run once for each piece of it (`MixerSplit`)
 - `tile_options.rs`: How a stage reads prompt tiles beyond their width: what runs in pieces of 1,024 rows, what the command pages are kept for, and which programs the users share
 
@@ -1937,6 +1940,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `live_lanes.py`: Check engine JSONL records against independent streaming client intervals
 - `live_phases.py`: Check that one engine process was seen in every required phase, also in phases shorter than the dashboard's interval
 - `max_context.py`: Ask a served model the longest prompt its context takes, without drafts and with them, and judge the replies
+- `mixer_costs.py`: Prices the mixers of long NemoChonk prompts from `GAUDIUM_NEMO_MIXER_TIMING` logs
 - `needle.py`: Run a reproducible Qwen4 needle grid, or replay its chat fixtures
 - `nemo_residency.py`: Reconcile a Direct NemoChonk load's command pages, table space and executed expert paths
 - `q4_direct_pair.py`: Check completed Qwen4 Direct-SCAL logs in ABBA or ABBA BAAB order

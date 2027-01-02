@@ -129,8 +129,8 @@ fn untraced(e: Error) -> Untraced {
     if NO_TRACE_PAGES.contains(&e.to_string().as_str()) { Untraced::Refused(e) } else { Untraced::Failed(e) }
 }
 
-/// [`capture`], with the report an ordinary run gives.
-fn captured(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, Vec<Step>, RunReport), Untraced> {
+/// [`capture`], with the report an ordinary run gives, and an error as [`try_capture`].
+pub(crate) fn captured(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, Vec<Step>, RunReport), Untraced> {
     let report = |p: &SequenceProfile| p.runs.first().map(|r| r.report).ok_or_else(|| Untraced::Failed("a marked run without its report".into()));
     if dag.split_queue_trace_pages().is_err() {
         let q = s.run_sequence_queues(&[dag]).map_err(untraced)?;

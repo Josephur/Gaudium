@@ -175,6 +175,13 @@ pub(super) fn print_tail() {
          \x20                       Set at all (0,0), an --ik2-direct model also prints each\n\
          \x20                       program it prepares and, at its end, its steps by shape\n\
          \x20                       with their mean time.\n\
+         \x20 GAUDIUM_NEMO_MIXER_TIMING  walls = print the time of the mixer programs of every cached\n\
+         \x20                       NemoChonk prompt tile (index, scan and selection, gather and\n\
+         \x20                       attention, recurrence), from the same submissions as without\n\
+         \x20                       it. queues=<tile start>[,<tile start>...] also runs the tiles\n\
+         \x20                       that start there with queue marks and prints bounds for the\n\
+         \x20                       parts that share a program. Read both with\n\
+         \x20                       tools/bench/mixer_costs.py. Default 0. For tests only.\n\
          \x20 GAUDIUM_DIRECT_ENGINE_TRACE  <file> = of the steps GAUDIUM_DIRECT_STEP_PROF marks\n\
          \x20                       on a Direct model, every other one runs unchanged while the\n\
          \x20                       card notes when each vector core starts and stops, and the\n\
@@ -561,8 +568,8 @@ pub(super) fn print_tail() {
          \x20                       expanded FP8 expert blocks and reloads using <model> for Nano.\n\
          \x20                       v2-route-census:<spec> captures, validates and optionally\n\
          \x20                       replays drained V2 routing tables (one card; keys: flash,\n\
-         \x20                       ref, blocks, rows, slot_h, dispatch, mode, replay, out,\n\
-         \x20                       experiment, valid_rows; forced replay reuses the V2\n\
+         \x20                       ref or inputs, max_bytes, blocks, rows, slot_h, dispatch, mode,\n\
+         \x20                       replay, out, experiment, valid_rows. Forced replay uses the V2\n\
          \x20                       schedule without running the router).\n\
          \x20 --q3-direct-batch     Run standalone Qwen3 / Qwen3.8 Direct-SCAL batched generation.\n\
          \x20 --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.\n\
@@ -787,6 +794,13 @@ pub(super) fn print_tail() {
          \x20                       The parent builds a missing scan in <model>-gaudium-pc/nemo-v2.\n\
          \x20                       Workers require a valid scan. Refused with GAUDIUM_NEMO_MOE_V2=0,\n\
          \x20                       another GAUDIUM_NEMO_STAGE_BALANCE than blocks, or lbf16 weights,\n\
+         \x20                       GAUDIUM_NEMO_SERVED_ROUTE_CAPTURE=rank=R,block=B,out=DIR\n\
+         \x20                       captures counts on one matching V2 prompt tile. Optional keys\n\
+         \x20                       tile (zero based), pos, rows, experiment and mode=counts|full.\n\
+         \x20                       Full saves routes. Add inputs=1 to save private activations for\n\
+         \x20                       replay. Both capture and replay accept max_bytes, default 512\n\
+         \x20                       MiB. Choose a fresh destination. Paired V2 overlap is incompatible.\n\
+         \x20                       Capture is off by default.\n\
          \x20                       GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM\n\
          \x20                       on 256/512/1024-row cached tiles and routed activations where\n\
          \x20                       they fit in 1-8 row joined V2 steps, default 0,\n\

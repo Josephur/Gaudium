@@ -34,6 +34,7 @@ mod plan_dense;
 mod plan_dsa;
 mod plan_gdp;
 mod record;
+mod roles;
 mod split;
 mod tile_options;
 #[cfg(test)]
@@ -52,6 +53,7 @@ pub(crate) use layout::{PrefillCtrlLayout, WideMoeStepSpec};
 #[allow(unused_imports)]
 pub(crate) use layout::{PlannedPrefillDag, PlannedSplitLoop, PlannedStagePrefill};
 pub(crate) use options::PrefillOptions;
+pub(crate) use roles::{Role, Roles};
 #[allow(unused_imports)]
 pub(crate) use options::WaveOrder;
 #[allow(unused_imports)]
