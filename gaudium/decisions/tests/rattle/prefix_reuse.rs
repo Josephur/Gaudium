@@ -109,6 +109,20 @@ fn where_a_prompt_goes_on_is_the_same() {
 }
 
 #[test]
+fn transient_read_matches_rattle() {
+    for full in [0, 128, 1024, 4096, u64::MAX] {
+        for resident in [0, 16, 32, 64, 128, 1024, full, u64::MAX] {
+            for rows in (0..=1025).chain([full, resident, u64::MAX]) {
+                alike(
+                    || v::pc_transient_read(rows, full, resident),
+                    || reuse::transient_read(rows, full, resident),
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn physical_width_matches_rattle() {
     let edges = [0, 1, 16, 17, 45, 64, 127, 128, 129, 1023, 1024, 1025, u64::MAX - 1, u64::MAX];
     for real in edges {

@@ -798,11 +798,14 @@ impl DirectStageBackend {
             if prompt_first {
                 self.prewarm_hot_prefill_programs()?;
             }
+            // A failed optional read can clear the width after decode has
+            // already deferred its partial steps. Finish the set in that case.
+            let deferred_partial = self.prefill_options.resident_tail != 0;
             self.with_step_memory(Self::prewarm_hot_decode_programs)?;
             if !prompt_first {
                 self.prewarm_hot_prefill_programs()?;
             }
-            if self.prefill_options.resident_tail != 0 {
+            if deferred_partial {
                 self.with_step_memory(Self::prewarm_partial_steps)?;
             }
         }

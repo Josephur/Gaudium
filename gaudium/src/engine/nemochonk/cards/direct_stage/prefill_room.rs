@@ -279,7 +279,13 @@ impl DirectStageBackend {
         let tiles = self.prefill_options.tiles;
         if self.bypass_decode_cache {
             Ok(Keep::Never)
-        } else if one || !(tiles.pool_pin || tiles.share_lanes) || key.expert_class != ExpertClass::Reading || self.wide_moe_cache.contains(key) {
+        } else if one || key.expert_class != ExpertClass::Reading || self.wide_moe_cache.contains(key) {
+            Ok(Keep::Always)
+        } else if self.prefill_options.resident_tail != 0 && crate::decisions::pc_transient_read(
+            u64::from(key.sub_rows), u64::from(self.max_wide_sub_rows()), u64::from(self.prefill_options.resident_tail),
+        ) {
+            Ok(Keep::Never)
+        } else if !(tiles.pool_pin || tiles.share_lanes) {
             Ok(Keep::Always)
         } else {
             self.width_kept(key.sub_rows)

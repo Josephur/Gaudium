@@ -328,6 +328,22 @@ pub fn pc_ring_after(prev_from: u64, resume: u64, written_end: u64, ring_rows: u
     }
 }
 
+/// With a resident suffix, release a newly built read that uses neither warm width.
+/// The caller excludes writes, hits and programs needed to resume a read.
+#[inline]
+pub const fn pc_transient_read(rows: u64, full: u64, resident: u64) -> bool {
+    resident != 0 && rows != full && rows != resident
+}
+
+#[test]
+fn a_one_use_read_cannot_replace_a_resident_width() {
+    for rows in 1..=1024 {
+        assert!(!pc_transient_read(rows, 1024, 0));
+        assert_eq!(pc_transient_read(rows, 1024, 128), !matches!(rows, 128 | 1024));
+        assert_eq!(pc_transient_read(rows, 1024, 1024), rows != 1024);
+    }
+}
+
 /// Physical prompt-tile width for `real_rows` live rows within `capacity` available physical rows:
 /// chooses the caller-supplied `resident` width when `real_rows > 0`, `resident > 0`, and
 /// `real_rows <= resident <= capacity`; otherwise falls back to `canonical`.

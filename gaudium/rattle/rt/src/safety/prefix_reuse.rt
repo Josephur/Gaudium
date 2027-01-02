@@ -225,6 +225,15 @@ pub(crate) fn may_evict(pins: u64, busy: bool, target: bool) -> bool
     pins == 0 && !busy && !target
 }
 
+/// New, non-resumable prompt reads only. Zero means the ordinary cache policy.
+pub(crate) fn transient_read(rows: u64, full: u64, resident: u64) -> bool
+    ensures enabled { result ≡ true → resident ≢ 0 }
+    ensures neither_warm_width { result ≡ true → (rows ≢ full) × (rows ≢ resident) }
+    ensures every_other_width { resident ≢ 0 → rows ≢ full → rows ≢ resident → result ≡ true }
+{
+    resident != 0 && rows != full && rows != resident
+}
+
 /// `pc_physical_width`: physical prompt-tile width for `real_rows` live rows within `capacity`
 /// available physical rows. Takes the caller-chosen `resident` width when `real_rows > 0`,
 /// `resident > 0`, and `real_rows <= resident <= capacity`; otherwise falls back to `canonical`.
@@ -347,6 +356,11 @@ pub extern "C" fn gr_reuse_may_restore(readable: bool, best: u64, offered: u64, 
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_reuse_may_evict(pins: u64, busy: bool, target: bool) -> bool {
     may_evict(pins, busy, target)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_transient_read(rows: u64, full: u64, resident: u64) -> bool {
+    transient_read(rows, full, resident)
 }
 
 #[unsafe(no_mangle)]
