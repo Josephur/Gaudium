@@ -805,11 +805,13 @@ pub(super) fn print_tail() {
          \x20                       on 256/512/1024-row cached tiles and routed activations where\n\
          \x20                       they fit in 1-8 row joined V2 steps, default 0,\n\
          \x20                       GAUDIUM_NEMO_V2_COMPACT_MME=0|1 overrides V2 FP8-143 SRAM-B routing.\n\
-         \x20                       Unset routes full 4,096-row prompt tiles on qualified four-card\n\
-         \x20                       Flash hybrid loads with one lane, built-in MTP and two resident\n\
-         \x20                       tile widths. Other programs stay static. Use 0 for all static\n\
-         \x20                       products or 1 to try routing all eligible programs from 16 rows.\n\
-         \x20                       Both controllers must support the layout and routing must fit.\n\
+         \x20                       Unset routes eligible prompt tiles on four-card Flash hybrid\n\
+         \x20                       loads with built-in MTP and the wide command area. One lane\n\
+         \x20                       can route full 4,096-row tiles. One or more lanes can route\n\
+         \x20                       1,024-row tiles in 64-row slots within the original scratch.\n\
+         \x20                       Both controllers must support the layout. Other programs\n\
+         \x20                       stay static. Use 0 for all static products or 1 to try routing\n\
+         \x20                       all eligible programs from 16 rows at the requested slot height.\n\
          \x20                       Joined writing keeps single-chunk blocks embedded static,\n\
          \x20                       GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a\n\
          \x20                       transfer overlaps the work on the next tile or step (default 0: one),\n\

@@ -2224,11 +2224,13 @@ Generate options:
                         on 256/512/1024-row cached tiles and routed activations where
                         they fit in 1-8 row joined V2 steps, default 0,
                         GAUDIUM_NEMO_V2_COMPACT_MME=0|1 overrides V2 FP8-143 SRAM-B routing.
-                        Unset routes full 4,096-row prompt tiles on qualified four-card
-                        Flash hybrid loads with one lane, built-in MTP and two resident
-                        tile widths. Other programs stay static. Use 0 for all static
-                        products or 1 to try routing all eligible programs from 16 rows.
-                        Both controllers must support the layout and routing must fit.
+                        Unset routes eligible prompt tiles on four-card Flash hybrid
+                        loads with built-in MTP and the wide command area. One lane
+                        can route full 4,096-row tiles. One or more lanes can route
+                        1,024-row tiles in 64-row slots within the original scratch.
+                        Both controllers must support the layout. Other programs
+                        stay static. Use 0 for all static products or 1 to try routing
+                        all eligible programs from 16 rows at the requested slot height.
                         Joined writing keeps single-chunk blocks embedded static,
                         GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a
                         transfer overlaps the work on the next tile or step (default 0: one),
