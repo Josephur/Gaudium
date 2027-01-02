@@ -53,6 +53,9 @@ pub(crate) trait Resident {
     fn control_pages(&self) -> Option<usize> {
         None
     }
+    fn command_pool_pages(&self) -> Option<(usize, usize)> {
+        None
+    }
     // "serving", or what the control runs instead of the program a load serves by default.
     fn control_is(&self) -> String {
         "serving".into()
@@ -163,22 +166,397 @@ impl Config {
         Ok(cfg)
     }
 }
-use g2cf_exec::packets::dag::Operation;
+use g2cf_exec::{
+    kernel::Kernel as KernelObject,
+    packets::dag::Operation,
+    runtime::dag::{DagBinder, StagedKernel},
+    tpc::{Cache, IndexSpace, KernelSpec, Launch as TpcLaunch, Tensor, U32Slice},
+};
 use plan::{Phase, Trial};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{ErrorKind, Write},
     path::Path,
+    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 fn hash(data: &[u8]) -> String {
-    g2cf_proto::crypto::sha384(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex_bytes(&g2cf_proto::crypto::sha384(data))
 }
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn parse_hex_pin(hex: &str) -> Result<[u8; 48], String> {
+    if hex.len() != 96 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("kernel pin must be 96 lowercase hex digits (SHA-384)".into());
+    }
+    let mut out = [0u8; 48];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+            .map_err(|_| "invalid kernel pin hex".to_string())?;
+    }
+    Ok(out)
+}
+
+/// Real host-RAM ceiling for cached replacement ELFs in long-running sessions.
+const HOST_IMAGE_BUDGET: usize = 32 << 20;
+
+#[derive(Clone)]
+pub(crate) struct StagedCode {
+    pub(crate) elf: Arc<[u8]>,
+    pub(crate) handle: StagedKernel,
+    pub(crate) pin: [u8; 48],
+}
+
+#[derive(Clone, Copy)]
+struct KnownContract {
+    spec: KernelSpec<'static>,
+    words: Option<U32Slice>,
+}
+
+#[derive(Clone)]
+struct KernelBind {
+    file: String,
+    pin: [u8; 48],
+    replaced: bool,
+}
+
+type TpcKey = (Vec<u32>, Vec<u32>);
+
+fn tpc_key(launch: &TpcLaunch) -> TpcKey {
+    (launch.program().to_vec(), launch.context().as_slice().to_vec())
+}
+
+#[derive(Clone)]
+struct TpcLaunchInfo {
+    file: &'static str,
+    orig_pin: [u8; 48],
+    spec: KernelSpec<'static>,
+    words: Option<U32Slice>,
+    args: Vec<Tensor>,
+    scalars: Vec<u32>,
+    space: IndexSpace,
+}
+
+// TODO(proof #1217): accepts nonempty `.text` strictly below 65,536 bytes (64 KiB) and reports exact size and overage otherwise.
+fn check_text_size(file: &str, text_len: usize) -> Result<(), String> {
+    if text_len == 0 {
+        return Err(format!("{file} .text section is empty"));
+    }
+    if text_len > 65536 {
+        return Err(format!(
+            "{file} .text is {text_len} bytes ({} bytes over the 64 KiB / 65536 B limit; must be < 65536 B)",
+            text_len - 65536
+        ));
+    }
+    if text_len == 65536 {
+        return Err(format!(
+            "{file} .text is 65536 bytes (at the 64 KiB / 65536 B cap; must be strictly < 65536 B, trim at least 32 B)"
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct KernelPool {
+    known: BTreeMap<&'static str, Vec<KnownContract>>,
+    images: BTreeMap<(String, [u8; 48]), Arc<[u8]>>,
+    image_order: VecDeque<(String, [u8; 48])>,
+    image_paths: BTreeMap<(String, [u8; 48]), PathBuf>,
+    image_bytes: usize,
+    staged: BTreeMap<(String, [u8; 48]), StagedCode>,
+    staged_code_pages: usize,
+    control_cmd_pages: usize,
+}
+
+impl KernelPool {
+    fn register(&mut self, file: &'static str, spec: KernelSpec<'static>, words: Option<U32Slice>) {
+        let entry = self.known.entry(file).or_default();
+        let dup = entry.iter().any(|c| {
+            c.spec.text_sha384 == spec.text_sha384
+                && c.spec.operands == spec.operands
+                && c.spec.scalar_words == spec.scalar_words
+                && std::ptr::fn_addr_eq(c.spec.validate, spec.validate)
+                && c.words == words
+        });
+        if !dup {
+            entry.push(KnownContract { spec, words });
+        }
+    }
+
+    fn verify_against_known(
+        &self,
+        k: &plan::Kernel,
+        raw: &[u8],
+        kernels_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        if let Some(contracts) = self.known.get(k.file.as_str()) {
+            if contracts.iter().any(|c| c.spec.text_sha384 == k.pin) {
+                return Err(format!("{} is identical to the control", k.file));
+            }
+            for c in contracts {
+                let spec = KernelSpec {
+                    text_sha384: k.pin,
+                    ..c.spec
+                };
+                super::direct_abi::admit_object(&k.file, spec, raw, c.words)
+                    .map_err(|e| format!("{} authentication failed: {e}", k.file))?;
+            }
+        } else if let Some(dir) = kernels_dir.filter(|d| !d.as_os_str().is_empty()) {
+            let orig_path = dir.join(&k.file);
+            let orig_raw =
+                fs::read(&orig_path).map_err(|_| format!("unknown kernel {}", k.file))?;
+            let orig_text = KernelObject::elf(&orig_raw, ".text")
+                .map_err(|e| format!("{}: {e}", k.file))?;
+            if g2cf_proto::crypto::sha384(orig_text.text()) == k.pin {
+                return Err(format!("{} is identical to the control", k.file));
+            }
+        } else if !self.known.is_empty() {
+            return Err(format!("unknown kernel {}", k.file));
+        }
+        Ok(())
+    }
+
+    // TODO(proof #1217): only a bounded, independently pinned text with the original argument contract can enter the pool, bounded in host RAM by HOST_IMAGE_BUDGET.
+    fn check_file(
+        &mut self,
+        path: &Path,
+        k: &plan::Kernel,
+        kernels_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        let map_key = (k.file.clone(), k.pin);
+        if let Some(cached) = self.images.get(&map_key).cloned() {
+            return self.verify_against_known(k, &cached, kernels_dir);
+        }
+        let meta = path
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.len() == 0 || meta.len() > 2 << 20 {
+            return Err(format!("{}: kernel object must be 1..=2097152 bytes", path.display()));
+        }
+        let raw = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = KernelObject::elf(&raw, ".text").map_err(|e| format!("{}: {e}", k.file))?;
+        check_text_size(&k.file, text.text().len())?;
+        if !text
+            .stale_addresses()
+            .map_err(|e| format!("{}: {e}", k.file))?
+            .is_empty()
+        {
+            return Err(format!("{} has a stale scalar address hazard", k.file));
+        }
+        if g2cf_proto::crypto::sha384(text.text()) != k.pin {
+            return Err(format!("{} text pin mismatch", k.file));
+        }
+        self.verify_against_known(k, &raw, kernels_dir)?;
+        let len = raw.len();
+        while self.image_bytes.saturating_add(len) > HOST_IMAGE_BUDGET {
+            let Some(old) = self.image_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.images.remove(&old) {
+                self.image_bytes = self.image_bytes.saturating_sub(evicted.len());
+            }
+        }
+        if self.image_bytes.saturating_add(len) > HOST_IMAGE_BUDGET {
+            return Err("kernel object exceeds 32 MiB host budget".into());
+        }
+        self.image_paths.insert(map_key.clone(), path.to_path_buf());
+        self.images.insert(map_key.clone(), raw.into());
+        self.image_order.push_back(map_key);
+        self.image_bytes += len;
+        Ok(())
+    }
+
+    fn elf(&mut self, k: &plan::Kernel) -> Result<Arc<[u8]>, String> {
+        let map_key = (k.file.clone(), k.pin);
+        if let Some(elf) = self.images.get(&map_key).cloned() {
+            self.verify_against_known(k, &elf, None)?;
+            return Ok(elf);
+        }
+        let path = self
+            .image_paths
+            .get(&map_key)
+            .ok_or_else(|| format!("unchecked TPC variant {}", k.file))?
+            .clone();
+        self.check_file(&path, k, None)?;
+        self.images
+            .get(&map_key)
+            .cloned()
+            .ok_or_else(|| format!("unchecked TPC variant {}", k.file))
+    }
+
+    // TODO(proof #1217): a new pin gets its own SDK-verified code window only when real free command pages preserve `control_cmd_pages` safety headroom.
+    fn stage_all(
+        &mut self,
+        s: &mut DagSession,
+        kernels: &[plan::Kernel],
+    ) -> Result<BTreeMap<String, StagedCode>, RebindError> {
+        let mut out = BTreeMap::new();
+        if kernels.is_empty() {
+            return Ok(out);
+        }
+        let new_kernels = kernels
+            .iter()
+            .filter(|k| {
+                self.known
+                    .get(k.file.as_str())
+                    .is_some_and(|c| !c.is_empty())
+                    && !self.staged.contains_key(&(k.file.clone(), k.pin))
+            })
+            .count();
+        if new_kernels > 0 {
+            let slots = plan::code_slots_left(s.total_command_pages(), self.control_cmd_pages);
+            if new_kernels > slots {
+                return Err(RebindError::Refused(
+                    format!("code-budget-full: need {new_kernels} kernel slot(s), {slots} left")
+                        .into(),
+                ));
+            }
+        }
+        for k in kernels {
+            let map_key = (k.file.clone(), k.pin);
+            if let Some(code) = self.staged.get(&map_key).cloned() {
+                out.insert(k.file.clone(), code);
+                continue;
+            }
+            let Some(first) = self
+                .known
+                .get(k.file.as_str())
+                .and_then(|c| c.first())
+                .copied()
+            else {
+                // Valid engine kernel in `kernels_dir`, but never loaded by this checkpoint/precision:
+                // 0 launch sites exist on the resident session, so skip card staging and let sample-0
+                // observe 0 binds (`unused-kernel`), matching `rapid/program.rs`.
+                continue;
+            };
+            let elf = self.elf(k).map_err(|e| RebindError::Refused(e.into()))?;
+            let spec = KernelSpec {
+                text_sha384: k.pin,
+                ..first.spec
+            };
+            let auth = super::direct_abi::admit_object(&k.file, spec, &elf, first.words)
+                .map_err(|e| RebindError::Refused(e.into()))?;
+            if plan::code_slots_left(s.total_command_pages(), self.control_cmd_pages) == 0 {
+                return Err(RebindError::Refused(
+                    "code-budget-full: card kernel code pool reached its safety headroom; drain and reload"
+                        .into(),
+                ));
+            }
+            let free_before = s.free_command_pages();
+            let handle = s.stage_kernel(&auth).map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("shared HBM top pages occupied")
+                    || msg.contains("insufficient shared HBM for kernel code window")
+                    || msg.contains("shared pool code underflow")
+                {
+                    RebindError::Refused(format!("code-budget-full: {msg}").into())
+                } else {
+                    prepare_error(e.into())
+                }
+            })?;
+            self.staged_code_pages += free_before.saturating_sub(s.free_command_pages());
+            let code = StagedCode {
+                elf,
+                handle,
+                pin: k.pin,
+            };
+            self.staged.insert(map_key, code.clone());
+            out.insert(k.file.clone(), code);
+        }
+        Ok(out)
+    }
+
+    fn reset_session(&mut self) {
+        self.staged.clear();
+        self.staged_code_pages = 0;
+        self.control_cmd_pages = 0;
+    }
+}
+
+thread_local! {static POOL: RefCell<KernelPool> = RefCell::new(KernelPool::default());}
+
+pub(crate) fn register_kernel(
+    file: &'static str,
+    spec: KernelSpec<'static>,
+    words: Option<U32Slice>,
+) {
+    POOL.with_borrow_mut(|pool| pool.register(file, spec, words));
+}
+
+pub(crate) fn free_command_pages(s: &DagSession) -> usize {
+    s.free_command_pages() + POOL.with_borrow(|pool| pool.staged_code_pages)
+}
+
+pub(crate) fn active_kernel(file: &str) -> Option<StagedCode> {
+    ACTIVE.with_borrow(|a| {
+        let b = a.as_ref()?;
+        if b.skip_replace || b.unmeasured {
+            return None;
+        }
+        b.staged_kernels.get(file).cloned()
+    })
+}
+
+pub(crate) fn note_kernel_bind(file: &str, pin: [u8; 48], replaced: bool) {
+    ACTIVE.with_borrow_mut(|a| {
+        let Some(b) = a else { return };
+        if b.skip_replace || b.unmeasured {
+            return;
+        }
+        b.cur_kernels.push(KernelBind {
+            file: file.to_owned(),
+            pin,
+            replaced,
+        });
+    });
+}
+
+pub(crate) fn stage_active_kernels(s: &mut DagSession) -> Result<(), RebindError> {
+    let kernels = ACTIVE.with_borrow(|a| {
+        a.as_ref()
+            .map(|b| b.kernels.clone())
+            .unwrap_or_default()
+    });
+    let staged = POOL.with_borrow_mut(|pool| pool.stage_all(s, &kernels))?;
+    ACTIVE.with_borrow_mut(|a| {
+        if let Some(b) = a {
+            b.staged_kernels = staged;
+        }
+    });
+    Ok(())
+}
+
+pub(crate) fn record_tpc_launch(
+    launch: &TpcLaunch,
+    file: &'static str,
+    spec: KernelSpec<'static>,
+    words: Option<U32Slice>,
+    args: &[Tensor],
+    scalars: &[u32],
+    space: IndexSpace,
+) {
+    PROGRAMS.with_borrow_mut(|p| {
+        let Some(p) = p.as_mut().filter(|p| !p.rebuilding_overlay) else {
+            return;
+        };
+        p.cur_tpc.insert(
+            tpc_key(launch),
+            TpcLaunchInfo {
+                file,
+                orig_pin: spec.text_sha384,
+                spec,
+                words,
+                args: args.to_vec(),
+                scalars: scalars.to_vec(),
+                space,
+            },
+        );
+    });
+}
+
 #[derive(Default)]
 struct Binding {
     rows: usize,
@@ -188,8 +566,15 @@ struct Binding {
     prefix: usize,
     weights: plan::Weights,
     orders: plan::Orders,
+    kernels: Vec<plan::Kernel>,
+    staged_kernels: BTreeMap<String, StagedCode>,
     issued: Vec<Graph>,
     pending: BTreeMap<u64, (usize, Graph)>,
+    cur_kernels: Vec<KernelBind>,
+    pending_kernels: BTreeMap<u64, Vec<KernelBind>>,
+    issued_kernels: Vec<KernelBind>,
+    skip_replace: bool,
+    unmeasured: bool,
     next_slot: usize,
     selected: BTreeSet<usize>,
     used: BTreeSet<usize>,
@@ -228,21 +613,41 @@ fn read_shape(shape: &str) -> CardResult<Vec<plan::Work>> {
 struct Evidence {
     hits: BTreeSet<String>,
     catalog: Catalog,
+    seen_kernels: BTreeMap<String, (usize, [u8; 48])>,
+    targets: BTreeMap<String, (usize, [u8; 48])>,
     encoded: Vec<u8>,
     nodes: usize,
     moved: usize,
     graphs: usize,
+    binds: usize,
+}
+
+impl Evidence {
+    fn kernels_tsv(&self) -> String {
+        self.seen_kernels
+            .iter()
+            .map(|(file, (count, pin))| format!("{file}\t{count}\t{}\n", hex_bytes(pin)))
+            .collect()
+    }
 }
 
 impl Binding {
     fn submit(&mut self, address: u64) {
+        if self.unmeasured {
+            return;
+        }
         if let Some((slot, graph)) = self.pending.remove(&address) {
             self.used.insert(slot);
             self.issued.push(graph);
         }
+        if let Some(ks) = self.pending_kernels.remove(&address) {
+            self.issued_kernels.extend(ks);
+        }
     }
     fn evidence(&mut self) -> Evidence {
         self.pending.clear();
+        self.pending_kernels.clear();
+        self.cur_kernels.clear();
         let mut e = Evidence::default();
         for Graph { key, shape, order } in self.issued.drain(..) {
             e.encoded.extend(key.bytes());
@@ -256,6 +661,22 @@ impl Binding {
                 e.encoded.extend(j.to_le_bytes());
                 e.moved += usize::from(i != j);
             }
+        }
+        for kb in self.issued_kernels.drain(..) {
+            e.seen_kernels
+                .entry(kb.file.clone())
+                .or_insert((0, kb.pin))
+                .0 += 1;
+            if kb.replaced {
+                e.targets.entry(kb.file).or_insert((0, kb.pin)).0 += 1;
+                e.binds += 1;
+            }
+        }
+        for (file, &(count, pin)) in &e.targets {
+            e.encoded.extend((file.len() as u64).to_le_bytes());
+            e.encoded.extend(file.as_bytes());
+            e.encoded.extend((count as u64).to_le_bytes());
+            e.encoded.extend(pin);
         }
         e
     }
@@ -352,8 +773,18 @@ pub(crate) fn rollback(mark: usize) {
     ACTIVE.with_borrow_mut(|a| {
         if let Some(b) = a {
             b.issued.truncate(mark);
+            b.cur_kernels.clear();
+            b.skip_replace = false;
         }
     });
+}
+pub(crate) fn begin_eager_prepare() -> usize {
+    ACTIVE.with_borrow_mut(|a| {
+        let Some(b) = a else { return 0 };
+        b.cur_kernels.clear();
+        b.skip_replace = !b.selected.is_empty() && !b.selected.contains(&(b.next_slot + 1));
+        b.issued.len()
+    })
 }
 
 // Eager binders can prepare more shapes than the replay will use. The live command
@@ -362,6 +793,9 @@ pub(crate) fn eager(nodes: Vec<Node>, step: bool) -> Result<Vec<Node>, String> {
     let selected = ACTIVE.with_borrow_mut(|a| {
         let Some(b) = a else { return false };
         b.next_slot += 1;
+        if !(b.rows > 1 || step) {
+            b.cur_kernels.clear();
+        }
         b.selected.is_empty() || b.selected.contains(&b.next_slot)
     });
     issue_if(nodes, |rows, _| selected && (rows > 1 || step))
@@ -369,15 +803,67 @@ pub(crate) fn eager(nodes: Vec<Node>, step: bool) -> Result<Vec<Node>, String> {
 pub(crate) fn prepared(mark: usize, address: Option<u64>) {
     ACTIVE.with_borrow_mut(|a| {
         let Some(b) = a else { return };
+        b.skip_replace = false;
+        let cur_ks = std::mem::take(&mut b.cur_kernels);
         let graph = (b.issued.len() > mark).then(|| b.issued.pop().unwrap());
         if let Some(addr) = address {
             // A released spare may have occupied this very span earlier in the build.
             b.pending.remove(&addr);
+            b.pending_kernels.remove(&addr);
             if let Some(graph) = graph {
                 b.pending.insert(addr, (b.next_slot, graph));
             }
+            if !cur_ks.is_empty() {
+                b.pending_kernels.insert(addr, cur_ks);
+            }
         }
     });
+}
+pub(crate) fn prepared_kernels(address: Option<u64>) {
+    ACTIVE.with_borrow_mut(|a| {
+        let Some(b) = a else { return };
+        let cur_ks = std::mem::take(&mut b.cur_kernels);
+        if let Some(addr) = address {
+            b.pending_kernels.remove(&addr);
+            if !cur_ks.is_empty() {
+                b.pending_kernels.insert(addr, cur_ks);
+            }
+        }
+    });
+}
+pub(crate) fn forget_kernels(addrs: impl IntoIterator<Item = u64>) {
+    ACTIVE.with_borrow_mut(|a| {
+        let Some(b) = a else { return };
+        b.cur_kernels.clear();
+        for addr in addrs {
+            b.pending_kernels.remove(&addr);
+        }
+    });
+}
+pub(crate) fn submitted_kernels(seq: &[&PreparedDag]) {
+    ACTIVE.with_borrow_mut(|a| {
+        let Some(b) = a else { return };
+        if b.unmeasured || b.pending_kernels.is_empty() {
+            return;
+        }
+        for dag in seq {
+            if let Some(ks) = b.pending_kernels.remove(&dag.command_span().address()) {
+                b.issued_kernels.extend(ks);
+            }
+        }
+    });
+}
+fn unmeasured<T>(f: impl FnOnce() -> T) -> T {
+    let prev = ACTIVE.with_borrow_mut(|a| {
+        a.as_mut().map(|b| std::mem::replace(&mut b.unmeasured, true))
+    });
+    let out = f();
+    ACTIVE.with_borrow_mut(|a| {
+        if let (Some(b), Some(p)) = (a.as_mut(), prev) {
+            b.unmeasured = p;
+        }
+    });
+    out
 }
 
 // A load that makes spare programs while command pages are left makes, under a candidate, the spare
@@ -407,7 +893,7 @@ pub(crate) fn note(key: &str, value: &str) {
 pub(crate) fn submitted(seq: &[&g2cf_exec::runtime::dag::PreparedDag]) {
     ACTIVE.with_borrow_mut(|a| {
         let Some(b) = a else { return };
-        if b.pending.is_empty() {
+        if b.unmeasured || (b.pending.is_empty() && b.pending_kernels.is_empty()) {
             return;
         }
         for dag in seq {
@@ -486,31 +972,78 @@ pub(crate) enum Mode {
 struct Recipe {
     nodes: Vec<Node>,
     mode: Mode,
+    tpc_map: BTreeMap<TpcKey, TpcLaunchInfo>,
+}
+
+impl Recipe {
+    fn kernel_binds(
+        &self,
+        nodes: &[Node],
+        active: &BTreeMap<String, StagedCode>,
+    ) -> Vec<KernelBind> {
+        let mut out = Vec::new();
+        for n in nodes {
+            if let Operation::Tpc(launch) = &n.op {
+                if let Some(info) = self.tpc_map.get(&tpc_key(launch)) {
+                    if let Some(code) = active.get(info.file) {
+                        out.push(KernelBind {
+                            file: info.file.to_owned(),
+                            pin: code.pin,
+                            replaced: true,
+                        });
+                    } else {
+                        out.push(KernelBind {
+                            file: info.file.to_owned(),
+                            pin: info.orig_pin,
+                            replaced: false,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 #[derive(Default)]
 struct Programs {
+    cur_tpc: BTreeMap<TpcKey, TpcLaunchInfo>,
     next: Option<Recipe>,
     recipes: BTreeMap<u64, Recipe>,
     replacements: overlay::Overlay<PreparedDag>,
     // In a replay: the candidate's order of each program it changes, for one that left the card.
     orders: BTreeMap<u64, Vec<Node>>,
+    active_kernels: BTreeMap<String, StagedCode>,
+    rebuilding_overlay: bool,
     measuring: bool,
 }
 thread_local! {static PROGRAMS: RefCell<Option<Programs>> = const { RefCell::new(None) };}
 
 pub(crate) fn recording<T>(load: impl FnOnce() -> T) -> T {
     PROGRAMS.set(Some(Programs::default()));
+    POOL.with_borrow_mut(KernelPool::reset_session);
     let result = load();
     PROGRAMS.take();
+    POOL.with_borrow_mut(KernelPool::reset_session);
     result
 }
 pub(crate) fn record(nodes: Vec<Node>, mode: impl FnOnce() -> Mode) -> Vec<Node> {
     PROGRAMS.with_borrow_mut(|p| {
         if let Some(p) = p {
+            let cur = std::mem::take(&mut p.cur_tpc);
+            let mut tpc_map = BTreeMap::new();
+            for n in &nodes {
+                if let Operation::Tpc(launch) = &n.op {
+                    let k = tpc_key(launch);
+                    if let Some(info) = cur.get(&k) {
+                        tpc_map.insert(k, info.clone());
+                    }
+                }
+            }
             p.next = Some(Recipe {
                 nodes: nodes.clone(),
                 mode: mode(),
+                tpc_map,
             });
         }
     });
@@ -573,20 +1106,63 @@ fn place(
     key: u64,
     recipe: &Recipe,
     nodes: &[Node],
+    active_kernels: &BTreeMap<String, StagedCode>,
     paging: bool,
 ) -> Result<(), RebindError> {
+    let rebind_nodes =
+        |binder: &DagBinder<'_>| -> Result<Vec<Node>, Box<dyn std::error::Error>> {
+            if active_kernels.is_empty() {
+                return Ok(nodes.to_vec());
+            }
+            let mut out = Vec::with_capacity(nodes.len());
+            for n in nodes {
+                let op = match &n.op {
+                    Operation::Tpc(launch) => match recipe
+                        .tpc_map
+                        .get(&tpc_key(launch))
+                        .and_then(|info| active_kernels.get(info.file).map(|code| (info, code)))
+                    {
+                        Some((info, code)) => {
+                            let spec = KernelSpec {
+                                text_sha384: code.pin,
+                                ..info.spec
+                            };
+                            let auth = super::direct_abi::admit_object(
+                                info.file,
+                                spec,
+                                &code.elf,
+                                info.words,
+                            )?;
+                            Operation::Tpc(binder.tpc_launch(
+                                code.handle,
+                                &auth,
+                                &info.args,
+                                &info.scalars,
+                                info.space,
+                                Cache::Prefetch,
+                            )?)
+                        }
+                        None => n.op.clone(),
+                    },
+                    _ => n.op.clone(),
+                };
+                out.push(Node {
+                    op,
+                    after: n.after.clone(),
+                });
+            }
+            Ok(out)
+        };
     let dag = held.place(
         key,
         paging,
         s,
         |s| {
             let prepared = match &recipe.mode {
-                Mode::Tiled => s.prepare_tiled_mixed_pipeline(|_| Ok(nodes.to_vec())),
-                Mode::Reusing(reuse) => {
-                    s.prepare_tiled_windows_reusing(reuse, |_| Ok(nodes.to_vec()))
-                }
+                Mode::Tiled => s.prepare_tiled_mixed_pipeline(rebind_nodes),
+                Mode::Reusing(reuse) => s.prepare_tiled_windows_reusing(reuse, rebind_nodes),
                 Mode::Parallel(pairs) => {
-                    s.prepare_parallel_gemms(|_| Ok((nodes.to_vec(), pairs.clone())))
+                    s.prepare_parallel_gemms(|b| Ok((rebind_nodes(b)?, pairs.clone())))
                 }
             };
             prepared.map_err(prepare_error)
@@ -652,11 +1228,15 @@ pub(crate) fn bind_selected(
     s: &mut DagSession,
     before: impl Fn() -> CardResult<()>,
 ) -> Result<(), RebindError> {
+    before().map_err(RebindError::Fatal)?;
+    stage_active_kernels(s)?;
+    let staged = ACTIVE.with_borrow(|v| v.as_ref().unwrap().staged_kernels.clone());
     let paging = replaying();
     PROGRAMS.with_borrow_mut(|p| {
         let p = p
             .as_mut()
             .ok_or_else(|| RebindError::Fatal("missing serving programs".into()))?;
+        p.active_kernels = staged;
         let selected = ACTIVE.with_borrow(|v| v.as_ref().unwrap().selected.clone());
         for slot in selected {
             let key = slot as u64;
@@ -666,7 +1246,9 @@ pub(crate) fn bind_selected(
                 .ok_or_else(|| RebindError::Fatal("missing serving recipe".into()))?;
             before().map_err(RebindError::Fatal)?;
             let nodes = ordered(recipe)?;
-            let changed = ACTIVE.with_borrow_mut(|v| {
+            let kbinds = recipe.kernel_binds(&nodes, &p.active_kernels);
+            let kernel_changed = kbinds.iter().any(|kb| kb.replaced);
+            let order_changed = ACTIVE.with_borrow_mut(|v| {
                 let b = v.as_mut().unwrap();
                 let graph = b
                     .issued
@@ -674,12 +1256,26 @@ pub(crate) fn bind_selected(
                     .ok_or_else(|| RebindError::Fatal("empty serving program".into()))?;
                 let changed = graph.order.iter().enumerate().any(|(i, &j)| i != j);
                 b.pending.insert(key, (slot, graph));
+                if !kbinds.is_empty() {
+                    b.pending_kernels.insert(key, kbinds);
+                }
                 Ok(changed)
             })?;
-            if !changed {
+            if !order_changed && !kernel_changed {
                 continue;
             }
-            place(s, &mut p.replacements, key, recipe, &nodes, paging)?;
+            p.rebuilding_overlay = true;
+            let placed = place(
+                s,
+                &mut p.replacements,
+                key,
+                recipe,
+                &nodes,
+                &p.active_kernels,
+                paging,
+            );
+            p.rebuilding_overlay = false;
+            placed?;
             if paging {
                 p.orders.insert(key, nodes);
             }
@@ -692,6 +1288,7 @@ pub(crate) fn retire_selected(s: &mut DagSession, free: &mut Option<usize>) -> C
     PROGRAMS.with_borrow_mut(|p| -> CardResult<()> {
         let p = p.as_mut().ok_or("missing serving programs")?;
         p.orders.clear();
+        p.active_kernels.clear();
         let returned = p.replacements.returned();
         if returned > 0 {
             eprintln!("[gaudium] Rapid replay: {returned} times a program of the candidate came back to the card, for want of command pages beside the load's own");
@@ -703,7 +1300,7 @@ pub(crate) fn retire_selected(s: &mut DagSession, free: &mut Option<usize>) -> C
         }
         Ok(())
     })?;
-    Ok(check_pages(free, s.free_command_pages())?)
+    Ok(check_pages(free, free_command_pages(s))?)
 }
 
 pub(crate) fn measured<T>(f: impl FnOnce() -> T) -> T {
@@ -722,16 +1319,32 @@ pub(crate) fn submit(s: &mut DagSession, dag: &PreparedDag) -> CardResult<RunRep
             let first = ACTIVE.with_borrow_mut(|v| {
                 let b = v.as_mut().unwrap();
                 b.submit(key);
-                b.selected.is_empty() && b.used.insert(key as usize)
+                b.selected.is_empty() && !b.unmeasured && b.used.insert(key as usize)
             });
             if first {
                 ordered(recipe).map_err(RebindError::cause)?;
+                let kbinds = recipe.kernel_binds(&recipe.nodes, &p.active_kernels);
+                if !kbinds.is_empty() {
+                    ACTIVE.with_borrow_mut(|v| {
+                        v.as_mut().unwrap().issued_kernels.extend(kbinds);
+                    });
+                }
             }
             // In a replay the candidate's program may have left the card for another of its own.
             if p.replacements.left(key) {
                 let nodes = p.orders.get(&key).ok_or("a Rapid program left the card without its order")?;
-                place(s, &mut p.replacements, key, recipe, nodes, true)
-                    .map_err(RebindError::cause)?;
+                p.rebuilding_overlay = true;
+                let placed = place(
+                    s,
+                    &mut p.replacements,
+                    key,
+                    recipe,
+                    nodes,
+                    &p.active_kernels,
+                    true,
+                );
+                p.rebuilding_overlay = false;
+                placed.map_err(RebindError::cause)?;
             }
         }
         s.run(p.replacements.held(key).unwrap_or(dag))
@@ -853,14 +1466,17 @@ impl Config {
                 || t.merge
                 || t.pipeline.is_some_and(|v| v != 1)
                 || t.tile != t.rows.min(1024)
-                || !t.kernels.is_empty()
                 || (t.replay.is_none()
                     && ((t.phase == Phase::Decode && (t.rows != 1 || t.prefix == 0))
                         || (t.phase == Phase::Prefill && t.prefix != 0)))
             {
-                return Err("use priority or captured orders, prefill from zero, a single decode row after a prefix, or a replay".into());
+                return Err("use priority, captured orders or TPC kernels, prefill from zero, a single decode row after a prefix, or a replay".into());
             }
             self.session.orders(n, t)?;
+            for k in &t.kernels {
+                let obj_path = self.session.dir(n).join(format!("{}.o", hex_bytes(&k.pin)));
+                POOL.with_borrow_mut(|pool| pool.check_file(&obj_path, k, Some(&self.kernels)))?;
+            }
         }
         Ok((hash(raw.as_bytes()), trials, samples))
     }
@@ -978,13 +1594,21 @@ impl<A: Resident> group::Stream for Lane<'_, A> {
         Ok(())
     }
     fn start(&mut self) -> Result<(), String> {
-        self.a.reset(&[])
+        unmeasured(|| self.a.reset(&[]))
     }
     fn read(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
-        self.a.extend(ids, pos)
+        if measures(true, rows(), false) {
+            self.a.extend(ids, pos)
+        } else {
+            unmeasured(|| self.a.extend(ids, pos))
+        }
     }
     fn step(&mut self, token: i32, pos: usize) -> Result<(), String> {
-        self.a.forward(&[token], pos, true)
+        if measures(true, rows(), true) {
+            self.a.forward(&[token], pos, true)
+        } else {
+            unmeasured(|| self.a.forward(&[token], pos, true))
+        }
     }
     // A choice after every row would cost a readout per row. The scores after the last row
     // already depend on every row of the block, and they are compared bit for bit.
@@ -1054,7 +1678,16 @@ impl Round<'_> {
         let control = part != Part::Candidate;
         c.live.set_phase("prefill", format!("Rapid replay {id}"));
         let orders = c.session.orders(n, t)?;
-        if !self.rebound(id, control, self.check_orders(&orders))? {
+        let checked_kernels = if control {
+            Ok(())
+        } else {
+            t.kernels.iter().try_for_each(|k| {
+                let obj = c.session.dir(n).join(format!("{}.o", hex_bytes(&k.pin)));
+                POOL.with_borrow_mut(|pool| pool.check_file(&obj, k, Some(&c.kernels)))
+                    .map_err(|e| RebindError::Refused(e.into()))
+            })
+        };
+        if !self.rebound(id, control, self.check_orders(&orders).and(checked_kernels))? {
             return Ok(("refused".into(), 0, None));
         }
         let start = Instant::now();
@@ -1070,6 +1703,7 @@ impl Round<'_> {
             selected: self.selected.clone(),
             weights: t.weights,
             orders,
+            kernels: if control { Vec::new() } else { t.kernels.clone() },
             ..Default::default()
         }));
         let bound = rows();
@@ -1125,7 +1759,7 @@ impl Round<'_> {
         } else if !binding.used.is_subset(&self.selected) {
             return Err("the control's repeat submitted a program its replay did not".into());
         }
-        if evidence.graphs == 0 {
+        if evidence.graphs == 0 && evidence.binds == 0 {
             return Err("no reorderable program was bound".into());
         }
         // An order for a graph the windows never meet cannot be used in a replay of the windows.
@@ -1138,6 +1772,13 @@ impl Round<'_> {
             if let Some(free) = a.control_pages() {
                 // TODO(proof #1217): the control's free pages are compared only between walks over the same stretches in the same order.
                 check_pages(self.pages.entry(spans).or_default(), free)?;
+            }
+            if part == Part::Record {
+                if let Some((free, total)) = a.command_pool_pages() {
+                    POOL.with_borrow_mut(|pool| {
+                        pool.control_cmd_pages = total.saturating_sub(free);
+                    });
+                }
             }
             if part == Part::Twin {
                 if status != "ok" || self.twin.is_some() {
@@ -1163,6 +1804,12 @@ impl Round<'_> {
         } else if status == "ok" {
             if aimed != evidence.hits.len() || (t.orders.is_some() && aimed == 0) {
                 status = "unused-graph".into();
+            } else if t
+                .kernels
+                .iter()
+                .any(|k| !evidence.targets.contains_key(&k.file))
+            {
+                status = "unused-kernel".into();
             } else if let Some(old) = self.seen.get(&sig) {
                 status = format!("duplicate-{old}");
             } else {
@@ -1178,6 +1825,13 @@ impl Round<'_> {
                 .collect();
             fs::write(c.session.root.join(format!("graphs-{n:03}.tsv")), data)
                 .map_err(|e| e.to_string())?;
+            if !evidence.seen_kernels.is_empty() {
+                fs::write(
+                    c.session.root.join(format!("kernels-{n:03}.tsv")),
+                    evidence.kernels_tsv(),
+                )
+                .map_err(|e| e.to_string())?;
+            }
             fs::write(
                 c.session.root.join(format!("replay-{n:03}.record")),
                 group::record_bytes(&w, replay),
@@ -1186,9 +1840,14 @@ impl Round<'_> {
             self.graphs = evidence.catalog;
         }
         self.seq += 1;
-        let (g, nodes, m) = (evidence.graphs, evidence.nodes, evidence.moved);
+        let (g, nodes, m, binds) = (
+            evidence.graphs,
+            evidence.nodes,
+            evidence.moved,
+            evidence.binds,
+        );
         println!(
-            "RAPID\tworker\t{n}\t{id}\t0\t{}\t{}\t{sig}\t{g}\t{nodes}\t{m}\t0\t-",
+            "RAPID\tworker\t{n}\t{id}\t0\t{}\t{}\t{sig}\t{g}\t{nodes}\t{m}\t{binds}\t-",
             std::process::id(),
             self.seq
         );
@@ -1200,12 +1859,18 @@ impl Round<'_> {
                 evidence.hits.len()
             )
         }
+        for (file, &(count, pin)) in &evidence.targets {
+            println!(
+                "RAPID\tkernel\t{n}\t{id}\t{file}\t{count}\t{}",
+                hex_bytes(&pin)
+            );
+        }
         let found = (wrong, first);
         for line in group::walk_lines((n, id), replay, &w, self.record.as_ref(), found, hash) {
             println!("RAPID\t{line}");
         }
         println!(
-            "RAPID\tarm\t{n}\t{id}\t{status}\t{warm}\t{g}\t{nodes}\t{m}\t0\t{}\t{}",
+            "RAPID\tarm\t{n}\t{id}\t{status}\t{warm}\t{g}\t{nodes}\t{m}\t{binds}\t{}\t{}",
             (w.wide_ns + w.step_ns).max(1),
             hash(sig.as_bytes())
         );
@@ -1289,7 +1954,16 @@ impl Round<'_> {
         let phase = if decode { "decode" } else { "prefill" };
         c.live.set_phase(phase, format!("Rapid {id}"));
         let orders = c.session.orders(n, t)?;
-        if !self.rebound(id, control, self.check_orders(&orders))? {
+        let checked_kernels = if control {
+            Ok(())
+        } else {
+            t.kernels.iter().try_for_each(|k| {
+                let obj = c.session.dir(n).join(format!("{}.o", hex_bytes(&k.pin)));
+                POOL.with_borrow_mut(|pool| pool.check_file(&obj, k, Some(&c.kernels)))
+                    .map_err(|e| RebindError::Refused(e.into()))
+            })
+        };
+        if !self.rebound(id, control, self.check_orders(&orders).and(checked_kernels))? {
             return Ok(());
         }
         let start = Instant::now();
@@ -1301,6 +1975,7 @@ impl Round<'_> {
             selected: self.selected.clone(),
             weights: t.weights,
             orders,
+            kernels: if control { Vec::new() } else { t.kernels.clone() },
             ..Default::default()
         }));
         if !self.rebound(id, control, a.rebind(t.prefix, t.rows))? {
@@ -1317,7 +1992,7 @@ impl Round<'_> {
             c.live
                 .begin_request((t.prefix + t.rows) as u64, "Rapid", id);
             let sample = (|| -> Result<_, String> {
-                a.reset(&c.tokens[..t.prefix])?;
+                unmeasured(|| a.reset(&c.tokens[..t.prefix]))?;
                 c.live.set_phase(phase, format!("Rapid {id}"));
                 let begin = Instant::now();
                 // TODO(proof #1217): every measured step has one untimed exactness read, even on a wrong result.
@@ -1366,6 +2041,13 @@ impl Round<'_> {
                     ACTIVE.with_borrow(|a| a.as_ref().unwrap().orders.len() == evidence.hits.len());
                 if !matches && status == "ok" {
                     status = "unused-graph".into()
+                } else if !control
+                    && status == "ok"
+                    && t.kernels
+                        .iter()
+                        .any(|k| !evidence.targets.contains_key(&k.file))
+                {
+                    status = "unused-kernel".into()
                 }
                 if !control && status == "ok" {
                     if let Some(old) = self.seen.get(&sig) {
@@ -1391,7 +2073,7 @@ impl Round<'_> {
         }
         let orders = binding.orders.len();
         let b = evidence;
-        if b.graphs == 0 {
+        if b.graphs == 0 && b.binds == 0 {
             return Err("no reorderable program was bound".into());
         }
         if control {
@@ -1402,6 +2084,11 @@ impl Round<'_> {
                 return Err("control changed after replay".into());
             }
             if self.control.is_none() {
+                if let Some((free, total)) = a.command_pool_pages() {
+                    POOL.with_borrow_mut(|pool| {
+                        pool.control_cmd_pages = total.saturating_sub(free);
+                    });
+                }
                 self.control = Some(sig.clone());
                 let data: String = b
                     .catalog
@@ -1410,6 +2097,13 @@ impl Round<'_> {
                     .collect();
                 fs::write(c.session.root.join(format!("graphs-{n:03}.tsv")), data)
                     .map_err(|e| e.to_string())?;
+                if !b.seen_kernels.is_empty() {
+                    fs::write(
+                        c.session.root.join(format!("kernels-{n:03}.tsv")),
+                        b.kernels_tsv(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
                 self.graphs = b.catalog;
             }
         }
@@ -1418,9 +2112,9 @@ impl Round<'_> {
         }
         self.seq += 1;
         let times = group::durations(&samples);
-        let (g, nodes, m) = (b.graphs, b.nodes, b.moved);
+        let (g, nodes, m, binds) = (b.graphs, b.nodes, b.moved, b.binds);
         println!(
-            "RAPID\tworker\t{n}\t{id}\t0\t{}\t{}\t{sig}\t{g}\t{nodes}\t{m}\t0\t-",
+            "RAPID\tworker\t{n}\t{id}\t0\t{}\t{}\t{sig}\t{g}\t{nodes}\t{m}\t{binds}\t-",
             std::process::id(),
             self.seq
         );
@@ -1431,16 +2125,23 @@ impl Round<'_> {
                 orders
             )
         }
+        for (file, &(count, pin)) in &b.targets {
+            println!(
+                "RAPID\tkernel\t{n}\t{id}\t{file}\t{count}\t{}",
+                hex_bytes(&pin)
+            );
+        }
         let reads = group::durations(&readouts);
         println!("RAPID\treadout\t{n}\t{id}\t{reads}");
         println!(
-            "RAPID\tarm\t{n}\t{id}\t{status}\t{warm}\t{g}\t{nodes}\t{m}\t0\t{times}\t{}",
+            "RAPID\tarm\t{n}\t{id}\t{status}\t{warm}\t{g}\t{nodes}\t{m}\t{binds}\t{times}\t{}",
             hash(sig.as_bytes())
         );
         Ok(())
     }
 }
 pub(crate) fn screen(c: &Config, a: &mut impl Resident) -> Result<(), String> {
+    POOL.with_borrow_mut(KernelPool::reset_session);
     let result = if c.live_sock.is_some() {
         live_screen(c, a)
     } else {
@@ -1468,6 +2169,7 @@ struct FamilyWorkload {
     control_pages: Option<usize>,
     signatures: live_wire::Signatures,
     graphs_tsv: PathBuf,
+    kernels_tsv: PathBuf,
 }
 
 struct FamilyLiveState {
@@ -1483,9 +2185,25 @@ struct FamilyLiveState {
     ledger: PathBuf,
     control_is: String,
     free_pages: Option<usize>,
+    total_pages: Option<usize>,
 }
 
 impl FamilyLiveState {
+    fn refresh_pool_pages(&mut self, a: &impl Resident) {
+        if let Some((free, total)) = a.command_pool_pages() {
+            self.free_pages = Some(free);
+            self.total_pages = Some(total);
+        } else {
+            self.free_pages = a.control_pages();
+        }
+    }
+
+    fn code_slots_left(&self) -> Option<usize> {
+        let total = self.total_pages?;
+        let control_cmd = POOL.with_borrow(|pool| pool.control_cmd_pages);
+        Some(plan::code_slots_left(total, control_cmd))
+    }
+
     fn effective_tries_per_hour(&self) -> f64 {
         let elapsed_s = self.started.elapsed().as_secs_f64() + (self.load_us as f64 / 1e6);
         live_wire::effective_rate(self.tries, elapsed_s)
@@ -1520,9 +2238,25 @@ impl FamilyLiveState {
             ("context".into(), JsonValue::Int(i64::from(c.context))),
             ("control_is".into(), JsonValue::Str(self.control_is.clone())),
         ];
+        let (control_cmd_pages, host_pool_bytes) =
+            POOL.with_borrow(|pool| (pool.control_cmd_pages, pool.image_bytes));
+        if let Some( slots ) = self.code_slots_left() {
+            fields.push(("code_slots_left".into(), JsonValue::Int(slots as i64)));
+        }
+        fields.push((
+            "control_cmd_pages".into(),
+            JsonValue::Int(control_cmd_pages as i64),
+        ));
         if let Some(free) = self.free_pages {
             fields.push(("free_cmd_pages".into(), JsonValue::Int(free as i64)));
         }
+        if let Some(total) = self.total_pages {
+            fields.push(("total_cmd_pages".into(), JsonValue::Int(total as i64)));
+        }
+        fields.push((
+            "host_pool_bytes".into(),
+            JsonValue::Int(host_pool_bytes as i64),
+        ));
         if let Some(w) = &self.workload {
             fields.push((
                 "workload".into(),
@@ -1556,6 +2290,10 @@ impl FamilyLiveState {
                         "graphs_tsv".into(),
                         JsonValue::Str(w.graphs_tsv.display().to_string()),
                     ),
+                    (
+                        "kernels_tsv".into(),
+                        JsonValue::Str(w.kernels_tsv.display().to_string()),
+                    ),
                 ]),
             ));
         }
@@ -1572,10 +2310,12 @@ struct FamilyArmOutcome {
     graphs: usize,
     nodes: usize,
     moved: usize,
+    binds: usize,
     signature: String,
     bits: Vec<u32>,
     used: BTreeSet<usize>,
     catalog: Catalog,
+    kernels_tsv: String,
 }
 
 enum FamilyArmRun {
@@ -1604,6 +2344,7 @@ fn run_family_arm(
     rows: usize,
     weights: plan::Weights,
     orders: plan::Orders,
+    kernels: Vec<plan::Kernel>,
     id: &str,
     samples: usize,
     control: bool,
@@ -1632,6 +2373,7 @@ fn run_family_arm(
         selected: selected.clone(),
         weights,
         orders,
+        kernels: if control { Vec::new() } else { kernels.clone() },
         ..Default::default()
     }));
     if let Err(err) = a.rebind(prefix, rows) {
@@ -1662,7 +2404,7 @@ fn run_family_arm(
         }
         c.live.begin_request((prefix + rows) as u64, "Rapid", id);
         let sample = (|| -> Result<_, String> {
-            a.reset(&tokens[..prefix])?;
+            unmeasured(|| a.reset(&tokens[..prefix]))?;
             if decode {
                 a.stage_decode_token(tokens[prefix])?;
             }
@@ -1723,7 +2465,13 @@ fn run_family_arm(
             if status == "ok" {
                 if !matches {
                     status = "unused-graph".into();
-                } else if evidence.graphs == 0 {
+                } else if !control
+                    && kernels
+                        .iter()
+                        .any(|k| !evidence.targets.contains_key(&k.file))
+                {
+                    status = "unused-kernel".into();
+                } else if evidence.graphs == 0 && evidence.binds == 0 {
                     if control {
                         ACTIVE.take();
                         return Err("no reorderable program was bound".into());
@@ -1758,6 +2506,7 @@ fn run_family_arm(
         return Ok(FamilyArmRun::Refused(OTHER_PROGRAMS.into()));
     }
     let exact = status == "ok" || status.starts_with("duplicate-");
+    let kernels_tsv = evidence.kernels_tsv();
     Ok(FamilyArmRun::Measured(FamilyArmOutcome {
         status,
         exact,
@@ -1767,10 +2516,12 @@ fn run_family_arm(
         graphs: evidence.graphs,
         nodes: evidence.nodes,
         moved: evidence.moved,
+        binds: evidence.binds,
         signature: sig,
         bits: out_bits,
         used: binding.used,
         catalog: evidence.catalog,
+        kernels_tsv,
     }))
 }
 
@@ -1976,6 +2727,7 @@ fn handle_family_workload(
         rows,
         plan::Weights::default(),
         plan::Orders::new(),
+        Vec::new(),
         "control",
         samples,
         true,
@@ -2002,18 +2754,28 @@ fn handle_family_workload(
     if let Some(free) = a.control_pages() {
         check_pages(&mut control_pages, free)?;
     }
-    st.free_pages = a.control_pages();
+    if let Some((free, total)) = a.command_pool_pages() {
+        POOL.with_borrow_mut(|pool| {
+            pool.control_cmd_pages = total.saturating_sub(free);
+        });
+    }
+    st.refresh_pool_pages(a);
     st.workload_index += 1;
     let graphs_tsv = c
         .session
         .root
         .join(format!("graphs-{:03}.tsv", st.workload_index));
+    let kernels_tsv = c
+        .session
+        .root
+        .join(format!("kernels-{:03}.tsv", st.workload_index));
     let graph_data: String = baseline
         .catalog
         .iter()
         .map(|(k, (count, shape))| format!("{k}\t{count}\t{shape}\n"))
         .collect();
     fs::write(&graphs_tsv, graph_data).map_err(|e| e.to_string())?;
+    fs::write(&kernels_tsv, &baseline.kernels_tsv).map_err(|e| e.to_string())?;
     let yield_after = family_gate(c, "end")? == live_wire::Gate::Yield;
     st.controls += 1;
     let mut signatures = live_wire::Signatures::default();
@@ -2038,6 +2800,7 @@ fn handle_family_workload(
         control_pages,
         signatures,
         graphs_tsv,
+        kernels_tsv,
     });
     let mut reply = st.status_json(c, "ready");
     if let JsonValue::Object(ref mut map) = reply {
@@ -2099,6 +2862,7 @@ fn handle_family_control(
         w.rows,
         plan::Weights::default(),
         plan::Orders::new(),
+        Vec::new(),
         "control",
         samples,
         true,
@@ -2125,11 +2889,11 @@ fn handle_family_control(
     if let Some(free) = a.control_pages() {
         check_pages(&mut w.control_pages, free)?;
     }
-    st.free_pages = a.control_pages();
     let drift = plan::drift_pct(w.control_med_ns, arm.med_ns);
     w.control_med_ns = arm.med_ns;
     w.control_drift_pct = drift;
     w.since_control = 0;
+    st.refresh_pool_pages(a);
     st.controls += 1;
     let yield_after = family_gate(c, "end")? == live_wire::Gate::Yield;
     let reply = JsonValue::Object(vec![
@@ -2147,6 +2911,10 @@ fn handle_family_control(
         ("session_alive".into(), JsonValue::Bool(true)),
         ("yield_after".into(), JsonValue::Bool(yield_after)),
     ]);
+    let mut reply = reply;
+    if let (Some(slots), JsonValue::Object(ref mut map)) = (st.code_slots_left(), &mut reply) {
+        map.push(("code_slots_left".into(), JsonValue::Int(slots as i64)));
+    }
     st.append_ledger(&reply);
     Ok((reply, yield_after))
 }
@@ -2156,6 +2924,7 @@ struct ParsedFamilyTry {
     change: String,
     weights: plan::Weights,
     orders: plan::Orders,
+    kernels: Vec<plan::Kernel>,
     samples: usize,
     force: bool,
     force_control: bool,
@@ -2165,6 +2934,7 @@ fn parse_family_try(
     req: &crate::json::JsonValue,
     w: &FamilyWorkload,
     family: &str,
+    kernels_dir: &Path,
 ) -> Result<ParsedFamilyTry, String> {
     use crate::json::JsonValue;
     let id = req
@@ -2188,13 +2958,52 @@ fn parse_family_try(
         || req.get("pipeline").is_some()
     {
         return Err(format!(
-            "{family} live mode supports priority weights and captured orders only (no tile/chain/time/pipeline switches)"
+            "{family} live mode supports priority weights, captured orders, and TPC kernels only (no tile/chain/time/pipeline switches)"
         ));
     }
-    if req.get("kernels").is_some() {
-        return Err(format!(
-            "{family} live mode does not support TPC kernel replacement yet (see #1316); use priority weights or --order"
-        ));
+    let mut kernels = Vec::new();
+    let mut k_targets = Vec::new();
+    if let Some(arr) = req.get("kernels") {
+        let items = arr.as_array().ok_or("kernels must be a JSON array")?;
+        if items.is_empty() || items.len() > 16 {
+            return Err("kernels must have 1..=16 replacement entries".into());
+        }
+        let mut seen_targets = BTreeSet::new();
+        for item in items {
+            let target = item
+                .get("target")
+                .and_then(JsonValue::as_str)
+                .ok_or("kernel entry needs target")?;
+            if target.is_empty()
+                || target.len() > 80
+                || !target.ends_with(".o")
+                || !target.as_bytes()[0].is_ascii_alphanumeric()
+                || !target
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err(format!("invalid kernel target {target:?}"));
+            }
+            if !seen_targets.insert(target.to_owned()) {
+                return Err(format!("duplicate replacement target {target}"));
+            }
+            let pin_hex = item
+                .get("pin")
+                .and_then(JsonValue::as_str)
+                .ok_or("kernel entry needs pin")?;
+            let pin = parse_hex_pin(pin_hex)?;
+            let path = item
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .ok_or("kernel entry needs path")?;
+            let k = plan::Kernel {
+                file: target.to_owned(),
+                pin,
+            };
+            POOL.with_borrow_mut(|pool| pool.check_file(Path::new(path), &k, Some(kernels_dir)))?;
+            k_targets.push(target.to_owned());
+            kernels.push(k);
+        }
     }
     let weights_arr = live_wire::parse_priority(req.get("priority"))?;
     let order_hash = match req.get("order_sha384") {
@@ -2233,6 +3042,9 @@ fn parse_family_try(
     if let Some(h) = &order_hash {
         changes.push(format!("order={}", &h[..h.len().min(12)]));
     }
+    if !k_targets.is_empty() {
+        changes.push(format!("kernel={}", k_targets.join("+")));
+    }
     let change = if changes.is_empty() {
         "control-default".to_owned()
     } else {
@@ -2243,6 +3055,7 @@ fn parse_family_try(
         change,
         weights: plan::Weights(weights_arr),
         orders,
+        kernels,
         samples,
         force,
         force_control,
@@ -2256,28 +3069,29 @@ fn handle_family_try(
     req: &crate::json::JsonValue,
 ) -> Result<(crate::json::JsonValue, bool), String> {
     use crate::json::JsonValue;
+    let slots = st.code_slots_left();
     let Some(w) = st.workload.as_mut() else {
-        let reply = live_wire::refused_json("try", "try", "refused", "set a workload first", None);
+        let reply = live_wire::refused_json("try", "try", "refused", "set a workload first", slots);
         st.append_ledger(&reply);
         return Ok((reply, false));
     };
-    let parsed = match parse_family_try(req, w, &c.family) {
+    let parsed = match parse_family_try(req, w, &c.family, &c.kernels) {
         Ok(p) => p,
         Err(e) => {
             let id = req.get("id").and_then(JsonValue::as_str).unwrap_or("try");
-            let reply = live_wire::refused_json("try", id, "refused", &e, None);
+            let reply = live_wire::refused_json("try", id, "refused", &e, slots);
             st.append_ledger(&reply);
             return Ok((reply, false));
         }
     };
     if let Err(reason) = check_catalog_orders(&parsed.orders, &w.graphs) {
-        let reply = live_wire::refused_json("try", &parsed.id, "refused", &reason, None);
+        let reply = live_wire::refused_json("try", &parsed.id, "refused", &reason, slots);
         st.append_ledger(&reply);
         return Ok((reply, false));
     }
     if family_gate(c, "begin")? == live_wire::Gate::Yield {
         return Ok((
-            live_wire::refused_json("try", &parsed.id, "yielding", "queue requested card", None),
+            live_wire::refused_json("try", &parsed.id, "yielding", "queue requested card", slots),
             true,
         ));
     }
@@ -2291,6 +3105,7 @@ fn handle_family_try(
         w.rows,
         parsed.weights,
         parsed.orders,
+        parsed.kernels,
         &parsed.id,
         parsed.samples,
         false,
@@ -2303,8 +3118,16 @@ fn handle_family_try(
     )? {
         FamilyArmRun::Measured(m) => m,
         FamilyArmRun::Refused(why) => {
+            st.refresh_pool_pages(a);
+            let slots_now = st.code_slots_left();
+            let status = if why.starts_with("code-budget-full") {
+                "code-budget-full"
+            } else {
+                "refused"
+            };
             let yield_after = family_gate(c, "end")? == live_wire::Gate::Yield;
-            let mut reply = live_wire::refused_json("try", &parsed.id, "refused", &why, None);
+            let mut reply =
+                live_wire::refused_json("try", &parsed.id, status, &why, slots_now);
             if let JsonValue::Object(ref mut map) = reply {
                 map.push(("yield_after".into(), JsonValue::Bool(yield_after)));
             }
@@ -2328,7 +3151,11 @@ fn handle_family_try(
     let need_control = parsed.force_control
         || w.since_control >= w.control_every
         || (arm.status == "ok" && delta > live_wire::LEADER_CHECK_PCT);
-    let wrong_output = !arm.exact && !matches!(arm.status.as_str(), "unused-graph" | "no-program");
+    let wrong_output = !arm.exact
+        && !matches!(
+            arm.status.as_str(),
+            "unused-kernel" | "unused-graph" | "no-program"
+        );
     if wrong_output && !need_control {
         match run_family_arm(
             c,
@@ -2339,6 +3166,7 @@ fn handle_family_try(
             w.rows,
             plan::Weights::default(),
             plan::Orders::new(),
+            Vec::new(),
             "control",
             1,
             true,
@@ -2379,6 +3207,7 @@ fn handle_family_try(
             w.rows,
             plan::Weights::default(),
             plan::Orders::new(),
+            Vec::new(),
             "control",
             w.samples,
             true,
@@ -2420,13 +3249,14 @@ fn handle_family_try(
         st.controls += 1;
         ran_control = true;
     }
-    st.free_pages = a.control_pages();
     let w_phase = live_wire::phase_str(w.phase);
     let w_prefix = w.prefix;
     let w_rows = w.rows;
+    st.refresh_pool_pages(a);
+    let slots_after = st.code_slots_left();
     let yield_after = family_gate(c, "end")? == live_wire::Gate::Yield;
     let wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
-    let reply = JsonValue::Object(vec![
+    let mut reply_fields = vec![
         ("ok".into(), JsonValue::Bool(true)),
         ("cmd".into(), JsonValue::Str("try".into())),
         ("seq".into(), JsonValue::Int(st.seq as i64)),
@@ -2462,7 +3292,7 @@ fn handle_family_try(
         ("graphs".into(), JsonValue::Int(arm.graphs as i64)),
         ("nodes".into(), JsonValue::Int(arm.nodes as i64)),
         ("moved".into(), JsonValue::Int(arm.moved as i64)),
-        ("binds".into(), JsonValue::Int(0)),
+        ("binds".into(), JsonValue::Int(arm.binds as i64)),
         ("signature".into(), JsonValue::Str(arm.signature)),
         ("session_alive".into(), JsonValue::Bool(true)),
         ("yield_after".into(), JsonValue::Bool(yield_after)),
@@ -2470,7 +3300,11 @@ fn handle_family_try(
             "effective_tries_per_hour".into(),
             live_wire::round2(st.effective_tries_per_hour()),
         ),
-    ]);
+    ];
+    if let Some(slots_val) = slots_after {
+        reply_fields.push(("code_slots_left".into(), JsonValue::Int(slots_val as i64)));
+    }
+    let reply = JsonValue::Object(reply_fields);
     st.append_ledger(&reply);
     event(&format!(
         "live_try\t{}\t{}\t{}\t{:.3}\t{:.3}\t{:.2}",
@@ -2516,6 +3350,7 @@ fn live_screen(c: &Config, a: &mut impl Resident) -> Result<&'static str, String
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("nonblocking {}: {e}", sock_path.display()))?;
+    let init_pool = a.command_pool_pages();
     let mut st = FamilyLiveState {
         started: Instant::now(),
         load_us,
@@ -2528,7 +3363,8 @@ fn live_screen(c: &Config, a: &mut impl Resident) -> Result<&'static str, String
         tokens: c.tokens.clone(),
         ledger: ledger_path.clone(),
         control_is,
-        free_pages: a.control_pages(),
+        free_pages: init_pool.map(|(f, _)| f).or_else(|| a.control_pages()),
+        total_pages: init_pool.map(|(_, t)| t),
     };
     let ready_path = c.session.root.join("ready.json");
     let ready = st.status_json(c, "ready");
@@ -2575,7 +3411,7 @@ fn live_screen(c: &Config, a: &mut impl Resident) -> Result<&'static str, String
                 let cmd = req.get("cmd").and_then(JsonValue::as_str).unwrap_or("");
                 match cmd {
                     "status" => {
-                        st.free_pages = a.control_pages();
+                        st.refresh_pool_pages(a);
                         let reply = st.status_json(c, "ready");
                         live_wire::write_line_json(&mut stream, &reply);
                     }
@@ -4649,6 +5485,7 @@ mod tests {
             32,
             plan::Weights::default(),
             plan::Orders::new(),
+            Vec::new(),
             "control",
             2,
             true,
@@ -4908,5 +5745,517 @@ exit 0"#,
         assert!(startup_drained.is_file());
         assert!(!Path::new(&format!("/proc/{startup_pid}")).exists());
         drop(startup_guard);
+    }
+
+    #[test]
+    fn kernel_pool_validates_contracts_hazards_caps_and_lru_budget() {
+        use crate::engine::direct_abi::fixtures::object_of;
+        use g2cf_exec::tpc::{Element, Operand};
+
+        let dir = session().root;
+        let orig_bytes = [0u8; 32];
+        let orig_pin = g2cf_proto::crypto::sha384(&orig_bytes);
+        static OPS: [Operand; 1] = [Operand::Output(Element::F32)];
+        let spec = KernelSpec {
+            text_sha384: orig_pin,
+            operands: &OPS,
+            scalar_words: 0,
+            validate: |_, _, _| Ok(()),
+        };
+        let mut pool = KernelPool::default();
+        pool.register("mock_op_gaudi2.o", spec, None);
+
+        // 1. Identical to control is refused.
+        let same_obj = dir.join("same.o");
+        fs::write(&same_obj, object_of(&orig_bytes)).unwrap();
+        let same_k = plan::Kernel {
+            file: "mock_op_gaudi2.o".into(),
+            pin: orig_pin,
+        };
+        assert!(
+            pool.check_file(&same_obj, &same_k, None)
+                .unwrap_err()
+                .contains("identical to the control")
+        );
+
+        // 2. Unknown kernel target is refused.
+        let cand_bytes = [0u8; 64];
+        let cand_pin = g2cf_proto::crypto::sha384(&cand_bytes);
+        let cand_obj = dir.join("cand.o");
+        fs::write(&cand_obj, object_of(&cand_bytes)).unwrap();
+        let unk_k = plan::Kernel {
+            file: "unknown_gaudi2.o".into(),
+            pin: cand_pin,
+        };
+        assert!(
+            pool.check_file(&cand_obj, &unk_k, None)
+                .unwrap_err()
+                .contains("unknown kernel")
+        );
+
+        // 3. Pin mismatch is refused.
+        let bad_pin_k = plan::Kernel {
+            file: "mock_op_gaudi2.o".into(),
+            pin: [0xabu8; 48],
+        };
+        assert!(
+            pool.check_file(&cand_obj, &bad_pin_k, None)
+                .unwrap_err()
+                .contains("text pin mismatch")
+        );
+
+        // 4. Empty .text, == 65536 B cap, and > 65536 B overage are refused.
+        assert!(check_text_size("k.o", 0).unwrap_err().contains("empty"));
+        assert!(check_text_size("k.o", 65536).unwrap_err().contains("65536 bytes"));
+        assert!(check_text_size("k.o", 65568).unwrap_err().contains("32 bytes over"));
+        let cap_bytes = vec![0u8; 65536];
+        let cap_pin = g2cf_proto::crypto::sha384(&cap_bytes);
+        let cap_obj = dir.join("cap.o");
+        fs::write(&cap_obj, object_of(&cap_bytes)).unwrap();
+        let cap_k = plan::Kernel {
+            file: "mock_op_gaudi2.o".into(),
+            pin: cap_pin,
+        };
+        assert!(
+            pool.check_file(&cap_obj, &cap_k, None)
+                .unwrap_err()
+                .contains("65536 bytes")
+        );
+
+        // 5. Valid replacement passes and caches within HOST_IMAGE_BUDGET with LRU eviction + reload.
+        let valid_k = plan::Kernel {
+            file: "mock_op_gaudi2.o".into(),
+            pin: cand_pin,
+        };
+        pool.check_file(&cand_obj, &valid_k, None).unwrap();
+        assert!(pool.image_bytes > 0 && pool.image_bytes <= HOST_IMAGE_BUDGET);
+        // Simulate LRU eviction and reload via recorded image_paths.
+        pool.images.clear();
+        pool.image_bytes = 0;
+        let reloaded = pool.elf(&valid_k).unwrap();
+        assert_eq!(reloaded.as_ref(), object_of(&cand_bytes).as_slice());
+
+        // 6. A valid engine kernel present in kernels_dir (e.g. an FP8 kernel on a BF16 load)
+        // passes check_file when non-identical, refuses identical-to-control, and refuses truly missing files.
+        fs::write(dir.join("unloaded_fp8_gaudi2.o"), object_of(&orig_bytes)).unwrap();
+        let unloaded_same = plan::Kernel {
+            file: "unloaded_fp8_gaudi2.o".into(),
+            pin: orig_pin,
+        };
+        assert!(
+            pool.check_file(&same_obj, &unloaded_same, Some(&dir))
+                .unwrap_err()
+                .contains("identical to the control")
+        );
+        let unloaded_cand = plan::Kernel {
+            file: "unloaded_fp8_gaudi2.o".into(),
+            pin: cand_pin,
+        };
+        pool.check_file(&cand_obj, &unloaded_cand, Some(&dir)).unwrap();
+        assert!(
+            pool.check_file(&cand_obj, &unk_k, Some(&dir))
+                .unwrap_err()
+                .contains("unknown kernel")
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batch_and_live_kernel_replacements_track_binds_unused_wrong_and_budget() {
+        use crate::engine::direct_abi::fixtures::object_of;
+        use crate::json::{parse_json, JsonValue};
+        use g2cf_exec::tpc::{Element, Operand};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        static OPS: [Operand; 1] = [Operand::Output(Element::F32)];
+        let orig_bytes = [0u8; 32];
+        let orig_pin = g2cf_proto::crypto::sha384(&orig_bytes);
+        let exact_bytes = [0u8; 64];
+        let exact_pin = g2cf_proto::crypto::sha384(&exact_bytes);
+        let wrong_bytes = [0u8; 96];
+        let wrong_pin = g2cf_proto::crypto::sha384(&wrong_bytes);
+        let unused_bytes = [0u8; 128];
+        let unused_pin = g2cf_proto::crypto::sha384(&unused_bytes);
+
+        POOL.with_borrow_mut(|pool| {
+            *pool = KernelPool::default();
+            for name in ["used_op_gaudi2.o", "other_op_gaudi2.o"] {
+                pool.register(
+                    name,
+                    KernelSpec {
+                        text_sha384: orig_pin,
+                        operands: &OPS,
+                        scalar_words: 0,
+                        validate: |_, _, _| Ok(()),
+                    },
+                    None,
+                );
+            }
+        });
+
+        struct KernelMock {
+            active_used_pin: Option<[u8; 48]>,
+            wrong_pin: [u8; 48],
+            orig_pin: [u8; 48],
+            total_pages: usize,
+            free_pages: usize,
+        }
+        impl Resident for KernelMock {
+            fn retire(&mut self) -> Result<(), String> {
+                self.active_used_pin = None;
+                Ok(())
+            }
+            fn control_pages(&self) -> Option<usize> {
+                Some(512)
+            }
+            fn command_pool_pages(&self) -> Option<(usize, usize)> {
+                Some((self.free_pages, self.total_pages))
+            }
+            fn rebind(&mut self, _: usize, _: usize) -> Result<(), RebindError> {
+                let req_kernels = ACTIVE.with_borrow(|a| a.as_ref().unwrap().kernels.clone());
+                if !req_kernels.is_empty() {
+                    let control_cmd = self.total_pages.saturating_sub(self.free_pages);
+                    if plan::code_slots_left(self.total_pages, control_cmd) == 0 {
+                        return Err(RebindError::Refused(
+                            "code-budget-full: card kernel code pool reached its safety headroom; drain and reload"
+                                .into(),
+                        ));
+                    }
+                }
+                self.active_used_pin = req_kernels
+                    .iter()
+                    .find(|k| k.file == "used_op_gaudi2.o")
+                    .map(|k| k.pin);
+                let shape = "M128;V0,0";
+                ACTIVE.with_borrow_mut(|a| {
+                    let b = a.as_mut().unwrap();
+                    b.issued.push(Graph {
+                        key: hash(shape.as_bytes()),
+                        shape: shape.into(),
+                        order: vec![0, 1],
+                    });
+                });
+                let (pin, replaced) = match self.active_used_pin {
+                    Some(p) => (p, true),
+                    None => (self.orig_pin, false),
+                };
+                note_kernel_bind("used_op_gaudi2.o", pin, replaced);
+                note_kernel_bind("used_op_gaudi2.o", pin, replaced);
+                prepared_kernels(Some(100));
+                ACTIVE.with_borrow_mut(|a| a.as_mut().unwrap().submit(100));
+                Ok(())
+            }
+            fn reset(&mut self, _: &[i32]) -> Result<(), String> {
+                // Unmeasured reset binds must be ignored.
+                note_kernel_bind("other_op_gaudi2.o", self.orig_pin, false);
+                Ok(())
+            }
+            fn forward(&mut self, _: &[i32], _: usize, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn scores(&mut self) -> Result<Vec<f32>, String> {
+                if self.active_used_pin == Some(self.wrong_pin) {
+                    Ok(vec![-5.0, 9.0])
+                } else {
+                    Ok(vec![1.0, 2.0])
+                }
+            }
+        }
+
+        // Part A: Batch timed round with exact, unused, and wrong-logits kernel trials.
+        let mut s_batch = session();
+        s_batch.wait = 0;
+        let b_root = s_batch.root.clone();
+        let k_dir = b_root.join("kernels");
+        fs::create_dir_all(&k_dir).unwrap();
+        for name in ["used_op_gaudi2.o", "other_op_gaudi2.o"] {
+            fs::write(k_dir.join(name), object_of(&orig_bytes)).unwrap();
+        }
+        let r1 = s_batch.dir(1);
+        fs::create_dir_all(&r1).unwrap();
+        for (pin, bytes) in [
+            (exact_pin, &exact_bytes[..]),
+            (wrong_pin, &wrong_bytes[..]),
+            (unused_pin, &unused_bytes[..]),
+        ] {
+            fs::write(r1.join(format!("{}.o", hex_bytes(&pin))), object_of(bytes)).unwrap();
+        }
+        let plan_body = format!(
+            "k-ok\tprefill\t0\t32\t32\t0\t0\t0\t0,0,0,0,0,0\tused_op_gaudi2.o\t{}\t-\n\
+             k-unused\tprefill\t0\t32\t32\t0\t0\t0\t0,0,0,0,0,0\tother_op_gaudi2.o\t{}\t-\n\
+             k-wrong\tprefill\t0\t32\t32\t0\t0\t0\t0,0,0,0,0,0\tused_op_gaudi2.o\t{}\t-\n",
+            hex_bytes(&exact_pin),
+            hex_bytes(&unused_pin),
+            hex_bytes(&wrong_pin),
+        );
+        fs::write(r1.join("plan"), plan_body).unwrap();
+        fs::write(r1.join("samples"), "2").unwrap();
+        let c_batch = Config {
+            session: s_batch,
+            closing: Default::default(),
+            start: Instant::now(),
+            parent: 1,
+            model: PathBuf::new(),
+            kernels: k_dir.clone(),
+            h6: PathBuf::new(),
+            context: 4096,
+            pci: String::new(),
+            family: "gemma4".into(),
+            live: crate::live_report::LiveReporter::disabled(),
+            usable: 95 << 30,
+            tokens: vec![3; 64],
+            budget: Budget::default(),
+            live_sock: None,
+            live_ledger: None,
+        };
+        let mut mock_batch = KernelMock {
+            active_used_pin: None,
+            wrong_pin,
+            orig_pin,
+            total_pages: 32_768,
+            free_pages: 30_000,
+        };
+        screen(&c_batch, &mut mock_batch).unwrap();
+        let kernels_tsv = fs::read_to_string(b_root.join("kernels-001.tsv")).unwrap();
+        assert_eq!(
+            kernels_tsv,
+            format!("used_op_gaudi2.o\t2\t{}\n", hex_bytes(&orig_pin))
+        );
+
+        // Part B: Live socket session with kernel tries and code-budget-full refusal.
+        let mut s_live = session();
+        s_live.rounds = 0;
+        s_live.wait = 60;
+        let l_root = s_live.root.clone();
+        let sock = l_root.join("live.sock");
+        let ledger = l_root.join("ledger.jsonl");
+        let exact_path = l_root.join("exact.o");
+        let wrong_path = l_root.join("wrong.o");
+        let unused_path = l_root.join("unused.o");
+        fs::write(&exact_path, object_of(&exact_bytes)).unwrap();
+        fs::write(&wrong_path, object_of(&wrong_bytes)).unwrap();
+        fs::write(&unused_path, object_of(&unused_bytes)).unwrap();
+
+        let c_live = Config {
+            session: s_live,
+            closing: Default::default(),
+            start: Instant::now(),
+            parent: 1,
+            model: PathBuf::new(),
+            kernels: k_dir,
+            h6: PathBuf::new(),
+            context: 4096,
+            pci: "test-pci".into(),
+            family: "gemma4".into(),
+            live: crate::live_report::LiveReporter::disabled(),
+            usable: 95 << 30,
+            tokens: vec![3; 64],
+            budget: Budget {
+                blocks: 1,
+                usable: 95 << 30,
+                arena: 1024,
+                weights: 512,
+                overhead: 128,
+            },
+            live_sock: Some(sock.clone()),
+            live_ledger: Some(ledger),
+        };
+        let rpc = |sock: &Path, req: &str| -> JsonValue {
+            let mut stream = UnixStream::connect(sock).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.write_all(format!("{req}\n").as_bytes()).unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut raw = String::new();
+            std::io::Read::read_to_string(&mut stream, &mut raw).unwrap();
+            parse_json(raw.trim()).unwrap()
+        };
+
+        let sock_client = sock.clone();
+        let ready_path = l_root.join("ready.json");
+        let handle = std::thread::spawn(move || {
+            let mut mock = KernelMock {
+                active_used_pin: None,
+                wrong_pin,
+                orig_pin,
+                total_pages: 32_768,
+                free_pages: 30_000,
+            };
+            screen(&c_live, &mut mock)
+        });
+        for _ in 0..100 {
+            if ready_path.is_file() && sock_client.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready_path.is_file());
+
+        let wl = rpc(
+            &sock_client,
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":32,"samples":2,"control_every":4}"#,
+        );
+        assert_eq!(wl.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert!(wl.get("code_slots_left").and_then(JsonValue::as_i64).unwrap_or(0) > 0);
+        assert!(l_root.join("kernels-001.tsv").is_file());
+
+        let ok_k = rpc(
+            &sock_client,
+            &format!(
+                r#"{{"cmd":"try","id":"k-ok","kernels":[{{"target":"used_op_gaudi2.o","pin":"{}","path":"{}"}}]}}"#,
+                hex_bytes(&exact_pin),
+                exact_path.display()
+            ),
+        );
+        assert_eq!(ok_k.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(ok_k.get("status").and_then(JsonValue::as_str), Some("ok"));
+        assert_eq!(ok_k.get("exact").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(ok_k.get("binds").and_then(JsonValue::as_i64), Some(2));
+        assert_eq!(
+            ok_k.get("change").and_then(JsonValue::as_str),
+            Some("kernel=used_op_gaudi2.o")
+        );
+
+        // Duplicate replacement pin deduplicates by signature.
+        let dup_k = rpc(
+            &sock_client,
+            &format!(
+                r#"{{"cmd":"try","id":"k-dup","kernels":[{{"target":"used_op_gaudi2.o","pin":"{}","path":"{}"}}]}}"#,
+                hex_bytes(&exact_pin),
+                exact_path.display()
+            ),
+        );
+        assert_eq!(
+            dup_k.get("status").and_then(JsonValue::as_str),
+            Some("duplicate-k-ok")
+        );
+
+        // Unused kernel sets status="unused-kernel" without triggering control_verified_after_wrong.
+        let unused_k = rpc(
+            &sock_client,
+            &format!(
+                r#"{{"cmd":"try","id":"k-unused","kernels":[{{"target":"other_op_gaudi2.o","pin":"{}","path":"{}"}}]}}"#,
+                hex_bytes(&unused_pin),
+                unused_path.display()
+            ),
+        );
+        assert_eq!(
+            unused_k.get("status").and_then(JsonValue::as_str),
+            Some("unused-kernel")
+        );
+        assert_eq!(
+            unused_k
+                .get("control_verified_after_wrong")
+                .and_then(JsonValue::as_bool),
+            Some(false)
+        );
+
+        // Wrong-logits kernel triggers immediate control re-verification.
+        let wrong_k = rpc(
+            &sock_client,
+            &format!(
+                r#"{{"cmd":"try","id":"k-wrong","kernels":[{{"target":"used_op_gaudi2.o","pin":"{}","path":"{}"}}]}}"#,
+                hex_bytes(&wrong_pin),
+                wrong_path.display()
+            ),
+        );
+        assert_eq!(
+            wrong_k.get("status").and_then(JsonValue::as_str),
+            Some("wrong-logits")
+        );
+        assert_eq!(
+            wrong_k
+                .get("control_verified_after_wrong")
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        let _ = rpc(&sock_client, r#"{"cmd":"stop"}"#);
+        assert_eq!(handle.join().unwrap(), Ok(()));
+
+        // Verify code-budget-full status mapping when command pool has zero code slots left.
+        let mut s_full = session();
+        s_full.rounds = 0;
+        s_full.wait = 60;
+        let f_root = s_full.root.clone();
+        let f_sock = f_root.join("live.sock");
+        let f_ledger = f_root.join("ledger.jsonl");
+        let f_exact = f_root.join("exact.o");
+        fs::write(&f_exact, object_of(&exact_bytes)).unwrap();
+        let c_full = Config {
+            session: s_full,
+            closing: Default::default(),
+            start: Instant::now(),
+            parent: 1,
+            model: PathBuf::new(),
+            kernels: PathBuf::new(),
+            h6: PathBuf::new(),
+            context: 4096,
+            pci: "test-pci".into(),
+            family: "gemma4".into(),
+            live: crate::live_report::LiveReporter::disabled(),
+            usable: 95 << 30,
+            tokens: vec![3; 64],
+            budget: Budget {
+                blocks: 1,
+                usable: 95 << 30,
+                arena: 1024,
+                weights: 512,
+                overhead: 128,
+            },
+            live_sock: Some(f_sock.clone()),
+            live_ledger: Some(f_ledger),
+        };
+        let f_sock_client = f_sock.clone();
+        let f_ready = f_root.join("ready.json");
+        let f_handle = std::thread::spawn(move || {
+            let mut mock = KernelMock {
+                active_used_pin: None,
+                wrong_pin,
+                orig_pin,
+                total_pages: 2048,
+                free_pages: 512,
+            };
+            screen(&c_full, &mut mock)
+        });
+        for _ in 0..100 {
+            if f_ready.is_file() && f_sock_client.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = rpc(
+            &f_sock_client,
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":32,"samples":2,"control_every":4}"#,
+        );
+        let full_rep = rpc(
+            &f_sock_client,
+            &format!(
+                r#"{{"cmd":"try","id":"k-oom","kernels":[{{"target":"used_op_gaudi2.o","pin":"{}","path":"{}"}}]}}"#,
+                hex_bytes(&exact_pin),
+                f_exact.display()
+            ),
+        );
+        assert_eq!(full_rep.get("ok").and_then(JsonValue::as_bool), Some(false));
+        assert_eq!(
+            full_rep.get("status").and_then(JsonValue::as_str),
+            Some("code-budget-full")
+        );
+        assert_eq!(
+            full_rep.get("code_slots_left").and_then(JsonValue::as_i64),
+            Some(0)
+        );
+        assert_eq!(
+            full_rep.get("session_alive").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        let _ = rpc(&f_sock_client, r#"{"cmd":"stop"}"#);
+        assert_eq!(f_handle.join().unwrap(), Ok(()));
+
+        POOL.with_borrow_mut(|pool| *pool = KernelPool::default());
+        fs::remove_dir_all(&b_root).unwrap();
+        fs::remove_dir_all(&l_root).unwrap();
+        fs::remove_dir_all(&f_root).unwrap();
     }
 }

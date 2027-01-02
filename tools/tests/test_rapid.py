@@ -111,6 +111,67 @@ class RapidTest(unittest.TestCase):
         run("plan","decode","--model","qwen3","--rows",2,success=False)
         run("plan","prefill","--model","gemma4","--context",1024,success=False)
 
+        # Every single-card DIRECT model accepts `kernel` and `kernels` replacements in timed and replay plans (#1316).
+        code_a = b"\x00" * 64
+        obj_a = self.temp / "k_a.o"
+        obj_a.write_bytes(elf(code=code_a))
+        pin_a = hashlib.sha384(code_a).hexdigest()
+        src_a = self.temp / "k_a.c"
+        src_a.write_text("void main() {}\n")
+        sha_a = hashlib.sha256(src_a.read_bytes()).hexdigest()
+        code_b = b"\x00" * 96
+        obj_b = self.temp / "k_b.o"
+        obj_b.write_bytes(elf(code=code_b))
+        pin_b = hashlib.sha384(code_b).hexdigest()
+        src_b = self.temp / "k_b.c"
+        src_b.write_text("void main() { /* b */ }\n")
+        sha_b = hashlib.sha256(src_b.read_bytes()).hexdigest()
+        rev40 = "a" * 40
+        k_variants = self.temp / "direct_kernels.json"
+        k_variants.write_text(json.dumps([
+            {
+                "id": "single-k",
+                "kernel": {
+                    "target": "rmsnorm_bf16_gaudi2.o",
+                    "object": obj_a.name,
+                    "pin": pin_a,
+                    "source": src_a.name,
+                    "source_sha256": sha_a,
+                    "build": f"{rev40} kernels/tpc/rmsnorm_bf16_gaudi2.c tpc-clang -march=gaudi2 -c rmsnorm_bf16_gaudi2.c",
+                },
+            },
+            {
+                "id": "multi-k",
+                "priority": {"matrix": 64},
+                "kernels": [
+                    {
+                        "target": "rmsnorm_bf16_gaudi2.o",
+                        "object": obj_a.name,
+                        "pin": pin_a,
+                        "source": src_a.name,
+                        "source_sha256": sha_a,
+                        "build": f"{rev40} kernels/tpc/rmsnorm_bf16_gaudi2.c tpc-clang -march=gaudi2 -c rmsnorm_bf16_gaudi2.c",
+                    },
+                    {
+                        "target": "swiglu_bf16_gaudi2.o",
+                        "object": obj_b.name,
+                        "pin": pin_b,
+                        "source": src_b.name,
+                        "source_sha256": sha_b,
+                        "build": f"{rev40} kernels/tpc/swiglu_bf16_gaudi2.c tpc-clang -march=gaudi2 -c swiglu_bf16_gaudi2.c",
+                    },
+                ],
+            },
+        ]))
+        for model in ("gemma4", "inkling2", "muse", "qwen3.8", "qwen4"):
+            bundle = self.temp / f"bundle_{model}"
+            out = run("plan", "prefill", "--model", model, "--variants", k_variants, "--out", bundle)
+            self.assertIn("single-k, multi-k", out)
+            self.assertTrue((bundle / "round-001" / f"{pin_a}.o").is_file())
+            self.assertTrue((bundle / "round-001" / f"{pin_b}.o").is_file())
+            rep_out = run("plan", "decode", "--model", model, "--replay", "8192", "--variants", k_variants)
+            self.assertIn("single-k, multi-k", rep_out)
+
     def test_plans_cover_requested_count_even_at_extremes(self):
         for phase, rows in [("decode",1),("decode",16),("prefill",32),("prefill",96),("prefill",1024),("prefill",3072),("prefill",8192)]:
             for n in (1,6,20,64):

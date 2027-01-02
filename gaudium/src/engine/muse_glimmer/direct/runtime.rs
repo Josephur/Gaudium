@@ -2605,7 +2605,7 @@ fn prepare_decode_plan_with(
     }
 
     let last_l = N_LAYERS - 1;
-    let made = each(session, parts, |session, part| Ok(match part {
+    let made = each(session, parts, |session, part| track_rapid_dag(Ok(match part {
         Part::Embed => session.prepare(|b| {
             if block {
                 build_block_embed_nodes(b, bound, rk, slots, texts, layout, std::slice::from_ref(layout))
@@ -2666,7 +2666,11 @@ fn prepare_decode_plan_with(
         Part::Quad(g, q) => prepare_decode_quad_dag(session, rk, v, layout, full(g), q * DECODE_QUAD_CHUNKS)?,
         Part::Single(g, c) => prepare_decode_chunk_dag(session, rk, &views, Some((full(g), c)), PF_PAGES, false)?,
         Part::Staged(pages) => prepare_decode_chunk_dag(session, rk, &views, None, pages, false)?,
-    }), |session, dag| Ok(session.release(dag)?))?;
+    })), |session, dag| {
+        #[cfg(feature = "rapid-family")]
+        crate::engine::rapid_family::forget_kernels([dag.command_span().address()]);
+        Ok(session.release(dag)?)
+    })?;
 
     let mut made = made.into_iter();
     fn pages_of(made: &mut impl Iterator<Item = PreparedDag>) -> Result<[PreparedDag; PF_PAGES]> {
@@ -3292,10 +3296,31 @@ fn prepare_pf_pages_dag(
         Some((l, c)) => format!("pf_pages(l={l},c={c},p={pages},first={first})"),
         None => format!("pf_pages_staged(p={pages},first={first})"),
     };
-    Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let nodes = pf_page_nodes(b, rk, layout, src, pages, first)?;
-        Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
-    }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
+    track_rapid_dag(
+        session
+            .prepare_tiled_windows_reusing(&reuse, |b| {
+                let nodes = pf_page_nodes(b, rk, layout, src, pages, first)?;
+                Ok(direct_trace::thin(
+                    direct_trace::edges(b, nodes, &reuse, &[], &what)?,
+                    direct_trace::skip()?,
+                ))
+            })
+            .map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}"))),
+    )
+}
+
+#[cfg(feature = "rapid-family")]
+fn track_rapid_dag(res: Result<PreparedDag>) -> Result<PreparedDag> {
+    crate::engine::rapid_family::prepared_kernels(
+        res.as_ref().ok().map(|d| d.command_span().address()),
+    );
+    res
+}
+
+#[cfg(not(feature = "rapid-family"))]
+#[inline]
+fn track_rapid_dag(res: Result<PreparedDag>) -> Result<PreparedDag> {
+    res
 }
 
 /// The operations of [`prepare_pf_pages_dag`].
@@ -3624,7 +3649,11 @@ pub(super) fn prepare_prefill_dags_with(
     steer: Option<(&SteerKernel, usize, &SteerSpans)>,
     lbf16: Option<&Lbf16Ctx<'_>>,
 ) -> Result<PrefillDags> {
-    let embed_dag = session.prepare(|b| build_pf_embed_nodes(b, bound, rk, slots, texts, layout))?;
+    let embed_dag = track_rapid_dag(
+        session
+            .prepare(|b| build_pf_embed_nodes(b, bound, rk, slots, texts, layout))
+            .map_err(Into::into),
+    )?;
     let skip = direct_trace::skip()?;
     let pf_reuse = pf_scratch_reuse(layout);
     let n_groups = N_LAYERS / 4;
@@ -3690,7 +3719,7 @@ pub(super) fn prepare_prefill_dags_with(
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &[], &what_post)?, skip))
             }).map_err(|e| preparation_context(e, |e| format!("{what_post} prep: {e}")))?);
         } else {
-            let dag = session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
+            let dag = track_rapid_dag(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
                 let (mut nodes, mut est) = (Vec::with_capacity(256), Vec::with_capacity(256));
                 let mut marks = Vec::new();
                 let mut copied: Option<usize> = None;
@@ -3711,17 +3740,17 @@ pub(super) fn prepare_prefill_dags_with(
                     copied = append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, l, Some(l + 1))?;
                 }
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_group_pre[{g}]"))?, skip))
-            }).map_err(|e| preparation_context(e, |e| format!("pf_group_pre[{g}] prep: {e}")))?;
+            }).map_err(|e| preparation_context(e, |e| format!("pf_group_pre[{g}] prep: {e}"))))?;
             pf_group_pre.push(vec![dag]);
 
-            pf_post.push(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
+            pf_post.push(track_rapid_dag(session.prepare_tiled_windows_reusing(&pf_reuse, |b| {
                 let (mut nodes, mut est) = (Vec::with_capacity(32), Vec::with_capacity(32));
                 let tv = PfTileView::single(slots, layout, 0);
                 append_pf_attn_out_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, &tv, full_l)?;
                 append_pf_post_nodes_tv(&mut nodes, &mut est, b, bound, slots, texts, layout, steer, &tv, full_l, None)?;
                 let marks = vec![(0, "the end of the attention".to_string()), (1, "the output and MLP".to_string())];
                 Ok(direct_trace::thin(direct_trace::edges(b, nodes, &pf_reuse, &marks, &format!("pf_post[{g}]"))?, skip))
-            }).map_err(|e| preparation_context(e, |e| format!("pf_post[{g}] prep: {e}")))?);
+            }).map_err(|e| preparation_context(e, |e| format!("pf_post[{g}] prep: {e}"))))?);
         }
 
         let mut c0_vec = Vec::with_capacity(PF_PAGES);
@@ -3928,7 +3957,7 @@ fn prepare_prefill_pair_dags(
         direct_trace::solo(session, what, &seen.0, &seen.1, &[slab, sram_span])?;
     }
 
-    let embed_pair = session.prepare(|b| {
+    let embed_pair = track_rapid_dag(session.prepare(|b| {
         let a_args = texts.programs[slots.pf_embed]
             .args(&[layout.embed_tokens, pf_a_hbm.tok_ids, pf_a_hbm.res_a])?;
         let b_args = texts.programs[slots.pf_embed]
@@ -3937,12 +3966,12 @@ fn prepare_prefill_pair_dags(
             Node { op: Operation::Tpc(bound.launch(b, slots.pf_embed, &a_args)?), after: vec![] },
             Node { op: Operation::Tpc(bound.launch(b, slots.pf_embed, &b_args)?), after: vec![] },
         ])
-    })?;
+    }).map_err(Into::into))?;
 
-    let lead_a = session.prepare_tiled_windows_reusing(&r_a_d0, |b| {
+    let lead_a = track_rapid_dag(session.prepare_tiled_windows_reusing(&r_a_d0, |b| {
         let (nodes, _) = build_pf_pre_only_stream(b, bound, slots, texts, layout, &tv_a_d0, 0)?;
         Ok(direct_trace::thin(nodes, skip))
-    })?;
+    }).map_err(Into::into))?;
 
     let mut groups = Vec::with_capacity(N_LAYERS / 4);
     let score_fn: Option<&dyn Fn(&Operation, u32) -> u32> = Some(&pf_pair_score);
@@ -3954,7 +3983,7 @@ fn prepare_prefill_pair_dags(
             let both = streams.iter().all(|s| matches!(s, Stream::Between(..)));
             let views = [&tv_a_d0, if both { &tv_b_d1 } else { &tv_b_d0 }];
             let reuse: Vec<Span> = views.iter().zip(&streams).flat_map(|(tv, s)| if let Stream::Window(_) = s { tv.swa_reuse() } else { tv.dense_reuse() }).collect();
-            let dag = session.prepare_tiled_windows_reusing(&reuse, |b| {
+            let dag = track_rapid_dag(session.prepare_tiled_windows_reusing(&reuse, |b| {
                 let build = |tile: usize| match streams[tile] {
                     Stream::Window(l) => build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, views[tile], l),
                     Stream::Between(Some(l), next) => build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, views[tile], l, next),
@@ -3962,16 +3991,16 @@ fn prepare_prefill_pair_dags(
                 };
                 let merged = mg_merge_pair(b, [build(0)?, build(1)?], &reuse, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
-            });
-            programs.push(dag.map_err(|e| preparation_context(e, |e| format!("pf_pair s{i}[{g}] prep: {e}")))?);
+            }).map_err(|e| preparation_context(e, |e| format!("pf_pair s{i}[{g}] prep: {e}"))))?;
+            programs.push(dag);
         }
         groups.push(programs.try_into().map_err(|_| "a group of a prompt pair has seven programs")?);
     }
 
-    let tail_b = session.prepare_tiled_windows_reusing(&r_b_d0, |b| {
+    let tail_b = track_rapid_dag(session.prepare_tiled_windows_reusing(&r_b_d0, |b| {
         let (nodes, _) = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, N_LAYERS - 1, None)?;
         Ok(direct_trace::thin(nodes, skip))
-    })?;
+    }).map_err(Into::into))?;
 
     Ok(PrefillPairDags {
         embed_pair,
@@ -4794,9 +4823,22 @@ impl ResidentModel {
                 // Rebuild from the same authenticated kernels and tensor addresses. A partial
                 // attempt is reclaimed by the next generation reset before the closing control.
                 let logits = [m.layout.scratch.logits_out];
-                m.readout_dag = m.session.prepare_tiled_windows_reusing(&logits, |b| {
-                    Ok(direct_trace::edges(b, build_readout_nodes(b, &bound, slots, &texts, &m.layout)?, &logits, &[], "readout")?)
-                })?;
+                let mut build_ro = || -> Result<PreparedDag> {
+                    Ok(m.session.prepare_tiled_windows_reusing(&logits, |b| {
+                        Ok(direct_trace::edges(
+                            b,
+                            build_readout_nodes(b, &bound, slots, &texts, &m.layout)?,
+                            &logits,
+                            &[],
+                            "readout",
+                        )?)
+                    })?)
+                };
+                m.readout_dag = if decode {
+                    rapid_family::native(&mut build_ro)?
+                } else {
+                    track_rapid_dag(build_ro())?
+                };
                 let mut step = || prepare_decode_plan(
                     &mut m.session, &bound, &row_kernels, slots, &texts, &m.layout, None, false,
                 );

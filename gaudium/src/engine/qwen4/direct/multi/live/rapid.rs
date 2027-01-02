@@ -532,7 +532,13 @@ impl rapid_family::Resident for Adapter<'_, '_, '_> {
             .map_err(|e| e.to_string())
     }
     fn control_pages(&self) -> Option<usize> {
-        Some(self.owner.session.s.free_command_pages())
+        Some(rapid_family::free_command_pages(self.owner.session.s))
+    }
+    fn command_pool_pages(&self) -> Option<(usize, usize)> {
+        Some((
+            self.owner.session.s.free_command_pages(),
+            self.owner.session.s.total_command_pages(),
+        ))
     }
     fn rebind(&mut self, _: usize, _: usize) -> std::result::Result<(), rapid_family::RebindError> {
         let s = &mut self.owner.session;

@@ -194,7 +194,11 @@ impl Adapter {
 
 impl rapid_family::Resident for Adapter {
     fn control_pages(&self) -> Option<usize> {
-        Some(self.e.session.as_ref()?.free_command_pages() + self.mark.pages())
+        Some(rapid_family::free_command_pages(self.e.session.as_ref()?) + self.mark.pages())
+    }
+    fn command_pool_pages(&self) -> Option<(usize, usize)> {
+        let s = self.e.session.as_ref()?;
+        Some((s.free_command_pages(), s.total_command_pages()))
     }
     fn control_is(&self) -> String {
         let (d, plan) = (&self.e.model.d, &self.e.model.plan);
@@ -212,6 +216,7 @@ impl rapid_family::Resident for Adapter {
         self.e.owner.lease.before_program().map_err(|e| rapid_family::RebindError::Fatal(e.into()))?;
         let session = self.e.session.as_mut()
             .ok_or_else(|| rapid_family::RebindError::Fatal("Inkling 2 session closed".into()))?;
+        rapid_family::stage_active_kernels(session)?;
         self.mark.ready(session, &self.state)
             .map_err(|e| rapid_family::prepare_error(crate::engine::direct_prefix::preparation_context(e, |e| format!("Inkling 2 marked position: {e}"))))
     }
@@ -233,7 +238,7 @@ impl rapid_family::Resident for Adapter {
         e.seen.clear();
         e.last_keys.clear();
         e.last_logits = None;
-        rapid_family::check_pages(&mut self.free, session.free_command_pages())
+        rapid_family::check_pages(&mut self.free, rapid_family::free_command_pages(session))
     }
 
     fn reset(&mut self, prefix: &[i32]) -> Result<()> {

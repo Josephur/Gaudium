@@ -837,7 +837,7 @@ fn prepare(
     if ![of.start, of.end].iter().all(|&at| at == l.ops.len() || programs.iter().any(|p| p.ops.start == at)) {
         return Err(format!("{what}: a part that begins inside a program"));
     }
-    let built = (|| {
+    let build_all = || {
         for (i, p) in programs.into_iter().enumerate().filter(|(_, p)| of.contains(&p.ops.start)) {
             check_stop()?;
             let what = format!("{what} program {i}");
@@ -845,6 +845,8 @@ fn prepare(
                 let (pieces, edges) = pages.group(&l.ops[p.ops.start], &spans, first, sram)?;
                 step.nodes += pieces.len();
                 let ready = prepare_pages(session, kernels, pieces, edges, sram).map_err(|e| format!("{what}: {e}"))?;
+                #[cfg(feature = "rapid-family")]
+                crate::engine::rapid_family::prepared_kernels(Some(ready.dag.command_span().address()));
                 step.programs.push(ready);
                 session.verify_program(&step.programs.last().expect("just pushed").dag).map_err(|e| format!("{what}: {e}"))?;
                 continue;
@@ -858,7 +860,10 @@ fn prepare(
             let dag = session.prepare_tiled_mixed_pipeline(|b| {
                 let nodes = issued(program::nodes(l, &spans, &edges, &p, words, &mut launcher(kernels, b))?, step_order)?;
                 Ok(direct_trace::thin(nodes, direct_trace::skip()?))
-            }).map_err(|e| format!("{what}: {e}"))?;
+            });
+            #[cfg(feature = "rapid-family")]
+            crate::engine::rapid_family::prepared_kernels(dag.as_ref().ok().map(|d| d.command_span().address()));
+            let dag = dag.map_err(|e| format!("{what}: {e}"))?;
             // TODO(proof #1217): no completion window overflows its group.
             let windows = dag.window_increments();
             let bounded = windows.iter().all(|n| (1..128).contains(n)) && windows.iter().sum::<u32>() == dag.increments();
@@ -873,8 +878,22 @@ fn prepare(
             checked.map_err(|e| format!("{what}: {e}"))?;
         }
         Ok(())
-    })();
-    finish_preparation(built, step, |step| step.release(session, routes))
+    };
+    #[cfg(feature = "rapid-family")]
+    let built = if step_order.is_some() == (crate::engine::rapid_family::rows() == 1) {
+        build_all()
+    } else {
+        crate::engine::rapid_family::native(build_all)
+    };
+    #[cfg(not(feature = "rapid-family"))]
+    let built = build_all();
+    finish_preparation(built, step, |step| {
+        #[cfg(feature = "rapid-family")]
+        crate::engine::rapid_family::forget_kernels(
+            step.programs.iter().map(|r| r.dag.command_span().address()),
+        );
+        step.release(session, routes)
+    })
 }
 
 /// Whether a preparation failed for want of command pages. The session offers a fused graph its
@@ -1841,7 +1860,14 @@ impl Engine {
         let Some(step) = step else { return Ok(None) };
         let session = self.session.as_mut().expect("an open engine has a session");
         if step.lists.is_none() {
-            step.lists = match direct_row_list::prepared(session, &self.kernels.lists, scores, left.at, to).map_err(s) {
+            #[cfg(feature = "rapid-family")]
+            let prepared_lists = crate::engine::rapid_family::native(|| {
+                direct_row_list::prepared(session, &self.kernels.lists, scores, left.at, to)
+            });
+            #[cfg(not(feature = "rapid-family"))]
+            let prepared_lists =
+                direct_row_list::prepared(session, &self.kernels.lists, scores, left.at, to);
+            step.lists = match prepared_lists.map_err(s) {
                 Ok(dag) => Some(dag),
                 Err(e) if no_room(&e) => return Ok(None),
                 Err(e) => return Err(format!("prepare the lists of a step's rows: {e}")),
