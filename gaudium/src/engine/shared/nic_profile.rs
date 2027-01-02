@@ -218,6 +218,27 @@ pub(crate) fn check_worker_reports(root: &Path) -> Result<()> {
     Profile::from_dir(root)?.check_reports(root)
 }
 
+/// Verify a routed worker's own deployment against the common one the operator
+/// named. Only the command area may differ, even if the NIC will sit idle.
+// TODO(proof #1217): both profiles pass deployment checks and have the same two pinned images.
+pub(crate) fn routed_worker_wide(named: &Path, staged: &Path) -> Result<bool> {
+    let original = Profile::of_images(named, false)?;
+    original.check_reports(named)?;
+    if named == staged {
+        return Ok(false);
+    }
+    let copy = Profile::from_dir(staged)?;
+    copy.check_reports(staged)?;
+    if !routed_copy_matches((original.mme, original.nic), (copy.mme, copy.nic), copy.plan.wide_shared()) {
+        return Err("the routed worker needs a wide copy of the requested MME and NIC images".into());
+    }
+    Ok(true)
+}
+
+fn routed_copy_matches(named: (MmeImage, Release), staged: (MmeImage, Release), wide: bool) -> bool {
+    wide && named == staged
+}
+
 /// Everything [`open`] asks of the profile at `root` before it takes the card, for a worker that reads
 /// the reports and inherits this process's environment. No card is opened.
 // TODO(proof #1217): a profile that passes here passes every check of [`open`] ahead of the card.

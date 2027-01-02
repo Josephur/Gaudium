@@ -37,7 +37,7 @@ impl DirectStageBackend {
         live: LiveReporter,
         vision_max_patches: u64,
     ) -> Result<(Self, SharedCardSession, StageUploadReport), String> {
-        Self::open_stage(spec, arena, model_dir, kernels_dir, h6_bytes, tap_cfg, live, vision_max_patches, false, None, None)
+        Self::open_stage(spec, arena, model_dir, kernels_dir, h6_bytes, tap_cfg, live, vision_max_patches, false, None, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -53,6 +53,7 @@ impl DirectStageBackend {
         committed: bool,
         plan: Option<crate::engine::insight::direct::DirectPlan>,
         queue_parent: Option<u32>,
+        nic: Option<(&Path, u64)>,
     ) -> Result<(Self, SharedCardSession, StageUploadReport), String> {
         use crate::engine::nemochonk::runtime::engine;
         engine::wave_pack_from_env()?;
@@ -133,11 +134,13 @@ impl DirectStageBackend {
         let plan = plan.filter(|_| share.as_ref().is_some_and(|layout| layout.owner));
         let bytes = insight::bytes(plan.as_ref())?;
         let arcs = crate::engine::insight::direct::VerifiedArcs::default();
-        // Every process inherits the routed image. Only the owner issues reader commands.
-        let images = if share.is_some() {
-            let root = direct_owner::routed_nic_root().ok_or("missing routed NIC images")?;
-            Some(routes::Images::checked(Some(root)).map_err(|e| e.to_string())?)
-        } else { None };
+        // Open the exact deployment the worker checked, including an idle NIC.
+        // Only an observation owner gets to issue reader commands.
+        if share.is_some() && nic.is_none() {
+            return Err("missing routed NIC images".into());
+        }
+        let images = nic.map(|(root, _)| routes::Images::checked(Some(root.to_path_buf())))
+            .transpose().map_err(|e| e.to_string())?;
         let use_compact_reports = images.is_some() || routes::dag_routed_preflight().is_ok();
         let expert_blocks = arena.blocks.iter().filter(|b| matches!(b.ffn, FfnWeightsPlan::ShortcutMoe(_))).count();
         let native = use_compact_reports && expert_blocks > 0
@@ -284,7 +287,7 @@ impl DirectStageBackend {
         let mut arena = arena;
         gaudium_base::before_a_card()?;
         let mut reader_lease = None;
-        let wide_commands = prefill_room::session_wide(tiles.wide_commands(), use_compact_reports, images.is_some())
+        let wide_commands = prefill_room::session_wide(tiles.wide_commands(), use_compact_reports, nic.map(|(_, bytes)| bytes))
             .map_err(|why| format!("stage {}: {why}", arena.rank))?;
         let (mut session, has_compact_mme, session_config) = if use_compact_reports {
             let cfg = direct_owner::routed_config(

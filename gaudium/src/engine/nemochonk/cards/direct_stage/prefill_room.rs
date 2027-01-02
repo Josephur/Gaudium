@@ -139,12 +139,12 @@ fn both_widths_fit(full: StagePages, narrow: StagePages, both_prompts: bool, [he
 /// image of the process's own profile has. The plan of the load counted on them too, so a stage
 /// that cannot have them does not open its card.
 // TODO(proof #1217): a session is asked for exactly the pages its page rules count, or not opened.
-pub(super) fn session_wide(wanted: u64, compact_reports: bool, reader_images: bool) -> Result<u64, String> {
-    match (wanted, compact_reports, reader_images) {
+pub(super) fn session_wide(wanted: u64, compact_reports: bool, nic: Option<u64>) -> Result<u64, String> {
+    match (wanted, compact_reports, nic) {
+        (_, _, Some(bytes)) if bytes != wanted => Err("the routed NIC deployment and planned command area differ".into()),
         (0, ..) => Ok(0),
-        (_, false, _) => Err("a profile with config-wide.json needs a staged G2R1 Reports or SramB MME image".into()),
-        (_, _, true) => Err("a profile with config-wide.json cannot be used beside the routed NIC images of a reader".into()),
-        (wide, true, false) => Ok(wide),
+        (_, false, _) => Err("a wide profile needs a staged G2R1 Reports or SramB MME image".into()),
+        (wide, true, _) => Ok(wide),
     }
 }
 
@@ -412,9 +412,14 @@ mod tests {
         assert!(narrow_wanted(wide, false));
         assert!(!narrow_wanted(POOL_PAGES, false) && !narrow_wanted(wide, true));
         // (a session is asked for the wide area only where it can have it; elsewhere the card stays closed)
-        assert_eq!([session_wide(0, false, false), session_wide(0, true, true)], [Ok(0), Ok(0)]);
-        assert_eq!(session_wide(96 << 20, true, false), Ok(96 << 20));
-        assert!(session_wide(96 << 20, false, false).is_err() && session_wide(96 << 20, true, true).is_err());
+        let extra = direct_owner::CommandArea::WIDE;
+        assert_eq!([session_wide(0, false, None), session_wide(0, true, Some(0))], [Ok(0), Ok(0)]);
+        assert_eq!(session_wide(extra, true, None), Ok(extra));
+        assert_eq!(session_wide(extra, true, Some(extra)), Ok(extra));
+        assert!(session_wide(extra, false, None).is_err());
+        assert!(session_wide(extra, false, Some(extra)).is_err());
+        assert!(session_wide(extra, true, Some(0)).is_err());
+        assert!(session_wide(0, true, Some(extra)).is_err());
         for spec in [flash_spec_for_tests(), nano_spec_for_tests()] {
             for split in [crate::engine::nemochonk::cards::prefill_cache::MixerSplit::Off, crate::engine::nemochonk::cards::prefill_cache::MixerSplit::Loop] {
                 let tiles = TileOptions { split, slot_h: 64, pool_pin: true, ..Default::default() };

@@ -34,6 +34,13 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
     let _ = sock.set_write_timeout(Some(Duration::from_secs(600)));
 
     let open = read_open_spec(&mut sock).map_err(|e| format!("read WorkerOpenSpec: {e}"))?;
+    let nic = match direct_owner::CommandArea::for_nemo_worker(open.lanes) {
+        Ok(nic) => nic,
+        Err(err) => {
+            let _ = write_reply(&mut sock, &WorkerReply::Error(err.clone()));
+            return Err(err);
+        }
+    };
     // Fail closed BEFORE touching any card on settings that are invalid or need another one.
     if let Err(err) = PrefillOptions::from_env().and_then(|o| o.tiles.check_rows(open.tile_rows)) {
         let _ = write_reply(&mut sock, &WorkerReply::Error(err.clone()));
@@ -261,6 +268,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
             tap_cfg.as_ref(),
             live,
             open.vision_max_patches, committed, plan, parent,
+            nic.as_ref().map(|(root, area)| (root.as_path(), area.wide())),
         )?;
         backend.live.set_phase(
             "ready",
@@ -611,6 +619,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     for (rank, info) in resolved.iter().enumerate() {
         let (listener, spath) = sockets.bind(rank)?;
         let worker_profile = match launch.wide_profile.as_deref() {
+            Some(root) if crate::engine::shared::nic_profile::holds_nic(root) => direct_owner::WorkerProfile::WideNic(root),
             Some(root) => direct_owner::WorkerProfile::Wide(root),
             None if launch.preserve_sram_b => direct_owner::WorkerProfile::InheritedSramB,
             None => direct_owner::WorkerProfile::Default,

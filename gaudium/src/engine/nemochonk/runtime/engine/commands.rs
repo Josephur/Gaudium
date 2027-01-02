@@ -250,7 +250,16 @@ pub(crate) fn plan_commands<T>(
             && lanes_measured(cfg, spec, cards, formats, mtp, indexer, get)
     };
     let choice = nemo_area(reader, cards, lanes, measured)?;
-    plan_commands_with_choice(choice, cards, lanes, launch, Wide::of_reports, plan)
+    // A plain MME deployment rejects extra firmware. Keep both images and the
+    // matching SDK patch when the operator named a profile with a NIC.
+    let make_wide = |root: &Path| {
+        if crate::engine::shared::nic_profile::holds_nic(root) {
+            Wide::of(root)
+        } else {
+            Wide::of_reports(root)
+        }
+    };
+    plan_commands_with_choice(choice, cards, lanes, launch, make_wide, plan)
 }
 
 fn plan_commands_with_choice<T, E: std::fmt::Display>(

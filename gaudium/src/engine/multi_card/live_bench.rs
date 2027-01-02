@@ -437,6 +437,7 @@ fn apply_worker_profile(
 ) -> Result<(), String> {
     match profile {
         direct_owner::WorkerProfile::Wide(copy) => direct_owner::wide_environment(cmd, copy),
+        direct_owner::WorkerProfile::WideNic(copy) => direct_owner::profile_environment(cmd, copy),
         direct_owner::WorkerProfile::InheritedSramB => {}
         direct_owner::WorkerProfile::Default if routed_named => {
             let _ = direct_owner::routed_environment(cmd, 1)?;
@@ -984,6 +985,20 @@ mod tests {
             ),
             direct_owner::CommandArea::WIDE
         );
+
+        // A wide copy with an idle NIC uses its own deployment, never the
+        // plain MME patch (which correctly rejects the extra image).
+        let mut nic_cmd = base_cmd();
+        apply_worker_profile(
+            &mut nic_cmd,
+            direct_owner::WorkerProfile::WideNic(&wide_copy),
+            true,
+            || panic!("a named NIC worker must not probe the plain Reports profile"),
+            apply_stock,
+        ).unwrap();
+        let nic_envs = env_map(&nic_cmd);
+        assert_eq!(nic_envs["SCAL_CFG_OVERRIDE_PATH"].as_deref(), Some(wide_copy.join("config.json").as_path()));
+        assert_eq!(nic_envs["HABANA_SCAL_BIN_PATH"].as_deref(), Some(wide_copy.join("images").as_path()));
 
         // 2. Inherited SramB on eligible 4-card Flash control / opt-out / common fallback:
         // preserves parent SramB environment untouched without probing Reports preflight.

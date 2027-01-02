@@ -5,6 +5,21 @@ use crate::engine::insight::direct::profile::WORDS;
 use g2cf_exec::firmware::{Layout, NicDiscovery, Source};
 
 #[test]
+fn a_routed_copy_only_changes_the_command_area() {
+    for mme in [MmeImage::Reports, MmeImage::SramB] {
+        for nic in Release::ALL {
+            let named = (mme, nic);
+            assert!(!routed_copy_matches(named, named, false));
+            for other in [MmeImage::Reports, MmeImage::SramB, MmeImage::Compact] {
+                for image in Release::ALL {
+                    assert_eq!(routed_copy_matches(named, (other, image), true), mme == other && nic == image);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_dropped_copy_takes_its_links_and_not_what_they_name() -> Result<()> {
     let nanos = std::time::UNIX_EPOCH.elapsed()?.as_nanos();
     let dir = std::env::temp_dir().join(format!("gaudium-wide-test-{}-{nanos:x}", std::process::id()));

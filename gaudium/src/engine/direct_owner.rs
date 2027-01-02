@@ -230,6 +230,17 @@ impl CommandArea {
         Self { before: CHOSEN.replace(Some((wide, lanes))), wide }
     }
 
+    /// A NemoChonk worker that inherited a named NIC deployment uses that
+    /// deployment even with no taps. Its config.json determines the area.
+    // TODO(proof #1217): the worker sizes its tiles and opens its session on the same verified profile.
+    pub(crate) fn for_nemo_worker(lanes: usize) -> Result<Option<(PathBuf, Self)>, String> {
+        let Some(named) = routed_nic_root() else { return Ok(None) };
+        let staged = staged_profile().ok_or("missing routed worker NIC deployment")?;
+        let wide = super::shared::nic_profile::routed_worker_wide(&named, &staged)
+            .map_err(|e| format!("routed worker profile {}: {e}", staged.display()))?;
+        Ok(Some((staged, Self::enter(if wide { Self::WIDE } else { 0 }, lanes))))
+    }
+
     /// The bytes beyond the common ones of the load this thread is starting, once chosen.
     pub(crate) fn chosen() -> Option<u64> {
         CHOSEN.get().map(|(bytes, _)| bytes)
@@ -320,6 +331,8 @@ pub(crate) enum WorkerProfile<'a> {
     InheritedSramB,
     /// Private copy of the staged profile with [`WIDE_PATCH`] (`224 MiB` command pool).
     Wide(&'a Path),
+    /// Private wide NIC deployment. Its authenticated patch has the usual config.json name.
+    WideNic(&'a Path),
 }
 
 /// The switch of the wide command area of a NemoChonk load: `0` keeps the engine from choosing
