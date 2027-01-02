@@ -294,6 +294,9 @@ pub const OBSERVATION_BYTES: usize = 128 << 20;
 /// Request-scoped observations. A commit names only target rows retained by verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Observation {
+    /// Only the radar owner may prepare complete prompt chunks. The ordinary
+    /// Begin still supplies the prompt and starts publication after reading.
+    Prefill,
     Begin { prompt: Vec<i32>, cached: u64, base: Option<u64> },
     /// Only the reader rank receives committed BF16 planes from the other stages.
     Commit { pos: u64, inputs: Vec<i32>, outputs: Vec<i32>, layers: Vec<u8> },

@@ -1452,6 +1452,7 @@ pub(crate) struct Placed {
     pub(crate) loaded_vision: Option<(VisionSpec, ImageLimits)>,
     pub(crate) ask: crate::engine::insight::direct::link::Ask,
     pub(crate) readers: Option<BlockWorkspace>,
+    pub(crate) prefill_keys: bool,
     pub(crate) tap_cfg: Option<super::tap_capture::TapCaptureConfig>,
     /// The command area this was planned in. It holds for the thread while this is kept.
     pub(crate) area: Option<crate::engine::direct_owner::CommandArea>,
@@ -1535,7 +1536,7 @@ pub(crate) fn place_load(
     if nic_policy.nic_cores_available_for_tools && cfg.steer_file.is_some() {
         return Err("NemoChonk Direct does not run steering".into());
     }
-    let (ask, readers) = insight::select(
+    let (ask, readers, prefill_keys) = insight::select(
         &nc_spec, cfg.max_ctx, lanes, kv_format, nic_policy.nic_cores_available_for_tools, cfg.probes_file.as_deref(), direct_nic,
     )?;
     let tap_cfg = insight::capture(&nc_spec, kv_format)?;
@@ -1607,7 +1608,7 @@ pub(crate) fn place_load(
     let max_step_rows = plan.placement.stages.first().map_or(4, |s| s.step_rows);
     let cards = cards.len();
     Ok(Placed {
-        pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
+        pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, prefill_keys, tap_cfg,
         area, wide_copy, preserve_sram_b, flash_single_wide, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy, plan, formats, settings,
     })
 }
@@ -1647,7 +1648,7 @@ pub(crate) fn open_live_for_alias(
     let _ = wave_pack_from_env()?;
     let lookup_max = lookup_max_from_env()?;
     let Placed {
-        pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
+        pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, prefill_keys, tap_cfg,
         area: _area, wide_copy, preserve_sram_b, flash_single_wide, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy: _, plan: precheck, formats, settings,
     } = place_load(cfg, direct_nic, model_label, true, None)?;
     let wave_pack = wave_pack_for_stages(cards)?;
@@ -1782,6 +1783,7 @@ pub(crate) fn open_live_for_alias(
     }
     sched.committed_observations = observe;
     sched.capture = capture;
+    sched.prefill_keys = prefill_keys;
     sched.reader_rank = readers.map(|w| {
         let unit = w.block;
         placement.stages.iter().position(|s| (s.block_start..s.block_end).contains(&unit))

@@ -94,6 +94,22 @@ fn every_nano_and_flash_rank_accounts_for_its_aligned_arena() {
     }
 }
 
+impl DirectStageBackend {
+    fn with_prompt_keys<R>(
+        &mut self,
+        tile: &TileArgs,
+        run: impl FnOnce(&mut Self) -> Result<R, String>,
+    ) -> Result<R, String> {
+        if tile.start_pos == 0 || !self.observations.as_ref().is_some_and(|o| o.preparing_keys()) {
+            return run(self);
+        }
+        let mut obs = self.observations.take().ok_or("missing prompt reader")?;
+        let result = obs.beside_tile(self, tile.lane, tile.start_pos, run);
+        self.observations = Some(obs);
+        result
+    }
+}
+
 impl CardStageBackend for DirectStageBackend {
     #[cfg(feature = "rapid-stage")]
     fn rapid(&mut self, operation: &str) -> Result<(String, Vec<f32>), String> {
@@ -365,21 +381,23 @@ impl CardStageBackend for DirectStageBackend {
         };
         let (want_head, want_h) = tile_outputs(is_last, self.arena.mtp.is_some());
         self.return_head_logits_f32 = want_logits;
-        let res = self.exec_lane_rows_between(
-            tile.lane,
-            tile.start_pos,
-            tile.active_rows,
-            trunk_tokens,
-            mtp_prime_tokens,
-            0,
-            false,
-            false,
-            want_head,
-            want_h,
-            ExpertClass::Reading,
-            None,
-            between,
-        );
+        let res = self.with_prompt_keys(&tile, |b| {
+            b.exec_lane_rows_between(
+                tile.lane,
+                tile.start_pos,
+                tile.active_rows,
+                trunk_tokens,
+                mtp_prime_tokens,
+                0,
+                false,
+                false,
+                want_head,
+                want_h,
+                ExpertClass::Reading,
+                None,
+                between,
+            )
+        });
         self.return_head_logits_f32 = true;
         let res = res?;
         if is_last && want_h && (res.online_mtp_primed_rows > 0 || !res.last_hidden_bf16.is_empty()) {

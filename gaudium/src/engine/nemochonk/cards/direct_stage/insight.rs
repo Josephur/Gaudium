@@ -22,7 +22,7 @@ pub(crate) fn select(
     available: bool,
     probes: Option<&Path>,
     profile: Option<&Path>,
-) -> Result<(link::Ask, Option<BlockWorkspace>), String> {
+) -> Result<(link::Ask, Option<BlockWorkspace>, bool), String> {
     let plan = if available {
         plan(spec, ctx, lanes, probes, profile.is_some())?
     } else {
@@ -32,7 +32,11 @@ pub(crate) fn select(
     if plan.is_some() {
         verify_images(profile, direct_owner::routed_nic_root().as_deref())?;
     }
-    Ok((ask, workspace(plan.as_ref(), kv)?))
+    let prefill_keys = match &plan {
+        Some(p) if p.lanes() == 1 => sizes(p, kv)?.live,
+        _ => false,
+    };
+    Ok((ask, workspace(plan.as_ref(), kv)?, prefill_keys))
 }
 
 // Only the owner needs the mirror. Peer stages retain their selected
@@ -760,6 +764,8 @@ pub(super) struct Observations {
     nic: Option<Nic>,
     capture: Option<TapCaptureConfig>,
     lanes: Vec<Option<Request>>,
+    // This does not activate the writing hooks inside a prompt tile.
+    preparing: Option<u64>,
     sequence: u64,
     pub(super) hbm: u64,
 }
@@ -791,6 +797,7 @@ impl Observations {
             share,
             capture,
             lanes: (0..arena.lanes).map(|_| None).collect(),
+            preparing: None,
             sequence: 0,
             hbm,
         })
@@ -814,6 +821,41 @@ impl Observations {
             return None;
         }
         Some(crate::engine::nemochonk::cards::decode_stage_join::StepReaders { hidden, query })
+    }
+
+    pub(super) fn preparing_keys(&self) -> bool {
+        self.preparing.is_some()
+    }
+
+    fn key_reader(nic: &mut Option<Nic>, lane: usize) -> Result<&mut OneLane, String> {
+        let Some(nic) = nic.as_mut() else { return Err("missing prompt radar".into()) };
+        if lane != 0 || nic.planes.live_keys.is_none() {
+            return Err("prompt radar needs a live key view".into());
+        }
+        match &mut nic.readers {
+            Readers::Single(t) => Ok(t),
+            Readers::Many(_) => Err("prompt radar needs one lane".into()),
+        }
+    }
+
+    // TODO(proof #1217): the previous tile is drained and the next tile
+    // and its MTP prime write no trunk K row strictly before start.
+    pub(super) fn beside_tile<R>(
+        &mut self,
+        b: &mut DirectStageBackend,
+        lane: usize,
+        start: u64,
+        run: impl FnOnce(&mut DirectStageBackend) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let reader = Self::key_reader(&mut self.nic, lane)?;
+        {
+            let mut guard = b.shared.lock().map_err(|_| "session poisoned")?;
+            let session = &mut guard.as_mut().ok_or("closed session")?.session;
+            reader.before_tile(session, start)?;
+        }
+        // Never hold the session lock across a tile. The scoped read joins
+        // on both success and failure before any restore or lane retirement.
+        reader.tile(|| run(b))?
     }
 
     pub(super) fn active(&self, lane: usize) -> bool {
@@ -878,6 +920,33 @@ impl Observations {
         event: Observation,
     ) -> Result<Vec<u8>, String> {
         let slot = self.lanes.get_mut(lane).ok_or("unknown observation lane")?;
+        if matches!(event, Observation::Prefill) {
+            if slot.is_some() || self.preparing.is_some() {
+                return Err("duplicate radar preparation".into());
+            }
+            Self::key_reader(&mut self.nic, lane)?.start_key_prefill()?;
+            self.preparing = Some(id);
+            return Ok(vec![]);
+        }
+        let kept = if let Some(owner) = self.preparing {
+            if owner != id || lane != 0 || slot.is_some() {
+                return Err("stale radar preparation".into());
+            }
+            let reader = Self::key_reader(&mut self.nic, lane)?;
+            let len = match &event {
+                Observation::Begin { prompt, base: Some(_), .. } => prompt.len() as u64,
+                Observation::End => 0,
+                _ => return Err("invalid event during radar preparation".into()),
+            };
+            let kept = reader.finish_key_prefill(len)?;
+            self.preparing = None;
+            if matches!(event, Observation::End) {
+                return Ok(vec![]);
+            }
+            kept
+        } else {
+            InPlace::default()
+        };
         let shared = b.shared.clone();
         let session = || shared.lock().map_err(|_| "session poisoned");
         if let Observation::Begin {
@@ -916,7 +985,7 @@ impl Observations {
                 nic.mirror(b, lane, 0, len)?;
                 match &mut nic.readers {
                     Readers::Single(t) => {
-                        t.begin(tap.clone(), len, InPlace::default())?;
+                        t.begin(tap.clone(), len, kept)?;
                         t.prefilled(len, cached);
                     }
                     Readers::Many(t) => {
@@ -999,7 +1068,7 @@ impl Observations {
                     }
                 }
             }
-            Observation::Begin { .. } => unreachable!(),
+            Observation::Begin { .. } | Observation::Prefill => unreachable!(),
         }
         let bytes = if r.tap.is_some() {
             r.frames()?

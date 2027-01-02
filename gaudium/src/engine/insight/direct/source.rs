@@ -443,6 +443,31 @@ impl OneLane {
         Self(Some(taps))
     }
 
+    /// Prepare only key summaries before a request starts publishing. A previous
+    /// request may have been replaced or restored at exactly the same addresses.
+    pub(crate) fn start_key_prefill(&mut self) -> Result<(), String> {
+        let t = self.0.as_mut().ok_or("no prompt radar")?;
+        if t.active.beside.is_some() || t.active.holds() {
+            return Err("prompt radar still busy".into());
+        }
+        t.active.keep_keys(0, InPlace::default())?;
+        t.active.beside_programs();
+        Ok(())
+    }
+
+    /// Return to synchronous completion for the first query. Only acknowledged
+    /// chunks of this same prompt count. A cancelled prompt passes zero rows.
+    pub(crate) fn finish_key_prefill(&mut self, rows: u64) -> Result<InPlace, String> {
+        let t = self.0.as_mut().ok_or("no prompt radar")?;
+        let b = t.active.beside.take().ok_or("no prompt radar in progress")?;
+        if rows != 0 && b.rows > rows {
+            return Err("prompt radar advanced beyond the prompt".into());
+        }
+        let kept = InPlace::of(rows, false);
+        t.active.keep_keys(0, kept)?;
+        Ok(kept)
+    }
+
     /// A request starts on a prompt of `prompt` rows, of which `kept` lay in the caches before it. `tap`
     /// receives its readouts, if it asked.
     pub(crate) fn begin(&mut self, tap: Option<InsightTap>, prompt: usize, kept: InPlace) -> Result<(), String> {

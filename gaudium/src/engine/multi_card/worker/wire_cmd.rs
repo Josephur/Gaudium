@@ -122,6 +122,7 @@ pub fn write_cmd(w: &mut impl Write, cmd: &WorkerCmd) -> io::Result<()> {
                     }
                 }
                 Observation::End => put_u8(w, 2)?,
+                Observation::Prefill => put_u8(w, 4)?,
             }
         }
         WorkerCmd::Prefix { step_seq, epoch, part } => {
@@ -337,6 +338,7 @@ pub fn read_cmd(r: &mut impl Read) -> io::Result<WorkerCmd> {
                     }
                 }
                 2 => Observation::End,
+                4 => Observation::Prefill,
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid observation tag")),
             };
             Ok(WorkerCmd::Observe { step_seq, lane, request, event })
@@ -921,6 +923,25 @@ fn observation_tokens_keep_the_wire_format_and_stop_at_the_frame_boundary() {
         assert_eq!(get_observation_tokens::<4096>(&mut input, n).unwrap(), ids);
         assert_eq!(input, [0xaa]);
     }
+}
+
+#[test]
+fn key_prefill_is_a_request_scoped_observation_without_a_payload() {
+    let cmd = WorkerCmd::Observe {
+        step_seq: 7, lane: 0, request: 0x100000002, event: Observation::Prefill,
+    };
+    let mut frame = vec![];
+    write_cmd(&mut frame, &cmd).unwrap();
+    let last = frame.len() - 1;
+    assert!(read_cmd(&mut &frame[..last]).is_err());
+    frame.push(97);
+    let mut input = frame.as_slice();
+    assert!(matches!(read_cmd(&mut input).unwrap(), WorkerCmd::Observe {
+        step_seq: 7, lane: 0, request: 0x100000002, event: Observation::Prefill,
+    }));
+    assert_eq!(input, [97]);
+    frame[last] = 5;
+    assert!(read_cmd(&mut &frame[..]).is_err());
 }
 
 #[test]

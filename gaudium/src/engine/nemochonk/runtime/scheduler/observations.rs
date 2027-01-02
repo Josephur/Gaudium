@@ -102,6 +102,17 @@ pub(super) fn send(
         Ok(WorkerReply::Error(e)) => Err(e),
         _ => Err("mismatched or missing observation acknowledgement".into()),
     };
+    // Before Begin only the owner has heard of the request. A cancelled
+    // read must release that owner without ending any peer's observation.
+    let owner_only = matches!(event, Observation::Prefill)
+        || (matches!(event, Observation::End) && a.first_token_at.is_none());
+    if owner_only {
+        let rank = reader.ok_or("no radar owner")?;
+        if !receive(dispatch(rank, event)?)?.is_empty() {
+            return Err("unexpected readout while reading prompt".into());
+        }
+        return Ok(());
+    }
     let mut peers = Vec::new();
     for rank in 0..stages.len() {
         if Some(rank) != reader {
