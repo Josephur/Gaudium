@@ -418,8 +418,11 @@ impl CardStageBackend for DirectStageBackend {
     }
 
     fn prepare_ahead(&mut self, cmd: &WorkerCmd) -> Result<(), String> {
-        if !self.prepares_ahead {
-            return Ok(());
+        use crate::decisions::WaitingPrograms;
+        match self.prepares_ahead {
+            WaitingPrograms::None => return Ok(()),
+            WaitingPrograms::Steps if !matches!(cmd, WorkerCmd::RunStep { .. }) => return Ok(()),
+            _ => {}
         }
         ahead::told(self.prepare_waiting(cmd))
     }

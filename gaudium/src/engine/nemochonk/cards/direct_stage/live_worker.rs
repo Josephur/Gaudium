@@ -19,6 +19,7 @@ use crate::engine::nemochonk::runtime::engine::{lookup_max_from_env, validate_lo
 pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
     // Non-reader stages open their cards without a Lease.
     gaudium_base::before_a_card()?;
+    ahead::requested()?;
     mask_tail_from_env()?;
     crate::engine::nemochonk::experts::activation::from_env()?;
     crate::engine::nemochonk::runtime::engine::wave_pack_from_env()?;
@@ -420,6 +421,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     #[cfg(feature = "rapid-stage")]
     let (rapid_root, rapid_reserve, requested_join) = super::rapid::handed()?;
     let _ = prefill_buckets_from_env()?;
+    ahead::requested()?;
     mask_tail_from_env()?;
     let want_dsa_contig_kv = dsa_contig_kv_from_env()?;
     crate::engine::nemochonk::experts::activation::from_env()?;

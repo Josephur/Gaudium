@@ -59,13 +59,16 @@ fn settings(b: &DirectStageBackend) -> Result<String, String> {
         ("dsa-fp8-mme-decode", d.dsa_fp8_mme_decode),
         ("dsa-contig-kv", d.dsa_contig_kv),
         ("async-borders", b.border_banks_layout.is_some()),
-        ("prepare-ahead", b.prepares_ahead),
+        ("prepare-ahead", b.prepares_ahead == crate::decisions::WaitingPrograms::StepsAndTiles),
         ("no-decode-cache", b.bypass_decode_cache),
         ("bf16-join", b.bf16_join),
     ] {
         if set {
             all.push((key, on(true)));
         }
+    }
+    if b.prepares_ahead == crate::decisions::WaitingPrograms::Steps {
+        all.push(("prepare-ahead", "steps".to_owned()));
     }
     let usual = PrefillOptions::default();
     for (key, value, default) in [

@@ -56,6 +56,7 @@ impl DirectStageBackend {
     ) -> Result<(Self, SharedCardSession, StageUploadReport), String> {
         use crate::engine::nemochonk::runtime::engine;
         engine::wave_pack_from_env()?;
+        let prepare_request = ahead::requested()?;
         let rows = arena.step_mem.as_ref().map_or(arena.border_rows, |step| step.border_rows);
         // Each rollback side must hold every writing row, even when tile memory is larger.
         let admitted = arena.lane_state.gdp_blocks.iter().fold(rows, |n, g| {
@@ -497,6 +498,11 @@ impl DirectStageBackend {
             && tiles.wide_commands() == crate::engine::direct_owner::CommandArea::WIDE
             && arena.border_rows == crate::engine::nemochonk::experts::wide::MAX_WIDE_MOE_ROWS
             && tiles.slot_rows(arena.border_rows) == 64;
+        // Use the resolved layout after any fallback. Only scheduled steps with
+        // a synchronous border may bind early without an explicit opt-in.
+        let prepares_ahead = crate::decisions::waiting_programs(
+            prepare_request, wide_layout, auto_read, border_banks_layout.is_none(),
+        );
         let v2_dispatch = crate::engine::nemochonk::experts::wide::V2Dispatch::resolve(
             compact_request, auto_read, wide_layout, arena.border_rows,
             tiles.slot_rows(arena.border_rows), raw_mme_pair_caps,
@@ -525,7 +531,7 @@ impl DirectStageBackend {
         let v2_compact_route_32 = reason(crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H);
         let v2_compact_route_64 = reason(64);
         write_stage_stderr_line(&format!(
-            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_compact={has_v2_compact_sram_b}, v2_compact_128={has_v2_compact_rows_128}, mme_caps=[{:#x},{:#x}], v2_compact_route={v2_compact_route_32}, v2_compact_route_128={v2_compact_route_64}, v2_compact_scope={compact_scope}, v2_compact_min_rows={V2_COMPACT_MIN_ROWS}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes}, cmd_shared_bytes={}, cmd_pages_free={})\n",
+            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_compact={has_v2_compact_sram_b}, v2_compact_128={has_v2_compact_rows_128}, mme_caps=[{:#x},{:#x}], v2_compact_route={v2_compact_route_32}, v2_compact_route_128={v2_compact_route_64}, v2_compact_scope={compact_scope}, v2_compact_min_rows={V2_COMPACT_MIN_ROWS}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, prepare_ahead={prepares_ahead:?}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes}, cmd_shared_bytes={}, cmd_pages_free={})\n",
             arena.rank,
             if has_compact_mme { "compact-mme-reports" } else { "stock-sram" },
             raw_mme_pair_caps[0],
@@ -728,7 +734,7 @@ impl DirectStageBackend {
             packed_step_enabled,
             stage_order,
             prefill_chain,
-            prepares_ahead: ahead::wanted_by_env(),
+            prepares_ahead,
             bf16_join,
             prefill_options,
             prefill_buckets,

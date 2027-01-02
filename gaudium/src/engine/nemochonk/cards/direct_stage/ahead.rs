@@ -25,11 +25,31 @@ fn only_a_failed_release_ends_a_preparation_ahead() {
     assert_eq!(told(Err(left.clone())), Err(left));
 }
 
-/// Turns [`CardStageBackend::prepare_ahead`] on.
 const PREPARE_AHEAD_ENV: &str = "GAUDIUM_NEMO_PREPARE_AHEAD";
 
-pub(super) fn wanted_by_env() -> bool {
-    std::env::var(PREPARE_AHEAD_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+/// Only an absent switch permits a load to choose its preparation policy.
+fn request(raw: Option<&std::ffi::OsStr>) -> Result<Option<bool>, String> {
+    raw.map(|value| {
+        value.to_str().and_then(|s| crate::decisions::prepare_ahead_switch(s.as_bytes()))
+            .ok_or_else(|| format!("{PREPARE_AHEAD_ENV} expects 0, 1, false or true, got {value:?}"))
+    }).transpose()
+}
+
+pub(super) fn requested() -> Result<Option<bool>, String> {
+    request(std::env::var_os(PREPARE_AHEAD_ENV).as_deref())
+}
+
+#[test]
+fn an_invalid_prepare_switch_never_selects_the_automatic_plan() {
+    use std::os::unix::ffi::OsStrExt;
+    assert_eq!(request(None).unwrap(), None);
+    for (raw, expected) in [("0", false), ("False", false), ("1", true), ("TRUE", true)] {
+        assert_eq!(request(Some(raw.as_ref())).unwrap(), Some(expected));
+    }
+    for raw in [b"".as_slice(), b"auto", b"-1", b" 1", &[0xff]] {
+        let error = request(Some(std::ffi::OsStr::from_bytes(raw))).unwrap_err();
+        assert!(error.contains(PREPARE_AHEAD_ENV));
+    }
 }
 
 impl DirectStageBackend {

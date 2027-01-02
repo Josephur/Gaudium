@@ -32,6 +32,50 @@ pub(crate) fn words_to_take(own: u64, needed: u64, again: bool) -> Option<u64>
     if needed <= own { Some(0) } else { None }
 }
 
+/// A present switch. 0 is off, 1 is on and 2 means reject the setting.
+pub(crate) fn ahead_switch(raw: &[u8]) -> u8
+    ensures code { result ≤ 2 }
+    ensures off_length { result ≡ 0 → (length raw.now ≡ 1) ⊎ (length raw.now ≡ 5) }
+    ensures on_length { result ≡ 1 → (length raw.now ≡ 1) ⊎ (length raw.now ≡ 4) }
+{
+    if raw.len() == 1 {
+        if raw[0] == b'0' { return 0; }
+        if raw[0] == b'1' { return 1; }
+    }
+    if raw.len() == 4 && (raw[0] | 32) == b't' && (raw[1] | 32) == b'r'
+        && (raw[2] | 32) == b'u' && (raw[3] | 32) == b'e' {
+        return 1;
+    }
+    if raw.len() == 5 && (raw[0] | 32) == b'f' && (raw[1] | 32) == b'a'
+        && (raw[2] | 32) == b'l' && (raw[3] | 32) == b's' && (raw[4] | 32) == b'e' {
+        return 0;
+    }
+    2
+}
+
+/// The order of WaitingPrograms. An unset switch can only advance steps
+/// of the measured schedule and can never order a tile ahead.
+pub(crate) fn waiting(set: bool, on: bool, wide: bool, cached: bool, sync: bool) -> u8
+    ensures disabled { set ≡ true → on ≡ false → result ≡ 0 }
+    ensures enabled { set ≡ true → on ≡ true → result ≡ 2 }
+    ensures no_tiles { set ≡ false → result ≤ 1 }
+    ensures only_eligible { result ≡ 1 → (set ≡ false) × (wide ≡ true) × (cached ≡ true) × (sync ≡ true) }
+    ensures all_eligible { set ≡ false → wide ≡ true → cached ≡ true → sync ≡ true → result ≡ 1 }
+{
+    if set { return if on { 2 } else { 0 }; }
+    if wide && cached && sync { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_load_parts_ahead_switch(raw: &[u8]) -> u8 {
+    ahead_switch(raw)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_load_parts_waiting(set: bool, on: bool, wide: bool, cached: bool, sync: bool) -> u8 {
+    waiting(set, on, wide, cached, sync)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_load_parts_left_out(commands: bool, window: bool, left: bool) -> bool {
     left_out(commands, window, left)

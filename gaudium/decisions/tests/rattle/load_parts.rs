@@ -5,6 +5,35 @@ use gaudium_decisions as v;
 use gaudium_rattle::safety::load_parts as rt;
 
 #[test]
+fn only_explicit_switches_can_prepare_tiles_and_invalid_bytes_are_refused() {
+    let check = |raw: &[u8]| alike(|| v::prepare_ahead_switch(raw), || rt::ahead_switch(raw));
+    assert_eq!(check(b""), None);
+    for word in [b"0".as_slice(), b"1", b"true", b"false"] {
+        for mask in 0..(1 << word.len()) {
+            let mut raw = word.to_vec();
+            for (i, b) in raw.iter_mut().enumerate() {
+                if mask & (1 << i) != 0 { *b = b.to_ascii_uppercase(); }
+            }
+            assert_eq!(check(&raw), Some(word == b"1" || word == b"true"));
+        }
+        for i in 0..word.len() {
+            let mut raw = word.to_vec();
+            for b in 0..=255 {
+                raw[i] = b;
+                check(&raw);
+            }
+        }
+    }
+    for mask in 0..8 {
+        let [wide, cached, sync] = [1, 2, 4].map(|bit| mask & bit != 0);
+        for request in [None, Some(false), Some(true)] {
+            alike(|| v::waiting_programs(request, wide, cached, sync) as u8,
+                  || rt::waiting(request, wide, cached, sync));
+        }
+    }
+}
+
+#[test]
 fn both_leave_out_the_same_parts() {
     for case in 0..8 {
         let [commands, window, left] = [1, 2, 4].map(|bit| case & bit != 0);

@@ -2201,8 +2201,10 @@ Generate options:
                         chain-siblings also requires GAUDIUM_NEMO_PREFILL_CHAIN=1. It uses
                         chain-polish-v2 wide prefill. In writing and cached MTP it groups siblings
                         even across unequal start estimates before applying the same passes,
-                        GAUDIUM_NEMO_PREPARE_AHEAD=1 to let a card prepare the programs of its
-                        next tile or step while the card before it still works on the input,
+                        GAUDIUM_NEMO_PREPARE_AHEAD=0|1 (also false|true). With 1 a card may
+                        prepare the next step or prompt tile while awaiting its input. 0 disables
+                        both. Unset prepares steps only on the automatic wide Flash pipeline with
+                        cached programs and synchronous transfers. Other plans wait for input.
                         GAUDIUM_NEMO_FINE_SCAN=1 for context buckets at 192K, 384K and 768K and
                         evenly filled cores in the attention index of decode steps,
                         GAUDIUM_NEMO_V2_COMPACT_HBM=0|1|speed|decode-speed (default 0).

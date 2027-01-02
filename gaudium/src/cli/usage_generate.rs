@@ -782,8 +782,10 @@ pub(super) fn print_tail() {
          \x20                       chain-siblings also requires GAUDIUM_NEMO_PREFILL_CHAIN=1. It uses\n\
          \x20                       chain-polish-v2 wide prefill. In writing and cached MTP it groups siblings\n\
          \x20                       even across unequal start estimates before applying the same passes,\n\
-         \x20                       GAUDIUM_NEMO_PREPARE_AHEAD=1 to let a card prepare the programs of its\n\
-         \x20                       next tile or step while the card before it still works on the input,\n\
+         \x20                       GAUDIUM_NEMO_PREPARE_AHEAD=0|1 (also false|true). With 1 a card may\n\
+         \x20                       prepare the next step or prompt tile while awaiting its input. 0 disables\n\
+         \x20                       both. Unset prepares steps only on the automatic wide Flash pipeline with\n\
+         \x20                       cached programs and synchronous transfers. Other plans wait for input.\n\
          \x20                       GAUDIUM_NEMO_FINE_SCAN=1 for context buckets at 192K, 384K and 768K and\n\
          \x20                       evenly filled cores in the attention index of decode steps,\n\
          \x20                       GAUDIUM_NEMO_V2_COMPACT_HBM=0|1|speed|decode-speed (default 0).\n\

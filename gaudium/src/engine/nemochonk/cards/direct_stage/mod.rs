@@ -720,8 +720,8 @@ pub struct DirectStageBackend {
     packed_step_enabled: bool,
     stage_order: StageOrder,
     prefill_chain: bool,
-    /// Whether [`CardStageBackend::prepare_ahead`] prepares anything.
-    prepares_ahead: bool,
+    /// The commands that may bind programs while their input is in flight.
+    prepares_ahead: crate::decisions::WaitingPrograms,
     /// Whether exact experts join the writing programs ([`BF16_JOIN_ENV`]).
     bf16_join: bool,
     prefill_options: PrefillOptions,
