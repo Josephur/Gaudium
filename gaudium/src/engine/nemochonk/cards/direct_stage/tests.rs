@@ -1901,6 +1901,8 @@ fn border_banks_layout_plans_disjoint_checked_hbm_and_valid_edma_for_nano_and_fl
     .unwrap();
     let nano_pl = plan_placement(&nano_req).unwrap();
     let nano_arena = StageArenaPlan::plan(&nano, &nano_pl, &nano_pl.stages[0], nano_opts, 256, 2, 8).unwrap();
+    assert!(nano_arena.step_mem.is_none());
+    assert_eq!(insight::radar_scratch(&nano_arena), nano_arena.scratch);
     assert_eq!(BorderBanksLayout::plan(&nano_arena, 2).unwrap(), None);
 
     // 2. 4-card Flash-422B (both BF16 KV and FP8 KV): verify all 4 stages have disjoint,
@@ -1942,6 +1944,11 @@ fn border_banks_layout_plans_disjoint_checked_hbm_and_valid_edma_for_nano_and_fl
                 8,
             )
             .unwrap();
+            let radar = insight::radar_scratch(&arena);
+            assert_eq!(radar, arena.step_mem.as_ref().unwrap().scratch);
+            assert!(radar.bytes > 0);
+            assert!(radar.offset + radar.bytes <= arena.scratch.offset
+                || arena.scratch.offset + arena.scratch.bytes <= radar.offset);
             // One buffer takes no memory of its own: the borders of the arena are the transport's.
             let buffers = border_buffers_wanted(Some("0")).unwrap();
             assert_eq!(BorderBanksLayout::plan(&arena, buffers).unwrap(), None);
