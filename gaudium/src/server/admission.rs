@@ -90,12 +90,14 @@ pub(super) fn copying_cards(cfg: &ServerConfig) -> u64 {
 ///
 /// A model configured to draft with its own MTP head has no checkpoint (`None`): 4 drafts
 /// per launch, 3 in the routed mixture-of-experts form (its measured best widths).
+// TODO(proof #1217): Direct aliases resolve the same family, and classify an already configured
+// drafter identically, before and after `direct::prepare`.
 pub(super) fn planned_drafter_of(
     cfg: &ServerConfig,
     id: &str,
 ) -> Option<(Option<PathBuf>, &'static str, Vec<u64>)> {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-    let family = own.and_then(|o| o.direct_family);
+    let family = own.and_then(|o| o.direct_family).or_else(|| direct::family_of(id));
     let has_draft = |o: &ModelRunOptions| {
         o.own_mtp || o.draft_model.as_deref().is_some_and(|d| d.as_os_str() != "off")
     };
@@ -205,7 +207,8 @@ pub(super) fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
 // TODO(proof #1217): a configured second drafter is one the load of its model reads.
 pub(super) fn check_second_drafter(cfg: &ServerConfig) -> Result<(), String> {
     for (id, own) in cfg.per_model.iter().filter(|(_, o)| o.draft_beside.is_some()) {
-        if own.direct_family != Some(ModelFamily::Gemma4) || own.draft_model.is_none() || own.parallel.unwrap_or(cfg.parallel) > 1 {
+        let family = own.direct_family.or_else(|| direct::family_of(id));
+        if family != Some(ModelFamily::Gemma4) || !own.draft_model.as_deref().is_some_and(|d| d.as_os_str() != "off") || own.parallel.unwrap_or(cfg.parallel) > 1 {
             return Err(format!("--draft-beside {id}: only a Direct Gemma 4 model on one lane, with its first drafter in --draft-model, takes a second one"));
         }
     }
@@ -223,7 +226,7 @@ pub(super) fn check_draft_format(cfg: &ServerConfig) -> Result<(), String> {
 pub(super) fn check_draft_format_of(cfg: &ServerConfig, only: &str) -> Result<(), String> {
     for (id, own) in cfg.per_model.iter().filter(|(id, o)| id == only && o.draft_fp8.is_some()) {
         let dir = cfg.models.iter().find(|m| &m.id == id).map(|m| m.dir.as_path());
-        let family = own.direct_family;
+        let family = own.direct_family.or_else(|| direct::family_of(id));
         let ok = match planned_drafter_of(cfg, id) {
             Some((Some(_), "dflash2", _)) => family.is_some_and(|f| {
                 use ModelFamily::{MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe};

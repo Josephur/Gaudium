@@ -427,6 +427,65 @@ pub(super) mod cases {
             cfg.per_model[0].1.draft_fp8 = None;
             assert!(check_draft_format(&cfg).is_ok());
         }
+
+        // Before `direct::prepare` populates `ModelRunOptions::direct_family` (as on
+        // `registry::BASE`), Direct aliases bound in `Selection` resolve the exact same drafter
+        // kind, widths, `--draft-fp8` support, and `--draft-beside` admission as after `prepare`.
+        let h6 = std::env::temp_dir().join(format!("gaudium-routes-h6-{}", std::process::id()));
+        std::fs::write(&h6, b"h6").unwrap();
+        let (mg_ids, g4_ids) = (["mg-pre".to_string()], ["g4-pre".to_string()]);
+        let owners = [
+            None,
+            None,
+            Some(direct::DirectAliases { ids: &mg_ids, h6: h6.clone(), profile: None }),
+            Some(direct::DirectAliases { ids: &g4_ids, h6: h6.clone(), profile: None }),
+            None,
+            None,
+        ];
+        let sel = direct::Selection::from_owners(&owners, direct::DirectDefaults::default(), None, None);
+        {
+            let _scope = direct::scope_selection(&sel);
+            cfg.models = vec![
+                ModelSpecEntry { id: "mg-pre".into(), dir: PathBuf::from("/models/MG") },
+                ModelSpecEntry { id: "g4-pre".into(), dir: PathBuf::from("/models/G4") },
+            ];
+            let mg_draft = PathBuf::from("/models/Muse-Glimmer-1.5-30B-assistant");
+            let g4_draft = PathBuf::from("/models/Gemma-4-31B-assistant");
+            cfg.per_model = vec![
+                (
+                    "mg-pre".into(),
+                    ModelRunOptions {
+                        direct_family: None,
+                        draft_model: Some(mg_draft.clone()),
+                        draft_fp8: Some(true),
+                        parallel: Some(1),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "g4-pre".into(),
+                    ModelRunOptions {
+                        direct_family: None,
+                        draft_model: Some(g4_draft.clone()),
+                        draft_fp8: Some(false),
+                        draft_beside: Some(PathBuf::from("/models/Gemma-4-31B-dflash2")),
+                        parallel: Some(1),
+                        ..Default::default()
+                    },
+                ),
+            ];
+            assert_eq!(
+                planned_drafter_of(&cfg, "mg-pre"),
+                Some((Some(mg_draft), "dflash2", vec![15])),
+            );
+            assert_eq!(
+                planned_drafter_of(&cfg, "g4-pre"),
+                Some((Some(g4_draft), "mtp", vec![4])),
+            );
+            assert!(check_draft_format(&cfg).is_ok());
+            assert!(check_second_drafter(&cfg).is_ok());
+        }
+        let _ = std::fs::remove_file(h6);
     }
 
     /// A second drafter beside the first is for Direct Gemma 4 on one lane, and refused elsewhere at the start.

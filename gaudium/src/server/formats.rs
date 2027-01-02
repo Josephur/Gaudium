@@ -1174,7 +1174,12 @@ pub(super) fn asked(cfg: &ServerConfig, id: &str, v: &JsonValue, roots: &[PathBu
 // TODO(proof #1217): no context is told for formats other than the ones that were asked for.
 pub(super) fn refuse_unbuilt(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<(), String> {
     let (spec, shape) = shape_of(cfg, id)?;
-    let next = with(cfg, id, choice)?;
+    let mut next = with(cfg, id, choice)?;
+    let probe_own = options_of(&mut next, id);
+    probe_own.direct_family = probe_own.direct_family.or_else(|| direct::family_of(id)).or(Some(shape.family));
+    if shape.family == ModelFamily::NemoChonk && choice.drafter == Drafter::Own {
+        probe_own.own_mtp = true;
+    }
     let kind = (choice.drafter != Drafter::None).then(|| planned_drafter_of(&next, id)).flatten()
         .and_then(|(_, word, _)| Kind::ALL.into_iter().find(|k| k.word() == word));
     match unbuilt(&shape, own_mtp(cfg, id, &spec)?, kind, choice) {

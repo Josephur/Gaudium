@@ -68,15 +68,23 @@ impl LaneText {
 
 /// The reply a user gets alone: `n` tokens behind `prompt`.
 pub(super) fn reply_alone(prompt: &[i32], n: usize) -> Vec<i32> {
+    reply_alone_until(prompt, n, &[])
+}
+
+/// The reply a user gets alone up to `n` tokens, stopping inclusively on any token in `eos`.
+pub(super) fn reply_alone_until(prompt: &[i32], n: usize, eos: &[i32]) -> Vec<i32> {
     let mut text = LaneText::default();
     prompt.iter().for_each(|&t| text.push(t));
-    (0..n)
-        .map(|_| {
-            let t = token_after(text.digest());
-            text.push(t);
-            t
-        })
-        .collect()
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t = token_after(text.digest());
+        text.push(t);
+        out.push(t);
+        if eos.contains(&t) {
+            break;
+        }
+    }
+    out
 }
 
 type Buf = Arc<Mutex<Vec<u8>>>;
@@ -126,6 +134,8 @@ pub(super) struct Seen {
     pub(super) batched: Mutex<usize>,
     pub(super) draft_groups: Mutex<Vec<Vec<usize>>>,
     pub(super) neural: Mutex<Vec<(usize, u64, usize, Vec<i32>)>>,
+    pub(super) empty_draft_lanes: Mutex<u64>,
+    pub(super) empty_drafts: Mutex<usize>,
     /// Per card, per lane: how long its text was at the end, and its digest.
     pub(super) at_close: Mutex<Vec<Vec<(u64, u64)>>>,
     /// The most bytes a lane held on any card.
@@ -492,6 +502,10 @@ impl CardStageBackend for Stage {
         } else {
             self.seen.neural.lock().unwrap().push((lane, anchor_pos, depth, _prime_tokens.to_vec()));
         }
+        if depth > 0 && (*self.seen.empty_draft_lanes.lock().unwrap() >> lane) & 1 != 0 {
+            *self.seen.empty_drafts.lock().unwrap() += 1;
+            return Ok(Vec::new());
+        }
         let mut digest = mix(text.digest(), anchor_token, anchor_pos);
         let mut drafts = Vec::with_capacity(depth);
         for d in 0..depth as u64 {
@@ -503,6 +517,12 @@ impl CardStageBackend for Stage {
                 token_after(digest)
             };
             let draft = if (digest >> 7) % 3 == 0 { 2 + (right - 1) % (VOCAB as i32 - 2) } else { right };
+            if _eos_tokens.contains(&draft) {
+                if d == 0 {
+                    *self.seen.empty_drafts.lock().unwrap() += 1;
+                }
+                break;
+            }
             drafts.push(draft);
             digest = mix(digest, draft, anchor_pos + 1 + d);
         }
