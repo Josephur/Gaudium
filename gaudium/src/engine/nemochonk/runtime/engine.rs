@@ -1536,7 +1536,7 @@ pub(crate) fn place_load(
         return Err("NemoChonk Direct does not run steering".into());
     }
     let (ask, readers) = insight::select(
-        &nc_spec, cfg.max_ctx, lanes, nic_policy.nic_cores_available_for_tools, cfg.probes_file.as_deref(), direct_nic,
+        &nc_spec, cfg.max_ctx, lanes, kv_format, nic_policy.nic_cores_available_for_tools, cfg.probes_file.as_deref(), direct_nic,
     )?;
     let tap_cfg = insight::capture(&nc_spec, kv_format)?;
     let flash_single_eligible = commands::flash_single_wide_eligible(

@@ -82,3 +82,93 @@ fn retained_planes_fit_in_the_same_bytes() {
         }
     }
 }
+
+#[test]
+fn live_key_bytes_matches_rattle() {
+    let rows = [0, 1, 128, 1_023, 1_024, 1_025, 8_320, 9_216, 1_048_576, u64::MAX / 512, u64::MAX / 512 + 1, u64::MAX];
+    let chunks = [0, 1, 128, 1_024, u64::MAX];
+    let widths = [0, 1, 512, u64::MAX];
+    for bf16 in [false, true] {
+        for groups in [0, 1, 2] {
+            for ctx in rows {
+                for cap in rows {
+                    for chunk in chunks {
+                        for row in widths {
+                            let got = alike(
+                                || v::rd_live_key_bytes(bf16, groups, ctx, cap, chunk, row),
+                                || radar::live_key_bytes(bf16, groups, ctx, cap, chunk, row),
+                            );
+                            if got > 0 {
+                                assert!(bf16 && groups == 1 && ctx > 0 && chunk > 0 && row > 0);
+                                assert_eq!(got % row, 0);
+                                let padded = got / row;
+                                assert!(padded >= ctx && padded <= cap && padded % chunk == 0);
+                                assert!(cap.checked_mul(row).is_some_and(|lim| got <= lim));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (mut d, mut seen) = (Dice(0x1688), Reached::default());
+    for _ in 0..60_000 {
+        let bf16 = d.below(6) != 0;
+        let groups = match d.below(6) {
+            0 => 0,
+            1 => 2,
+            _ => 1,
+        };
+        let chunk = match d.below(6) {
+            0 => 0,
+            1 => 1,
+            2 => 128,
+            3 => 1_024,
+            4 => num(&mut d),
+            _ => 1_024,
+        };
+        let row = match d.below(5) {
+            0 => 0,
+            1 => 1,
+            2 => num(&mut d),
+            _ => 512,
+        };
+        let ctx = match d.below(6) {
+            0 => 0,
+            1 => num(&mut d),
+            2 => (1 + d.below(1_024) as u64) * 1_024,
+            _ => 1 + (d.next() % 1_048_576),
+        };
+        let cap = match d.below(6) {
+            0 => 0,
+            1 => num(&mut d),
+            2 => ctx.saturating_sub(1),
+            3 => ctx,
+            4 => ctx.checked_next_multiple_of(chunk.max(1)).unwrap_or(u64::MAX),
+            _ => near(&mut d, ctx.saturating_add(chunk)),
+        };
+        let got = alike(
+            || v::rd_live_key_bytes(bf16, groups, ctx, cap, chunk, row),
+            || radar::live_key_bytes(bf16, groups, ctx, cap, chunk, row),
+        );
+        seen.note("live view aligned", got > 0 && chunk > 0 && ctx % chunk == 0);
+        seen.note("live view padded", got > 0 && chunk > 0 && ctx % chunk != 0);
+        seen.note("non-bf16 fallback", !bf16 && got == 0);
+        seen.note("multi-group fallback", bf16 && groups != 1 && got == 0);
+        seen.note("zero geometry fallback", bf16 && groups == 1 && (ctx == 0 || chunk == 0 || row == 0) && got == 0);
+        seen.note(
+            "padded past capacity fallback",
+            bf16 && groups == 1 && ctx > 0 && chunk > 0 && row > 0 && ctx <= cap
+                && ctx.checked_next_multiple_of(chunk).is_some_and(|p| p > cap)
+                && got == 0,
+        );
+        seen.note(
+            "overflow fallback",
+            bf16 && groups == 1 && ctx > 0 && chunk > 0 && row > 0 && ctx <= cap
+                && (ctx.checked_next_multiple_of(chunk).is_none() || cap.checked_mul(row).is_none())
+                && got == 0,
+        );
+    }
+    seen.each_at_least(500);
+}

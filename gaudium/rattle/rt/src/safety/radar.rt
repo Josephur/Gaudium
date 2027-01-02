@@ -201,6 +201,120 @@ pub(crate) fn takes_hidden(bf16: bool, file_hidden: u64, file_layer: u64, hidden
     if stride <= widest && hidden > 0 && hidden <= most { YES } else { NO }
 }
 
+/// `rd_live_key_bytes`: bytes of the rounded-up live BF16 key view when the radar can read a
+/// lane's trunk K cache directly, or `0` to fall back to a dedicated mirror.
+///
+/// Requires BF16, one key group (`groups == 1`), positive `context_rows`, `chunk_rows`, and
+/// `row_bytes`, `context_rows` rounded up to a whole multiple of `chunk_rows` fitting inside
+/// `capacity_rows`, and the cache capacity byte extent (`capacity_rows * row_bytes`) fitting
+/// in `u64`.
+///
+/// Assumptions: the caller binds `k_cache.subspan(0, result)` only on a lane whose K cache holds
+/// `capacity_rows` contiguous BF16 rows of `row_bytes` bytes laid out as one radar group.
+pub(crate) fn live_key_bytes(
+    bf16: bool,
+    groups: u64,
+    context_rows: u64,
+    capacity_rows: u64,
+    chunk_rows: u64,
+    row_bytes: u64,
+) -> u64
+    ensures valid_view {
+        0 < result →
+        (bf16 ≡ true) ×
+        (groups ≡ 1) ×
+        (0 < context_rows) ×
+        (0 < chunk_rows) ×
+        (0 < row_bytes) ×
+        (context_rows ≤ capacity_rows)
+    }
+    ensures covers_context {
+        0 < result → context_rows * row_bytes ≤ result
+    }
+    ensures fits_capacity {
+        0 < result →
+        (result ≤ capacity_rows * row_bytes) ×
+        (capacity_rows * row_bytes ≤ 18446744073709551615)
+    }
+    ensures minimal_bytes {
+        0 < result → result < (context_rows + chunk_rows) * row_bytes
+    }
+    ensures exact_complete_chunk {
+        0 < result →
+        context_rows % chunk_rows ≡ 0 →
+        result ≡ context_rows * row_bytes
+    }
+    ensures exact_partial_chunk {
+        0 < result →
+        0 < context_rows % chunk_rows →
+        result + (context_rows % chunk_rows) * row_bytes ≡ (context_rows + chunk_rows) * row_bytes
+    }
+    ensures fallback_when_ineligible {
+        ((bf16 ≡ false) ⊎ (groups ≢ 1) ⊎ (context_rows ≡ 0) ⊎ (chunk_rows ≡ 0) ⊎
+         (row_bytes ≡ 0) ⊎ (capacity_rows < context_rows)) →
+        result ≡ 0
+    }
+    ensures fallback_when_padded_exceeds_capacity {
+        0 < chunk_rows →
+        0 < context_rows % chunk_rows →
+        capacity_rows + context_rows % chunk_rows < context_rows + chunk_rows →
+        result ≡ 0
+    }
+    ensures fallback_on_capacity_overflow {
+        18446744073709551615 < capacity_rows * row_bytes →
+        result ≡ 0
+    }
+    ensures accepts_aligned {
+        bf16 ≡ true →
+        groups ≡ 1 →
+        0 < context_rows →
+        0 < chunk_rows →
+        0 < row_bytes →
+        context_rows % chunk_rows ≡ 0 →
+        context_rows ≤ capacity_rows →
+        capacity_rows * row_bytes ≤ 18446744073709551615 →
+        result ≡ context_rows * row_bytes
+    }
+    ensures accepts_unaligned {
+        bf16 ≡ true →
+        groups ≡ 1 →
+        0 < context_rows →
+        0 < chunk_rows →
+        0 < row_bytes →
+        0 < context_rows % chunk_rows →
+        context_rows + chunk_rows ≤ capacity_rows + context_rows % chunk_rows →
+        capacity_rows * row_bytes ≤ 18446744073709551615 →
+        result + (context_rows % chunk_rows) * row_bytes ≡ (context_rows + chunk_rows) * row_bytes
+    }
+{
+    if !bf16
+        || groups != 1
+        || context_rows == 0
+        || chunk_rows == 0
+        || row_bytes == 0
+        || context_rows > capacity_rows
+    {
+        return 0;
+    }
+    let over = context_rows % chunk_rows;
+    let padded = if over == 0 {
+        context_rows
+    } else {
+        let Some(p) = sum(context_rows, chunk_rows - over) else { return 0 };
+        p
+    };
+    if padded > capacity_rows {
+        return 0;
+    }
+    let Some(_cap_bytes) = product(capacity_rows, row_bytes) else { return 0 };
+    prove! { context_rows * row_bytes ≤ padded * row_bytes };
+    prove! { padded * row_bytes ≤ capacity_rows * row_bytes };
+    prove! { padded * row_bytes < (context_rows + chunk_rows) * row_bytes };
+    let Some(bytes) = product(padded, row_bytes) else { return 0 };
+    prove! { (rows : ℕ) → padded * row_bytes ≡ rows * row_bytes → rows ≡ padded };
+    bytes
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_radar_chunks_for(n: u64, tokens: u64) -> Num {
     num(chunks_for(n, tokens))
@@ -259,4 +373,16 @@ pub extern "C" fn gr_radar_takes_hidden(bf16: bool, file_hidden: u64, file_layer
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_radar_plane_extent(planes: u64, stride: u64, tail: u64, free: u64) -> Num {
     num(plane_extent(planes, stride, tail, free))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_live_key_bytes(
+    bf16: bool,
+    groups: u64,
+    context_rows: u64,
+    capacity_rows: u64,
+    chunk_rows: u64,
+    row_bytes: u64,
+) -> u64 {
+    live_key_bytes(bf16, groups, context_rows, capacity_rows, chunk_rows, row_bytes)
 }

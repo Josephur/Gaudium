@@ -97,6 +97,11 @@ impl StateLayoutConfig {
         self
     }
 
+    /// Storage granularity used by the lane layout and readers of the bound cache.
+    pub(crate) fn padded_rows(rows: u32) -> Option<u32> {
+        rows.checked_next_multiple_of(128)
+    }
+
     /// Validated device cache capacity (multiple of 128, `<= max_position_embeddings`).
     pub fn capacity_len(&self, spec: &NemoChonkSpec) -> Result<u32> {
         let max_ctx = u32::try_from(spec.max_position_embeddings)
@@ -136,10 +141,7 @@ impl StateLayoutConfig {
             )
             .into());
         }
-        let cap = self
-            .context_len
-            .checked_next_multiple_of(128)
-            .ok_or("capacity_len overflow")?;
+        let cap = Self::padded_rows(self.context_len).ok_or("capacity_len overflow")?;
         if cap > DSA_MAX_CONTEXT {
             return Err(format!("aligned capacity_len {cap} exceeds {DSA_MAX_CONTEXT}").into());
         }

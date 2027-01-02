@@ -18,6 +18,7 @@ pub(crate) fn select(
     spec: &NemoChonkSpec,
     ctx: u64,
     lanes: usize,
+    kv: KvCacheFormat,
     available: bool,
     probes: Option<&Path>,
     profile: Option<&Path>,
@@ -31,16 +32,19 @@ pub(crate) fn select(
     if plan.is_some() {
         verify_images(profile, direct_owner::routed_nic_root().as_deref())?;
     }
-    Ok((ask, workspace(plan.as_ref())?))
+    Ok((ask, workspace(plan.as_ref(), kv)?))
 }
 
 // Only the owner needs the mirror. Peer stages retain their selected
 // outputs in writing scratch until the transfer to host memory.
-pub(super) fn workspace(plan: Option<&DirectPlan>) -> Result<Option<BlockWorkspace>, String> {
+pub(super) fn workspace(
+    plan: Option<&DirectPlan>,
+    kv: KvCacheFormat,
+) -> Result<Option<BlockWorkspace>, String> {
     let Some(p) = plan else { return Ok(None) };
     Ok(Some(BlockWorkspace {
         block: reader_unit(p),
-        bytes: bytes(Some(p))?,
+        bytes: bytes(Some(p), kv)?,
         keep_all: p.observes(),
         keep_one: p.probe_unit().map(|u| u as usize),
         owner_row_bytes: p.row_bytes().0,
@@ -76,9 +80,9 @@ fn reader_model(spec: &NemoChonkSpec) -> Result<crate::engine::insight::TapModel
     let mut model = crate::engine::nemochonk::tap_model(
         &crate::model_spec::ModelSpec::from_nemochonk_spec(spec.clone()),
     )?;
-    // The reader sees a committed BF16 mirror, including when the trunk uses FP8.
+    // The reader sees committed BF16 keys, including when the trunk uses FP8.
     model.kv_dtype = crate::decisions::KvDtype::KvBf16;
-    // A mirror is contiguous. Its chunks can cover the full summary width,
+    // The contiguous view covers the full summary width,
     // independently of the trunk's 128-position KV allocation granularity.
     model.kv_chunk = crate::nic::layout::DEF_CHUNK_POS;
     // TODO(proof #1217): split MQA heads into equal groups over identical
@@ -153,22 +157,35 @@ pub(crate) fn capture(
 
 const KEY: u64 = DSA_HEAD_DIM as u64 * 2;
 
-// TODO(proof #1217): every lane owns a disjoint padded key mirror, and only one
-// drained row is presented at a time to the shared Direct copy ring.
-fn sizes(p: &DirectPlan) -> Result<(u64, u64), String> {
+struct PlaneSizes {
+    bytes: u64,
+    key: u64,
+    live: bool,
+}
+
+// The radar uses [chunk, group, position, channel]. For one BF16
+// group this is the lane's K layout, provided the last chunk fits.
+fn sizes(p: &DirectPlan, kv: KvCacheFormat) -> Result<PlaneSizes, String> {
     let m = p.model();
     let key = if p.radar_unit().is_some() {
-        if m.nkv == 0 || m.dh != DSA_HEAD_DIM as u64 {
+        if m.nkv == 0 || m.dh != DSA_HEAD_DIM as u64 || m.kv_chunk == 0 {
             return Err("unsupported radar geometry".into());
         }
         p.max_ctx()
-            .next_multiple_of(m.kv_chunk)
-            .checked_mul(KEY)
+            .checked_next_multiple_of(m.kv_chunk)
+            .and_then(|n| n.checked_mul(KEY))
             .and_then(|n| n.checked_mul(m.nkv))
             .ok_or("key mirror overflow")?
     } else {
         0
     };
+    let capacity = u32::try_from(p.max_ctx()).ok()
+        .and_then(crate::engine::nemochonk::state::StateLayoutConfig::padded_rows)
+        .ok_or("invalid reader context")?;
+    let live = key != 0 && crate::decisions::rd_live_key_bytes(
+        kv == KvCacheFormat::Bf16, m.nkv, p.max_ctx(), u64::from(capacity), m.kv_chunk, KEY,
+    ) == key;
+    let mirror = if live { 0 } else { key };
     let units = if p.observes() {
         m.units
     } else {
@@ -178,16 +195,16 @@ fn sizes(p: &DirectPlan) -> Result<(u64, u64), String> {
         .hidden_stride
         .checked_mul(units)
         .and_then(|n| n.checked_add(p.row_bytes().0))
-        .and_then(|n| n.checked_add(key.checked_mul(p.lanes())?))
+        .and_then(|n| n.checked_add(mirror.checked_mul(p.lanes())?))
         .and_then(|n| n.checked_next_multiple_of(4096))
         .ok_or("tap planes overflow")?;
-    Ok((n, key))
+    Ok(PlaneSizes { bytes: n, key, live })
 }
 
-pub(super) fn bytes(plan: Option<&DirectPlan>) -> Result<u64, String> {
+pub(super) fn bytes(plan: Option<&DirectPlan>, kv: KvCacheFormat) -> Result<u64, String> {
     let Some(p) = plan else { return Ok(0) };
     direct::workspace_bytes(plan)?
-        .checked_add(sizes(p)?.0)
+        .checked_add(sizes(p, kv)?.bytes)
         .ok_or_else(|| "Direct reader size overflow".into())
 }
 
@@ -197,6 +214,7 @@ struct Planes {
     radar: Option<usize>,
     query: Option<Span>,
     keys: Vec<Span>,
+    live_keys: Option<ResidentBuffer>,
     groups: u64,
     heads: u64,
 }
@@ -215,7 +233,7 @@ impl TapSource for Planes {
         Ok((self.buf, self.query.ok_or("no query plane")?))
     }
     fn keys(&self, _: u64, lane: usize) -> Result<View, String> {
-        Ok((self.buf, *self.keys.get(lane).ok_or("no keys")?))
+        Ok((self.live_keys.unwrap_or(self.buf), *self.keys.get(lane).ok_or("no keys")?))
     }
     fn attention_blocks(&self, _: u64) -> Result<[Blocks; 2], String> {
         Ok([self.groups, self.heads].map(|count| Blocks { count, row: KEY }))
@@ -273,12 +291,14 @@ fn mirror_rows(
 impl Nic {
     fn bind(
         p: DirectPlan,
+        arena: &StageArenaPlan,
+        backing: ResidentBuffer,
         dir: &Path,
         s: &mut DagSession,
         arcs: &VerifiedArcs,
     ) -> Result<Self, String> {
-        let (size, key) = sizes(&p)?;
-        let buf = s.alloc_hbm_aligned(size, 4096).map_err(|e| e.to_string())?;
+        let layout = sizes(&p, arena.lane_state.kv_format)?;
+        let buf = s.alloc_hbm_aligned(layout.bytes, 4096).map_err(|e| e.to_string())?;
         let mut offset = 0;
         let mut take = |n| -> Result<Span, String> {
             let span = buf.span().subspan(offset, n).map_err(|e| e.to_string())?;
@@ -295,12 +315,29 @@ impl Nic {
         let radar = p.radar_unit().map(|n| n as usize);
         let query = radar.map(|_| take(p.row_bytes().0)).transpose()?;
         let mut keys = Vec::new();
-        if radar.is_some() {
-            for _ in 0..p.lanes() {
-                keys.push(take(key)?);
+        let live_keys = layout.live.then_some(backing);
+        if let Some(unit) = radar {
+            for lane in 0..p.lanes() {
+                if let Some(buf) = live_keys {
+                    let state = DirectStageBackend::bind_lane_at(arena, buf.span(), lane as usize)?;
+                    let cache = state.sparse.iter().find(|b| b.block_idx == unit)
+                        .ok_or("no radar cache")?.cache;
+                    if cache.kv_scale.is_some() || layout.key / KEY > u64::from(cache.max_len) {
+                        return Err("incompatible live radar cache".into());
+                    }
+                    keys.push(cache.k_cache.subspan(0, layout.key).map_err(|e| e.to_string())?);
+                } else {
+                    keys.push(take(layout.key)?);
+                }
             }
         }
-        let data_end = keys.first().map_or(offset, |k| k.address() - buf.address());
+        // The host stages hidden and query rows only. A live K plane
+        // belongs to a different allocation and must never be uploaded here.
+        let data_end = if layout.live {
+            offset
+        } else {
+            keys.first().map_or(offset, |k| k.address() - buf.address())
+        };
         let row = vec![0; usize::try_from(data_end).map_err(|_| "reader row too large")?];
         let planes = Planes {
             buf,
@@ -308,6 +345,7 @@ impl Nic {
             radar,
             query,
             keys,
+            live_keys,
             groups: m.nkv,
             heads: m.nkv * m.gq,
         };
@@ -339,12 +377,17 @@ impl Nic {
         let Some(unit) = self.planes.radar else {
             return Ok(());
         };
+        let key = *self.planes.keys.get(lane).ok_or("no radar lane")?;
+        let end = start.checked_add(rows as u64).ok_or("radar row overflow")?;
+        if end > key.bytes() / KEY / self.planes.groups {
+            return Err("radar rows exceed view".into());
+        }
+        if self.planes.live_keys.is_some() {
+            return Ok(());
+        }
         let index = *b.sparse_index_of_block.get(&unit).ok_or("no radar cache")?;
         let cache = b.bound_lane(lane)?.sparse[index].cache;
-        let key = self.planes.keys[lane];
-        if start.checked_add(rows as u64).is_none_or(|n| {
-            n > u64::from(cache.max_len) || n > key.bytes() / KEY / self.planes.groups
-        }) {
+        if end > u64::from(cache.max_len) {
             return Err("radar rows exceed cache".into());
         }
         let g = b.dsa_geom;
@@ -718,6 +761,7 @@ fn finish_request_writer(writer: &mut Option<TapCaptureWriter>) -> Result<(), St
 impl Observations {
     pub(super) fn new(
         arena: &StageArenaPlan,
+        backing: ResidentBuffer,
         dir: &Path,
         capture: Option<TapCaptureConfig>,
         plan: Option<DirectPlan>,
@@ -725,8 +769,8 @@ impl Observations {
         session: &mut DagSession,
         arcs: &VerifiedArcs,
     ) -> Result<Self, String> {
-        let hbm = bytes(plan.as_ref())?;
-        let nic = plan.map(|p| Nic::bind(p, dir, session, arcs)).transpose()?;
+        let hbm = bytes(plan.as_ref(), arena.lane_state.kv_format)?;
+        let nic = plan.map(|p| Nic::bind(p, arena, backing, dir, session, arcs)).transpose()?;
         Ok(Self {
             nic,
             share,
@@ -854,9 +898,7 @@ impl Observations {
             });
             let len = prompt.len();
             if let Some(nic) = self.nic.as_mut().filter(|_| tap.is_some()) {
-                let timer = b.profile_enabled.then(|| (std::time::Instant::now(), b.step_profile()));
                 nic.mirror(b, lane, 0, len)?;
-                let copied = timer.map(|(t, p)| (t, p, t.elapsed().as_secs_f64() * 1e6));
                 match &mut nic.readers {
                     Readers::Single(t) => {
                         t.begin(tap.clone(), len, InPlace::default())?;
@@ -879,19 +921,6 @@ impl Observations {
                             t.told(s, e, OWN);
                         }
                     }
-                }
-                if let Some((t, before, copy_us)) = copied {
-                    let after = b.step_profile();
-                    let prep = after.prepare_us - before.prepare_us;
-                    let run = after.run_us - before.run_us;
-                    let release = after.release_us - before.release_us;
-                    let read = after.download_us - before.download_us;
-                    let up = after.upload_us - before.upload_us;
-                    let tap_us = t.elapsed().as_secs_f64() * 1e6 - copy_us;
-                    eprintln!(
-                        "[PROFILE readers] id={id} lane={lane} pos={} rows={} copy_us={copy_us:.2} tap_us={tap_us:.2} prep_us={prep:.2} run_us={run:.2} release_us={release:.2} d2h_us={read:.2} h2d_us={up:.2}",
-                        0, len,
-                    );
                 }
             }
             *slot = Some(Request {
@@ -928,9 +957,7 @@ impl Observations {
                     return Err("unsolicited observation layers".into());
                 }
                 if let Some(nic) = self.nic.as_mut().filter(|_| r.tap.is_some()) {
-                    let timer = b.profile_enabled.then(|| (std::time::Instant::now(), b.step_profile()));
                     nic.mirror(b, lane, pos, n)?;
-                    let copied = timer.map(|(t, p)| (t, p, t.elapsed().as_secs_f64() * 1e6));
                     let mut guard = session()?;
                     nic.commit(
                         &mut guard.as_mut().ok_or("closed session")?.session,
@@ -938,19 +965,6 @@ impl Observations {
                         r,
                         n,
                     )?;
-                    if let Some((t, before, copy_us)) = copied {
-                        let after = b.step_profile();
-                        let prep = after.prepare_us - before.prepare_us;
-                        let run = after.run_us - before.run_us;
-                        let release = after.release_us - before.release_us;
-                        let read = after.download_us - before.download_us;
-                        let up = after.upload_us - before.upload_us;
-                        let tap_us = t.elapsed().as_secs_f64() * 1e6 - copy_us;
-                        eprintln!(
-                            "[PROFILE readers] id={id} lane={lane} pos={} rows={} copy_us={copy_us:.2} tap_us={tap_us:.2} prep_us={prep:.2} run_us={run:.2} release_us={release:.2} d2h_us={read:.2} h2d_us={up:.2}",
-                            pos, n,
-                        );
-                    }
                 }
                 r.capture(lane, b.spec.dim as usize, &inputs, &outputs)?;
                 r.pos += n as u64;
@@ -1058,8 +1072,40 @@ mod tests {
     }
 
     #[test]
+    fn live_radar_needs_contiguous_bf16_and_every_padded_key() {
+        let spec = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
+        let nano = reader_model(&spec).unwrap();
+        for count in [1, 2, 5] {
+            for (rows, live) in [(8192, true), (8193, false), (9088, false), (9089, true), (9216, true)] {
+                let plan = DirectPlan::planned_lanes(
+                    nano.clone(), rows, direct::Lanes { count, rows: 1 }, true, false, true,
+                ).unwrap();
+                let plain = sizes(&plan, KvCacheFormat::Bf16).unwrap();
+                let packed = sizes(&plan, KvCacheFormat::Fp8Group128F32Scale).unwrap();
+                assert_eq!(plain.live, live);
+                assert!(!packed.live);
+                assert_eq!(plain.key, rows.next_multiple_of(nano.kv_chunk) * KEY);
+                assert_eq!(plain.key, packed.key);
+                let saved = if live { plain.key * count } else { 0 };
+                assert_eq!(packed.bytes - plain.bytes, saved);
+                let workspace_for = |kv| workspace(Some(&plan), kv).unwrap().unwrap().bytes;
+                assert_eq!(workspace_for(KvCacheFormat::Fp8Group128F32Scale)
+                    - workspace_for(KvCacheFormat::Bf16), saved);
+            }
+        }
+        let spec = crate::engine::nemochonk::spec::tests::flash_spec_for_tests();
+        let plan = DirectPlan::planned_lanes(
+            reader_model(&spec).unwrap(), 8192, direct::Lanes { count: 1, rows: 1 },
+            true, false, false,
+        ).unwrap();
+        let flash = sizes(&plan, KvCacheFormat::Bf16).unwrap();
+        assert!(!flash.live);
+        assert_eq!(flash.key, 8192 * KEY * 2);
+    }
+
+    #[test]
     fn nano_readers_reserve_every_lane_on_the_owner() {
-        assert_eq!(bytes(None).unwrap(), 0);
+        assert_eq!(bytes(None, KvCacheFormat::Bf16).unwrap(), 0);
         let spec = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
         let m = reader_model(&spec).unwrap();
         for count in [1, 4, 8, 16] {
@@ -1078,7 +1124,7 @@ mod tests {
                     observe,
                 )
                 .unwrap();
-                let n = bytes(Some(&plan)).unwrap();
+                let n = bytes(Some(&plan), KvCacheFormat::Bf16).unwrap();
                 let hidden = m.hidden_stride * if observe { m.units } else { u64::from(probe) };
                 let attention = if radar {
                     assert_eq!(plan.radar_unit(), m.default_radar_unit);
@@ -1091,7 +1137,7 @@ mod tests {
                     plan.hbm_bytes().next_multiple_of(4096)
                         + (attention + hidden).next_multiple_of(4096)
                 );
-                let w = workspace(Some(&plan)).unwrap().unwrap();
+                let w = workspace(Some(&plan), KvCacheFormat::Bf16).unwrap().unwrap();
                 assert_eq!((w.block, w.bytes), (reader_unit(&plan), n));
             }
         }
@@ -1107,7 +1153,7 @@ mod tests {
                 reader_model(&spec).unwrap(), ctx,
                 direct::Lanes { count: lanes, rows: 1 }, true, false, true,
             ).unwrap();
-            let w = workspace(Some(&plan)).unwrap().unwrap();
+            let w = workspace(Some(&plan), KvCacheFormat::Bf16).unwrap().unwrap();
             let state = spec.default_state_opts(ctx, lanes);
             let opts = SpecPlacementOpts {
                 state, max_step_rows: 8, tile_rows: 64, prefix_slots: 0,
@@ -1154,7 +1200,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            let w = workspace(Some(&plan)).unwrap().unwrap();
+            let w = workspace(Some(&plan), KvCacheFormat::Bf16).unwrap().unwrap();
             let model = plan.model();
             assert_eq!(model.nkv * model.gq, spec.n_heads);
             assert_eq!(model.nkv, 2);

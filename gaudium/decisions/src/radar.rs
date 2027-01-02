@@ -70,6 +70,43 @@ pub fn rd_plane_extent(planes: u64, stride: u64, tail: u64, free: u64) -> Option
     (stride != 0 && total <= free).then_some(total)
 }
 
+/// Bytes of the rounded-up live BF16 key view when the radar can read a lane's trunk K cache
+/// directly, or `0` to fall back to a dedicated mirror.
+///
+/// Returns `padded_rows * row_bytes` when `bf16` is true, `groups == 1`, `context_rows`,
+/// `chunk_rows`, and `row_bytes` are positive, `context_rows` rounded up to a whole multiple of
+/// `chunk_rows` fits inside `capacity_rows`, and the cache capacity byte extent
+/// (`capacity_rows * row_bytes`) fits in `u64`; returns `0` otherwise.
+///
+/// Assumptions: the caller binds `k_cache.subspan(0, bytes)` only on a lane whose backing K cache
+/// holds `capacity_rows` contiguous BF16 rows of `row_bytes` bytes laid out as one radar group.
+#[inline]
+pub fn rd_live_key_bytes(
+    bf16: bool,
+    groups: u64,
+    context_rows: u64,
+    capacity_rows: u64,
+    chunk_rows: u64,
+    row_bytes: u64,
+) -> u64 {
+    if !bf16
+        || groups != 1
+        || context_rows == 0
+        || chunk_rows == 0
+        || row_bytes == 0
+        || context_rows > capacity_rows
+    {
+        return 0;
+    }
+    let Some(padded) = context_rows.checked_next_multiple_of(chunk_rows) else {
+        return 0;
+    };
+    if padded > capacity_rows || capacity_rows.checked_mul(row_bytes).is_none() {
+        return 0;
+    }
+    padded.checked_mul(row_bytes).unwrap_or(0)
+}
+
 #[test]
 fn the_planes_and_the_query_must_fit_together() {
     assert_eq!(rd_plane_extent(3, 128, 256, 640), Some(640));
@@ -79,4 +116,53 @@ fn the_planes_and_the_query_must_fit_together() {
     assert_eq!(rd_plane_extent(1, 0, 0, 1), None);
     assert_eq!(rd_plane_extent(2, u64::MAX, 0, u64::MAX), None);
     assert_eq!(rd_plane_extent(1, u64::MAX, 1, u64::MAX), None);
+}
+
+#[test]
+fn live_key_view_requires_bf16_single_group_and_padded_capacity_fit() {
+    // Nano 1M: exact multiple of 1,024 rows at 512 B/row.
+    assert_eq!(rd_live_key_bytes(true, 1, 1_048_576, 1_048_576, 1_024, 512), 536_870_912);
+    // DSA-128 capacity (8,320) cannot hold the 1,024-padded radar view (9,216) -> fallback 0.
+    assert_eq!(rd_live_key_bytes(true, 1, 8_320, 8_320, 1_024, 512), 0);
+    assert_eq!(rd_live_key_bytes(true, 1, 8_320, 9_216, 1_024, 512), 9_216 * 512);
+    assert_eq!(rd_live_key_bytes(true, 1, 1, 1_024, 1_024, 512), 1_024 * 512);
+    assert_eq!(rd_live_key_bytes(true, 1, 1, 1_023, 1_024, 512), 0);
+    // Non-BF16, multi-group (Flash groups=2), zero geometry, and overflow all fall back to 0.
+    assert_eq!(rd_live_key_bytes(false, 1, 8_192, 8_192, 1_024, 512), 0);
+    assert_eq!(rd_live_key_bytes(true, 0, 8_192, 8_192, 1_024, 512), 0);
+    assert_eq!(rd_live_key_bytes(true, 2, 8_192, 8_192, 1_024, 512), 0);
+    assert_eq!(rd_live_key_bytes(true, 1, 0, 8_192, 1_024, 512), 0);
+    assert_eq!(rd_live_key_bytes(true, 1, 8_192, 0, 1_024, 512), 0);
+    assert_eq!(rd_live_key_bytes(true, 1, 8_192, 8_192, 0, 512), 0);
+    assert_eq!(rd_live_key_bytes(true, 1, 8_192, 8_192, 1_024, 0), 0);
+    assert_eq!(rd_live_key_bytes(true, 1, 8_193, 8_192, 1_024, 512), 0);
+    assert_eq!(rd_live_key_bytes(true, 1, u64::MAX, u64::MAX, 1_024, 1), 0);
+    assert_eq!(rd_live_key_bytes(true, 1, 1_024, u64::MAX, 1_024, 512), 0);
+    assert_eq!(rd_live_key_bytes(true, 1, 1_024, u64::MAX, u64::MAX, 1), u64::MAX);
+    assert_eq!(rd_live_key_bytes(true, 1, 1_024, u64::MAX / 512, 1_024, 512), 1_024 * 512);
+    assert_eq!(rd_live_key_bytes(true, 1, 1_024, u64::MAX / 512 + 1, 1_024, 512), 0);
+
+    let rows = [0, 1, 128, 1_023, 1_024, 1_025, 8_320, 9_216, u64::MAX];
+    let chunks = [0, 1, 128, 1_024, u64::MAX];
+    let widths = [0, 1, 512, u64::MAX];
+    for bf16 in [false, true] {
+        for groups in [0, 1, 2] {
+            for ctx in rows {
+                for cap in rows {
+                    for chunk in chunks {
+                        for row in widths {
+                            let got = rd_live_key_bytes(bf16, groups, ctx, cap, chunk, row);
+                            if got > 0 {
+                                assert!(bf16 && groups == 1 && ctx > 0 && chunk > 0 && row > 0);
+                                assert_eq!(got % row, 0);
+                                let padded = got / row;
+                                assert!(padded >= ctx && padded <= cap && padded % chunk == 0);
+                                assert!(cap.checked_mul(row).is_some_and(|lim| got <= lim));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

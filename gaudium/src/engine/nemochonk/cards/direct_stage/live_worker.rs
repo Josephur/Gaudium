@@ -141,9 +141,6 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         let plan = if expected != 0 {
             insight::plan(&spec, open.max_ctx, open.lanes, probes.as_deref(), true)?
         } else { None };
-        let bytes = insight::bytes(plan.as_ref())?;
-        if expected != bytes { return Err("worker Direct reader plan mismatch".into()); }
-        let workspace = insight::workspace(plan.as_ref())?;
         if open.has_vision != (open.vision_max_patches > 0) {
             return Err("worker vision configuration mismatch".into());
         }
@@ -162,6 +159,10 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         let state_opts = spec
             .default_state_opts(open.max_ctx, open.lanes as u64)
             .with_cache_formats(kv_override, idx_override);
+        let workspace = insight::workspace(plan.as_ref(), state_opts.kv_format)?;
+        if expected != workspace.as_ref().map_or(0, |w| w.bytes) {
+            return Err("worker Direct reader plan mismatch".into());
+        }
         let want_dsa_contig_kv = dsa_contig_kv_from_env()?;
         validate_dsa_contig_kv_config(want_dsa_contig_kv, state_opts.kv_format)?;
         if open.has_drafter || (open.world_size > 1 && spec.mtp.is_some()) {

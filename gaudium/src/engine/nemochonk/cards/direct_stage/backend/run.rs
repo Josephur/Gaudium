@@ -29,17 +29,18 @@ impl DirectStageBackend {
     }
 
     pub(in crate::engine::nemochonk::cards::direct_stage) fn bound_lane(&self, lane: usize) -> Result<BoundLaneState, String> {
-        let base = self.arena_base()?;
-        let state_span = self.arena.state_arena.bind(base)?;
-        let lspan = self
-            .arena
-            .lane_state
-            .lane_span(state_span, lane as u32)
-            .map_err(|e| e.to_string())?;
-        self.arena
-            .lane_state
-            .bind_lane(lspan)
-            .map_err(|e| e.to_string())
+        Self::bind_lane_at(&self.arena, self.arena_base()?, lane)
+    }
+
+    pub(in crate::engine::nemochonk::cards::direct_stage) fn bind_lane_at(
+        arena: &StageArenaPlan,
+        base: Span,
+        lane: usize,
+    ) -> Result<BoundLaneState, String> {
+        let lane = u32::try_from(lane).map_err(|_| "invalid lane index")?;
+        let state = arena.state_arena.bind(base)?;
+        let span = arena.lane_state.lane_span(state, lane).map_err(|e| e.to_string())?;
+        arena.lane_state.bind_lane(span).map_err(|e| e.to_string())
     }
 
     pub fn reset_step_profile(&mut self) {

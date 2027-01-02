@@ -11,6 +11,7 @@ extern "C" {
     fn gr_radar_head_off(chunk: u64, head: u64, heads: u64, bytes: u64) -> Num;
     fn gr_radar_lane_place(lane: u64, per: u64, c: u64) -> Num;
     fn gr_radar_plane_extent(planes: u64, stride: u64, tail: u64, free: u64) -> Num;
+    fn gr_radar_live_key_bytes(bf16: bool, groups: u64, context_rows: u64, capacity_rows: u64, chunk_rows: u64, row_bytes: u64) -> u64;
     fn gr_radar_key_word(held: u64, held_bytes: u64, at: u64, bytes: u64) -> Num;
     fn gr_radar_takes_attention(ordered: bool, known: bool, kv: u64, width: u64, per_kv: u64, most_kv: u64, most_row: u64, most_per_kv: u64) -> bool;
     fn gr_radar_takes_hidden(bf16: bool, file_hidden: u64, file_layer: u64, hidden: u64, layers: u64, stride: u64, most: u64) -> u8;
@@ -88,4 +89,17 @@ pub fn takes_hidden(bf16: bool, file_hidden: u64, file_layer: u64, hidden: u64, 
 #[inline]
 pub fn plane_extent(planes: u64, stride: u64, tail: u64, free: u64) -> Option<u64> {
     unsafe { gr_radar_plane_extent(planes, stride, tail, free) }.get()
+}
+
+/// As `rd_live_key_bytes`.
+#[inline]
+pub fn live_key_bytes(
+    bf16: bool,
+    groups: u64,
+    context_rows: u64,
+    capacity_rows: u64,
+    chunk_rows: u64,
+    row_bytes: u64,
+) -> u64 {
+    unsafe { gr_radar_live_key_bytes(bf16, groups, context_rows, capacity_rows, chunk_rows, row_bytes) }
 }

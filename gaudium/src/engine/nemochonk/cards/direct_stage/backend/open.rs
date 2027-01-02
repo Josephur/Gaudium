@@ -131,7 +131,7 @@ impl DirectStageBackend {
         // otherwise fall back cleanly to `open_stock_sram`.
         let share = plan.as_ref().map(|p| insight::LayerShare::new(p, &arena));
         let plan = plan.filter(|_| share.as_ref().is_some_and(|layout| layout.owner));
-        let bytes = insight::bytes(plan.as_ref())?;
+        let bytes = insight::bytes(plan.as_ref(), arena.lane_state.kv_format)?;
         let arcs = crate::engine::insight::direct::VerifiedArcs::default();
         // Every process inherits the routed image. Only the owner issues reader commands.
         let images = if share.is_some() {
@@ -591,7 +591,7 @@ impl DirectStageBackend {
         ));
 
         let observations = if committed && (share.is_some() || tap_cfg.is_some()) {
-            match insight::Observations::new(&arena, model_dir, tap_cfg.cloned(), plan, share, &mut session, &arcs) {
+            match insight::Observations::new(&arena, arena_buf, model_dir, tap_cfg.cloned(), plan, share, &mut session, &arcs) {
                 Ok(o) => Some(Box::new(o)),
                 Err(e) => {
                     return Err(crate::engine::direct_owner::load_failed(e, session.close()));
