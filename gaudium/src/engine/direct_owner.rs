@@ -766,16 +766,21 @@ pub(crate) fn routed_nic_root() -> Option<PathBuf> {
 
 /// Refuses at the server's start a staged directory no routed worker can open on.
 pub(crate) fn check_routed_images() -> Result<(), String> {
-    routed_images(std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new))
+    routed_images(std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new), false)
 }
 
-fn routed_images(root: Option<&Path>) -> Result<(), String> {
+/// NemoChonk can also start on a plain SramB profile, without NIC readers.
+pub(crate) fn check_nemo_routed_images() -> Result<(), String> {
+    routed_images(std::env::var_os(ROUTED_PROFILE).as_deref().map(Path::new), true)
+}
+
+fn routed_images(root: Option<&Path>, plain_sram_b: bool) -> Result<(), String> {
     routed_profile(&mut Command::new("worker"), root)?;
     let Some(root) = root else { return Ok(()) };
     if root.join(WIDE_PATCH).exists() && super::qwen4::direct::nic_profile::holds_nic(root) {
         return Err(format!("{ROUTED_PROFILE}={}: a directory with the NIC image takes no {WIDE_PATCH}, and needs none", root.display()));
     }
-    super::qwen4::direct::nic_profile::check_routed(root).map_err(|e| format!("{ROUTED_PROFILE}={}: {e}", root.display()))
+    super::shared::nic_profile::check_routed(root, plain_sram_b).map_err(|e| format!("{ROUTED_PROFILE}={}: {e}", root.display()))
 }
 
 const ROUTED_PROFILE: &str = "GAUDIUM_DIRECT_ROUTED_PROFILE";
@@ -1133,13 +1138,16 @@ mod tests {
         let mut cmd = Command::new("worker");
         routed_profile(&mut cmd, None).unwrap();
         assert_eq!(cmd.get_envs().count(), 0);
-        routed_images(None).unwrap();
+        routed_images(None, false).unwrap();
+        routed_images(None, true).unwrap();
         let root = std::env::temp_dir().join(format!("gaudium-routed-{}", std::process::id()));
         std::fs::create_dir_all(root.join("images")).unwrap();
         for bad in [Path::new("relative"), &root] {
             let e = routed_profile(&mut cmd, Some(bad)).unwrap_err();
             assert!(e.contains(ROUTED_PROFILE) && cmd.get_envs().count() == 0, "{e}");
-            assert_eq!(routed_images(Some(bad)), Err(e));
+            for allow in [false, true] {
+                assert_eq!(routed_images(Some(bad), allow), Err(e.clone()));
+            }
         }
         std::fs::write(root.join("config.json"), "{}").unwrap();
         // refused at the start, not at each load: no MME image, one of other bytes, and one of
@@ -1148,7 +1156,8 @@ mod tests {
             if let Some(name) = image {
                 std::fs::write(root.join("images").join(name), "other").unwrap();
             }
-            let e = routed_images(Some(&root)).unwrap_err();
+            let e = routed_images(Some(&root), false).unwrap_err();
+            assert_eq!(routed_images(Some(&root), true).unwrap_err(), e);
             assert!(e.starts_with(ROUTED_PROFILE), "{e}");
         }
         // several lanes alone get more room for commands, by a copy or by the file
@@ -1159,7 +1168,9 @@ mod tests {
         std::fs::write(root.join(WIDE_PATCH), "{}").unwrap();
         assert!(widens(4, Some(&root)) && !widens(1, Some(&root)));
         std::fs::write(&nic, "other").unwrap();
-        assert!(routed_images(Some(&root)).unwrap_err().contains(&format!("takes no {WIDE_PATCH}")));
+        for allow in [false, true] {
+            assert!(routed_images(Some(&root), allow).unwrap_err().contains(&format!("takes no {WIDE_PATCH}")));
+        }
         routed_profile(&mut cmd, Some(&root)).unwrap();
         let vars: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
         assert_eq!(vars[OsStr::new("HABANA_SCAL_BIN_PATH")], Some(root.join("images").as_os_str()));

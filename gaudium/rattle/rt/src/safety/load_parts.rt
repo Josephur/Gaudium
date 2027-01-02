@@ -41,3 +41,41 @@ pub extern "C" fn gr_load_parts_left_out(commands: bool, window: bool, left: boo
 pub extern "C" fn gr_load_parts_words_to_take(own: u64, needed: u64, again: bool) -> Num {
     num(words_to_take(own, needed, again))
 }
+
+/// The caller verifies both profiles and compares their pinned identities.
+pub(crate) fn routed_copy_matches(wide: bool, reports: bool, same_mme: bool, same_nic: bool) -> bool
+    ensures wide_copy { result ≡ true → (wide ≡ true) × (reports ≡ true) }
+    ensures same_images { result ≡ true → (same_mme ≡ true) × (same_nic ≡ true) }
+    ensures accepts {
+        wide ≡ true → reports ≡ true → same_mme ≡ true → same_nic ≡ true → result ≡ true
+    }
+{
+    wide && reports && same_mme && same_nic
+}
+
+/// As `session_wide_bytes`. Only a configured NIC deployment contributes an area.
+pub(crate) fn session_wide(wanted: u64, reports: bool, has_nic: bool, nic_bytes: u64) -> Option<u64>
+    ensures planned { (r : ℕ) → result ≡ Some r → r ≡ wanted }
+    ensures nic_agrees { (r : ℕ) → result ≡ Some r → has_nic ≡ true → r ≡ nic_bytes }
+    ensures wide_needs_reports { (r : ℕ) → result ≡ Some r → 0 < r → reports ≡ true }
+    ensures accepts_common { wanted ≡ 0 → ((has_nic ≡ false) ⊎ (nic_bytes ≡ 0)) → result ≡ Some 0 }
+    ensures accepts_wide { reports ≡ true → ((has_nic ≡ false) ⊎ (nic_bytes ≡ wanted)) → result ≡ Some wanted }
+{
+    if has_nic && nic_bytes != wanted {
+        return None;
+    }
+    if wanted != 0 && !reports {
+        return None;
+    }
+    Some(wanted)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_load_parts_routed_copy(wide: bool, reports: bool, same_mme: bool, same_nic: bool) -> bool {
+    routed_copy_matches(wide, reports, same_mme, same_nic)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_load_parts_session_wide(wanted: u64, reports: bool, has_nic: bool, nic_bytes: u64) -> Num {
+    num(session_wide(wanted, reports, has_nic, nic_bytes))
+}

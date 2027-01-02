@@ -52,7 +52,7 @@ impl DirectStageBackend {
         vision_max_patches: u64,
         committed: bool,
         plan: Option<crate::engine::insight::direct::DirectPlan>,
-        queue_parent: Option<u32>,
+        lease: Option<&crate::engine::shared::lease::Lease>,
         nic: Option<(&Path, u64)>,
     ) -> Result<(Self, SharedCardSession, StageUploadReport), String> {
         use crate::engine::nemochonk::runtime::engine;
@@ -286,7 +286,9 @@ impl DirectStageBackend {
         let packed_step_enabled = engine::packed_for_load(&formats)?;
         let mut arena = arena;
         gaudium_base::before_a_card()?;
-        let mut reader_lease = None;
+        if let Some(lease) = lease {
+            lease.verify()?;
+        }
         let wide_commands = prefill_room::session_wide(tiles.wide_commands(), use_compact_reports, nic.map(|(_, bytes)| bytes))
             .map_err(|why| format!("stage {}: {why}", arena.rank))?;
         let (mut session, has_compact_mme, session_config) = if use_compact_reports {
@@ -299,10 +301,8 @@ impl DirectStageBackend {
                 wide_commands,
             )?;
             let mut s = if let Some(images) = images {
-                let guards = crate::engine::shared::lease::Lease::acquire_for(queue_parent).map_err(|e| e.to_string())?;
-                let s = images.open(&[cfg.into()], &guards.1, &arcs).map_err(|e| e.to_string())?;
-                reader_lease = Some(guards);
-                s
+                let lease = lease.ok_or("routed NIC session requires a card lease")?;
+                images.open(&[cfg.into()], lease, &arcs).map_err(|e| e.to_string())?
             } else if g2cf_exec::runtime::dag_sram_b_preflight().is_ok() {
                 routes::opened(DagSession::open_compact_mme_sram_b(cfg)
                     .map_err(|e| format!("stage {} open_compact_mme_sram_b: {e}", arena.rank))?)
@@ -705,7 +705,6 @@ impl DirectStageBackend {
             lane_states,
             tap_writer,
             observations,
-            _reader_lease: reader_lease,
             live,
             profile_enabled,
             step_profile: StageStepProfile::default(),

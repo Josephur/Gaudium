@@ -138,13 +138,12 @@ fn both_widths_fit(full: StagePages, narrow: StagePages, both_prompts: bool, [he
 /// settings count on (`wanted`, [`TileOptions::wide_commands`]), which only a session on the Reports
 /// image of the process's own profile has. The plan of the load counted on them too, so a stage
 /// that cannot have them does not open its card.
-// TODO(proof #1217): a session is asked for exactly the pages its page rules count, or not opened.
+// TODO(proof #1217): the caller supplies the planned pages and the verified NIC area.
 pub(super) fn session_wide(wanted: u64, compact_reports: bool, nic: Option<u64>) -> Result<u64, String> {
-    match (wanted, compact_reports, nic) {
-        (_, _, Some(bytes)) if bytes != wanted => Err("the routed NIC deployment and planned command area differ".into()),
-        (0, ..) => Ok(0),
-        (_, false, _) => Err("a wide profile needs a staged G2R1 Reports or SramB MME image".into()),
-        (wide, true, _) => Ok(wide),
+    match crate::decisions::session_wide_bytes(wanted, compact_reports, nic) {
+        Some(bytes) => Ok(bytes),
+        None if nic.is_some_and(|bytes| bytes != wanted) => Err("the routed NIC deployment and planned command area differ".into()),
+        None => Err("a wide profile needs a staged G2R1 Reports or SramB MME image".into()),
     }
 }
 

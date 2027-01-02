@@ -705,7 +705,6 @@ pub struct DirectStageBackend {
     lane_states: Vec<LaneRuntimeState>,
     tap_writer: Option<TapCaptureWriter>,
     observations: Option<Box<insight::Observations>>,
-    _reader_lease: Option<(crate::engine::shared::lease::Exclusive, crate::engine::shared::lease::Lease)>,
     live: LiveReporter,
     profile_enabled: bool,
     step_profile: StageStepProfile,

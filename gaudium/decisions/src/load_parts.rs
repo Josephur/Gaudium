@@ -18,9 +18,35 @@ pub fn route_words_to_take(own: u64, needed: u64, again: bool) -> Option<u64> {
     (needed <= own).then_some(0)
 }
 
+/// Only a wider command area can distinguish two verified worker profiles.
+pub fn routed_copy_matches(wide: bool, reports: bool, same_mme: bool, same_nic: bool) -> bool {
+    wide && reports && same_mme && same_nic
+}
+
+/// Give the session exactly the planned extra command bytes, or refuse the load.
+pub fn session_wide_bytes(wanted: u64, reports: bool, nic: Option<u64>) -> Option<u64> {
+    if nic.is_some_and(|bytes| bytes != wanted) || (wanted != 0 && !reports) {
+        return None;
+    }
+    Some(wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_worker_must_have_both_images_and_the_same_pages() {
+        for bits in 0..16 {
+            let [wide, reports, mme, nic] = [1, 2, 4, 8].map(|bit| bits & bit != 0);
+            assert_eq!(routed_copy_matches(wide, reports, mme, nic), bits == 15);
+        }
+        assert_eq!(session_wide_bytes(0, false, None), Some(0));
+        assert_eq!(session_wide_bytes(0, true, Some(1024)), None);
+        assert_eq!(session_wide_bytes(1024, true, Some(1024)), Some(1024));
+        assert_eq!(session_wide_bytes(1024, false, Some(1024)), None);
+        assert_eq!(session_wide_bytes(1024, true, Some(0)), None);
+    }
 
     #[test]
     fn a_part_is_left_out_only_for_want_of_room_and_with_nothing_left_behind() {

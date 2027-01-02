@@ -22,6 +22,9 @@ pub(crate) fn select(
     probes: Option<&Path>,
     profile: Option<&Path>,
 ) -> Result<(link::Ask, Option<BlockWorkspace>), String> {
+    // The workers inherit the named images even when no panel is active.
+    // Reject a bad deployment before trying a wide copy or its fallback.
+    direct_owner::check_nemo_routed_images()?;
     let plan = if available {
         plan(spec, ctx, lanes, probes, profile.is_some())?
     } else {
@@ -51,7 +54,6 @@ pub(super) fn workspace(plan: Option<&DirectPlan>) -> Result<Option<BlockWorkspa
 fn verify_images(profile: Option<&Path>, routed: Option<&Path>) -> Result<(), String> {
     let profile = profile.ok_or("readers require --direct-nic")?;
     let routed = routed.ok_or("missing routed NIC images")?;
-    direct_owner::check_routed_images()?;
     crate::engine::shared::nic_profile::check_reports(routed).map_err(|e| e.to_string())?;
     if profile != routed {
         direct::stock::preflight(profile)?;

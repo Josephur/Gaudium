@@ -44,34 +44,6 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
     let _ = sock.set_write_timeout(Some(Duration::from_secs(600)));
 
     let open = read_open_spec(&mut sock).map_err(|e| format!("read WorkerOpenSpec: {e}"))?;
-    let nic = match direct_owner::CommandArea::for_nemo_worker(open.lanes) {
-        Ok(nic) => nic,
-        Err(err) => {
-            let _ = write_reply(&mut sock, &WorkerReply::Error(err.clone()));
-            return Err(err);
-        }
-    };
-    // Fail closed BEFORE touching any card on settings that are invalid or need another one.
-    if let Err(err) = PrefillOptions::from_env().and_then(|o| o.tiles.check_rows(open.tile_rows)) {
-        let _ = write_reply(&mut sock, &WorkerReply::Error(err.clone()));
-        return Err(err);
-    }
-    validate_lookup_rows(lookup_max, open.max_step_rows)?;
-    // Fail closed BEFORE touching any card if a multi-card worker was asked for a transport
-    // that is not linked on this build (never silently downgrade to HostMemory — AGENTS.md §3b).
-    if open.world_size > 1 && open.transport_kind != TransportKind::HostMemory {
-        let uverbs = gaudium_card::preflight::scan_uverbs(Path::new("/dev"))
-            .accessible
-            .len();
-        let err = live_scale_up_roce_refusal(
-            open.transport_kind,
-            open.allow_network_firmware,
-            &vec![open.module_id; open.world_size],
-            uverbs,
-        );
-        let _ = write_reply(&mut sock, &WorkerReply::Error(err.clone()));
-        return Err(err);
-    }
     let h6_bytes = r_bytes(&mut sock)?;
     let card_dram_bytes = r_u64(&mut sock)?;
     let all_pcis_csv = r_str(&mut sock)?;
@@ -103,7 +75,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         None
     };
 
-    let parent = grant_parent(r_u64(&mut sock)?, open.world_size)?;
+    let grant_tag = r_u64(&mut sock)?;
     let (expected, probes) = if mode & 4 != 0 {
         let expected = r_u64(&mut sock)?;
         if expected == 0 { return Err("missing reader reservation".into()); }
@@ -133,6 +105,48 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         Default::default()
     };
 
+    // The parent sends every ring before reading a reply. Refusing earlier
+    // can leave it with a broken pipe and hide the worker's explanation.
+    let pre_open = (|| -> Result<_, String> {
+        let nic = direct_owner::CommandArea::for_nemo_worker(open.lanes)?;
+        PrefillOptions::from_env().and_then(|o| o.tiles.check_rows(open.tile_rows))?;
+        validate_lookup_rows(lookup_max, open.max_step_rows)?;
+        if open.world_size > 1 && open.transport_kind != TransportKind::HostMemory {
+            let uverbs = gaudium_card::preflight::scan_uverbs(Path::new("/dev"))
+                .accessible
+                .len();
+            return Err(live_scale_up_roce_refusal(
+                open.transport_kind,
+                open.allow_network_firmware,
+                &vec![open.module_id; open.world_size],
+                uverbs,
+            ));
+        }
+        let parent = grant_parent(grant_tag, open.world_size)?;
+        Ok((nic, parent))
+    })();
+    let (nic, parent) = match pre_open {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = write_reply(&mut sock, &WorkerReply::Error(err.clone()));
+            return Err(err);
+        }
+    };
+
+    // A server ticket must be verified before this worker publishes anything.
+    // Keep the lease outside both the backend and the transport so the last
+    // shared session reference drops before the card can change hands.
+    let grant = if parent.is_some() || nic.is_some() {
+        match direct_owner::acquire(parent) {
+            Ok(guards) => Some(guards),
+            Err(err) => {
+                let _ = write_reply(&mut sock, &WorkerReply::Error(err.clone()));
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
     let live_tag = std::env::var("GAUDI_LIVE_TAG")
         .unwrap_or_else(|_| open.live_tag("nemochonk"));
     let live = LiveReporter::for_active_device(&open.model_dir);
@@ -273,7 +287,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
             &h6_bytes,
             tap_cfg.as_ref(),
             live,
-            open.vision_max_patches, committed, plan, parent,
+            open.vision_max_patches, committed, plan, grant.as_ref().map(|(_, lease)| lease),
             nic.as_ref().map(|(root, area)| (root.as_path(), area.wide())),
         )?;
         backend.live.set_phase(

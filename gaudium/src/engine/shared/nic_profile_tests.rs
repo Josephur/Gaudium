@@ -6,6 +6,9 @@ use g2cf_exec::firmware::{Layout, NicDiscovery, Source};
 
 #[test]
 fn a_routed_copy_only_changes_the_command_area() {
+    for nic in Release::ALL {
+        assert!(!routed_copy_matches((MmeImage::Compact, nic), (MmeImage::Compact, nic), true));
+    }
     for mme in [MmeImage::Reports, MmeImage::SramB] {
         for nic in Release::ALL {
             let named = (mme, nic);

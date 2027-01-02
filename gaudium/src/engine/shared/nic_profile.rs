@@ -220,7 +220,7 @@ pub(crate) fn check_worker_reports(root: &Path) -> Result<()> {
 
 /// Verify a routed worker's own deployment against the common one the operator
 /// named. Only the command area may differ, even if the NIC will sit idle.
-// TODO(proof #1217): both profiles pass deployment checks and have the same two pinned images.
+// TODO(proof #1217): the two deployment checks authenticate the images compared here.
 pub(crate) fn routed_worker_wide(named: &Path, staged: &Path) -> Result<bool> {
     let original = Profile::of_images(named, false)?;
     original.check_reports(named)?;
@@ -236,7 +236,8 @@ pub(crate) fn routed_worker_wide(named: &Path, staged: &Path) -> Result<bool> {
 }
 
 fn routed_copy_matches(named: (MmeImage, Release), staged: (MmeImage, Release), wide: bool) -> bool {
-    wide && named == staged
+    let reports = matches!(named.0, MmeImage::Reports | MmeImage::SramB);
+    crate::decisions::routed_copy_matches(wide, reports, named.0 == staged.0, named.1 == staged.1)
 }
 
 /// Everything [`open`] asks of the profile at `root` before it takes the card, for a worker that reads
@@ -339,17 +340,19 @@ pub(crate) fn holds_nic(root: &Path) -> bool {
     root.join("images").join(NAME).exists()
 }
 
-/// Whether the profile at `root` holds the images an owner that routes experts runs: the Reports
-/// MME image, alone or beside a pinned NIC image.
+/// A plain deployment must match the worker's opener. With readers, verify both pinned images.
 // TODO(proof #1217): an owner that routes experts is never started on another MME image.
-pub(crate) fn check_routed(root: &Path) -> Result<()> {
+pub(crate) fn check_routed(root: &Path, plain_sram_b: bool) -> Result<()> {
     if holds_nic(root) {
         return check_reports(root);
     }
     let image = mme_file()?;
     let path = root.join("images").join(image.filename());
     let bytes = read(&path, image.size())?;
-    identify(&path, &bytes)?;
+    let kind = identify(&path, &bytes)?;
+    if plain_sram_b && kind == MmeImage::SramB {
+        return Ok(Overrides::new(Base::G2cfDag(kind)).image(Role::Mme)?.check(&bytes)?);
+    }
     Ok(image.check(&bytes)?)
 }
 
