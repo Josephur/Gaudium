@@ -8,6 +8,33 @@ use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
 use super::*;
 use crate::engine::multi_card::worker::WorkerCmd;
 
+impl LaneGdpCheckpoint {
+    fn restore_parts(&self, bound: &BoundLaneState, pos: u64) -> Result<Vec<(Span, &[u8])>, String> {
+        if [self.gdp_state.len(), self.gdp_conv.len(), self.gdp_kp.len(), self.gdp_p.len(), self.conv_slot.len()]
+            .into_iter().any(|n| n != bound.gdp.len())
+        {
+            return Err("restore_lane_checkpoint GDP block count mismatch".into());
+        }
+        let mut parts = Vec::new();
+        for (i, block) in bound.gdp.iter().enumerate() {
+            let g = block.checkpoint(pos, self.conv_slot[i]).map_err(|e| e.to_string())?;
+            for (span, data) in [
+                (Some(g.state), Some(self.gdp_state[i].as_slice())),
+                (Some(g.conv), Some(self.gdp_conv[i].as_slice())),
+                (g.kp, self.gdp_kp[i].as_deref()),
+                (g.p, self.gdp_p[i].as_deref()),
+            ] {
+                match (span, data) {
+                    (Some(dst), Some(bytes)) if dst.bytes() == bytes.len() as u64 => parts.push((dst, bytes)),
+                    (None, None) => {}
+                    _ => return Err(format!("invalid GDP checkpoint payload for block {i}")),
+                }
+            }
+        }
+        Ok(parts)
+    }
+}
+
 /// The parts of the caller's HBM arena that belong to this rank.
 fn stage_hbm_report(
     arena: &StageArenaPlan, vision: u64, transport: u64, readers: u64,
@@ -574,13 +601,21 @@ impl CardStageBackend for DirectStageBackend {
                 self.arena.rank, self.lane_states[lane].pos
             ));
         }
+        if self.lane_states[lane].rollback_snap.is_some() {
+            return Err("cannot checkpoint a lane with unresolved draft rows".into());
+        }
         let bound = self.bound_lane(lane)?;
         let n_gdp = bound.gdp.len();
         let mut gdp_state = Vec::with_capacity(n_gdp);
         let mut gdp_conv = Vec::with_capacity(n_gdp);
         let mut gdp_kp = Vec::with_capacity(n_gdp);
         let mut gdp_p = Vec::with_capacity(n_gdp);
-        for g in &bound.gdp {
+        let conv_slot = self.lane_states[lane].conv_slot.clone();
+        if conv_slot.len() != n_gdp {
+            return Err("checkpoint convolution cursor count mismatch".into());
+        }
+        for (block, &slot) in bound.gdp.iter().zip(&conv_slot) {
+            let g = block.checkpoint(pos, slot).map_err(|e| e.to_string())?;
             gdp_state.push(self.download_bytes(g.state)?);
             gdp_conv.push(self.download_bytes(g.conv)?);
             gdp_kp.push(match g.kp {
@@ -594,7 +629,6 @@ impl CardStageBackend for DirectStageBackend {
         }
         let dim = self.spec.dim as usize;
         let st = &self.lane_states[lane];
-        let conv_slot = st.conv_slot.clone();
         // (a tile leaves at most its own rows; without a drafter they would grow with the prompt)
         let (base, held) = (st.pending_mtp_h_base, st.pending_mtp_h.len() / dim);
         let keep = held.min(self.arena.border_rows as usize + 1);
@@ -627,7 +661,6 @@ impl CardStageBackend for DirectStageBackend {
         let ckpt = self.lane_states[lane]
             .checkpoints
             .get(&pos)
-            .cloned()
             .ok_or_else(|| {
                 let held: Vec<u64> = self.lane_states[lane].checkpoints.keys().copied().collect();
                 format!(
@@ -636,27 +669,25 @@ impl CardStageBackend for DirectStageBackend {
                 )
             })?;
         let bound = self.bound_lane(lane)?;
-        if bound.gdp.len() != ckpt.gdp_state.len() {
-            return Err("restore_lane_checkpoint GDP block count mismatch".into());
+        // TODO(proof #1217): validate the entire restore before the first DMA.
+        // Borrow the saved bytes. Only the two mutable cursors need their own copy.
+        let parts = ckpt.restore_parts(&bound, pos)?;
+        if let Err(e) = Self::upload_parts(&self.shared, &mut self.step_profile, &parts) {
+            // A failed transfer can leave an incomplete mix of two prefixes.
+            self.lane_states[lane] = LaneRuntimeState::new(bound.gdp.len());
+            return Err(e);
         }
-        for (i, g) in bound.gdp.iter().enumerate() {
-            self.upload_bytes(g.state, &ckpt.gdp_state[i])?;
-            self.upload_bytes(g.conv, &ckpt.gdp_conv[i])?;
-            if let (Some(span), Some(bytes)) = (g.kp, ckpt.gdp_kp[i].as_ref()) {
-                self.upload_bytes(span, bytes)?;
-            }
-            if let (Some(span), Some(bytes)) = (g.p, ckpt.gdp_p[i].as_ref()) {
-                self.upload_bytes(span, bytes)?;
-            }
-        }
+        let conv_slot = ckpt.conv_slot.clone();
+        let mtp_h_base = ckpt.mtp_h_base;
+        let mtp_h = ckpt.mtp_h.clone();
         let st = &mut self.lane_states[lane];
         st.checkpoints.retain(|&k, _| k <= pos);
         st.pos = pos;
-        st.conv_slot = ckpt.conv_slot;
+        st.conv_slot = conv_slot;
         st.mtp_pos = pos.saturating_sub(1);
         st.rollback_snap = None;
-        st.pending_mtp_h_base = ckpt.mtp_h_base;
-        st.pending_mtp_h = ckpt.mtp_h;
+        st.pending_mtp_h_base = mtp_h_base;
+        st.pending_mtp_h = mtp_h;
         st.soft_embeddings.retain(|&p, _| p < pos);
         Ok(())
     }

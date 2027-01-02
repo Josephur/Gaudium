@@ -231,9 +231,75 @@ pub fn kv_rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64) -> Resul
     Ok((off, len))
 }
 
+/// Live alternating slot `(pos / chunk) % slots` and intra-chunk pending rows `pos % chunk`
+/// (`0` on a chunk boundary, `1..chunk` inside a partial chunk) for `chunk > 0` and
+/// `slots in 1..=2`.
+#[inline]
+pub const fn kv_chunk_slot(pos: u64, slots: u64, chunk: u64) -> Option<(u64, u64)> {
+    if chunk == 0 || (slots != 1 && slots != 2) {
+        return None;
+    }
+    let slot = if slots == 1 { 0 } else { (pos / chunk) % 2 };
+    Some((slot, pos % chunk))
+}
+
+/// Offset and length of slot `slot` inside a buffer of `bytes` bytes evenly partitioned into
+/// `slots` non-empty slots (`slots > 0`, `slot < slots`, `bytes > 0`, `bytes % slots == 0`).
+/// Reuses `kv_rows_span`.
+#[inline]
+pub fn kv_slot_span(slot: u64, slots: u64, bytes: u64) -> Option<(u64, u64)> {
+    if slots == 0 || slot >= slots || bytes == 0 || bytes % slots != 0 {
+        return None;
+    }
+    kv_rows_span(slot, 1, bytes / slots, bytes).ok()
+}
+
 /// The bytes of the next copy of a read of `len` bytes with `done` of them copied, through a
 /// staging buffer of `piece` bytes.
 #[inline]
 pub fn kv_piece_len(done: u64, len: u64, piece: u64) -> u64 {
     (piece).min((len).saturating_sub(done))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_chunk_slot_and_slot_span_bounds() {
+        for (pos, slots, want) in [
+            (0, 1, Some((0, 0))),
+            (0, 2, Some((0, 0))),
+            (1, 2, Some((0, 1))),
+            (15, 2, Some((0, 15))),
+            (16, 1, Some((0, 0))),
+            (16, 2, Some((1, 0))),
+            (17, 2, Some((1, 1))),
+            (31, 2, Some((1, 15))),
+            (32, 2, Some((0, 0))),
+            (10_143, 2, Some((1, 15))),
+            (10_144, 2, Some((0, 0))),
+            (13_216, 2, Some((0, 0))),
+            (13_262, 2, Some((0, 14))),
+            (u64::MAX, 2, Some((1, 15))),
+            (0, 0, None),
+            (0, 3, None),
+        ] {
+            assert_eq!(kv_chunk_slot(pos, slots, 16), want, "pos={pos} slots={slots}");
+        }
+        assert_eq!(kv_chunk_slot(0, 2, 0), None);
+
+        // Nano GDP spans: S (2 x 768 KiB), conv (16 x 198 KiB), KP (2 x 1344 KiB), P (2 x 384 KiB).
+        for (slots, each) in [(2u64, 768 << 10), (16, 198 << 10), (2, 1344 << 10), (2, 384 << 10)] {
+            let total = slots * each;
+            for s in 0..slots {
+                assert_eq!(kv_slot_span(s, slots, total), Some((s * each, each)));
+            }
+            assert_eq!(kv_slot_span(slots, slots, total), None);
+            assert_eq!(kv_slot_span(0, slots, total + 1), None);
+        }
+        assert_eq!(kv_slot_span(0, 0, 128), None);
+        assert_eq!(kv_slot_span(0, 1, 0), None);
+        assert_eq!(kv_slot_span(0, 1, u64::MAX), Some((0, u64::MAX)));
+    }
 }

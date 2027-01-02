@@ -68,8 +68,12 @@ build check.
 Admission selects the longest available exact prefix across the lane, shared RAM and disk,
 in that order on ties. At least one input token must remain for live logits. A new file stores
 only the IDs of the rows it covers. The last stage primes the next shifted token from the
-incoming request, so a new question can start immediately after a saved document. Version 3
-uses a new key. Older NemoChonk files cannot be reused, even with the build check relaxed.
+incoming request, so a new question can start immediately after a saved document.
+
+Version 4 stores the active recurrent matrix and the convolution slot recorded for each
+block. A checkpoint inside a 16-token chunk also saves the pending columns of the active
+grid. At a chunk boundary no pending columns are needed. The new key excludes older
+NemoChonk files even with `--prompt-store-any-build`.
 
 RAM and disk share a manifest containing the prefix digest, shifted position, snapshot epoch,
 row bytes and the ordered byte count for each rank. The coordinator checks the epoch, rank

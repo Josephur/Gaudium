@@ -10,7 +10,7 @@ enum Field {
     Slots,
     Hidden,
     State(usize, Span),
-    Conv(usize, Span),
+    Conv(usize),
     Kp(usize, Span),
     P(usize, Span),
     Rows(Span),
@@ -20,7 +20,6 @@ impl Field {
     fn span(self) -> Option<Span> {
         match self {
             Self::State(_, s)
-            | Self::Conv(_, s)
             | Self::Kp(_, s)
             | Self::P(_, s)
             | Self::Rows(s) => Some(s),
@@ -31,7 +30,7 @@ impl Field {
     fn saved(self, c: &LaneGdpCheckpoint) -> Option<&[u8]> {
         match self {
             Self::State(i, _) => Some(&c.gdp_state[i]),
-            Self::Conv(i, _) => Some(&c.gdp_conv[i]),
+            Self::Conv(i) => Some(&c.gdp_conv[i]),
             Self::Kp(i, _) => c.gdp_kp[i].as_deref(),
             Self::P(i, _) => c.gdp_p[i].as_deref(),
             _ => None,
@@ -63,9 +62,12 @@ impl Layout {
             (Field::Slots, bound.gdp.len() as u64 * 4),
             (Field::Hidden, hidden as u64 * 2),
         ];
-        for (i, g) in bound.gdp.iter().enumerate() {
+        for (i, block) in bound.gdp.iter().enumerate() {
+            // All ring slots have the same size. The import reads their actual
+            // indices from Slots before writing the first convolution byte.
+            let g = block.checkpoint(u64::from(pos), 0).map_err(|e| e.to_string())?;
             fields.push((Field::State(i, g.state), g.state.bytes()));
-            fields.push((Field::Conv(i, g.conv), g.conv.bytes()));
+            fields.push((Field::Conv(i), g.conv.bytes()));
             if let Some(s) = g.kp {
                 fields.push((Field::Kp(i, s), s.bytes()));
             }
@@ -318,10 +320,13 @@ fn copy_part(
                             *dst = u16::from_le_bytes(raw.try_into().unwrap());
                         }
                     }
-                    _ => io.write_to_card(
-                        region(base, field.span().unwrap(), from, input.len())?,
-                        input,
-                    )?,
+                    _ => {
+                        let target = match field {
+                            Field::Conv(i) => bound.gdp[i].conv_slot(st.conv_slot[i]).map_err(|e| e.to_string())?,
+                            _ => field.span().ok_or("missing prefix field")?,
+                        };
+                        io.write_to_card(region(base, target, from, input.len())?, input)?;
+                    }
                 }
                 Ok(())
             })?;
@@ -384,13 +389,7 @@ mod tests {
                             let recurrent = bound
                                 .gdp
                                 .iter()
-                                .map(|g| {
-                                    g.state.bytes()
-                                        + g.conv.bytes()
-                                        + g.kp.unwrap().bytes()
-                                        + g.p.unwrap().bytes()
-                                        + 4
-                                })
+                                .map(|g| g.state_slot_bytes + g.conv_slot_bytes + 4)
                                 .sum::<u64>();
                             assert_eq!(
                                 layout.total,
@@ -425,6 +424,49 @@ mod tests {
                         }
                         assert!(Layout::new(&bound, pos, pos, plan.dim as usize).is_err());
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cache_ram_saves_only_the_live_slots_across_chunk_boundaries() {
+        for spec in [nano_spec_for_tests(), flash_spec_for_tests()] {
+            for drafted in [false, true] {
+                let cfg = StateLayoutConfig::from_spec(&spec, 4096, 2, drafted);
+                let plan = LaneStatePlan::plan(&spec, &cfg).unwrap();
+                let backing = Arena::hbm(0x1001_6000_8000_0000, plan.total_lanes_bytes.next_multiple_of(4096)).unwrap().backing();
+                let bound = plan.bind_lane(plan.lane_span(backing, 1).unwrap()).unwrap();
+                assert!(!bound.gdp.is_empty());
+                for g in &bound.gdp {
+                    let slots = u64::from(g.slots);
+                    let conv = g.conv_total_slots() - 1;
+                    assert!(g.checkpoint(16, conv + 1).is_err());
+                    for pos in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+                        let saved = g.checkpoint(pos, conv).unwrap();
+                        let index = (pos / 16) % slots;
+                        assert_eq!(saved.state, g.state_slot(index as u32).unwrap());
+                        assert_eq!(saved.conv, g.conv_slot(conv).unwrap());
+                        for (grid, active) in [(g.kp, saved.kp), (g.p, saved.p)] {
+                            let grid = grid.unwrap();
+                            let stride = grid.bytes() / slots;
+                            let want = (pos % 16 != 0).then(|| grid.subspan(index * stride, stride).unwrap());
+                            assert_eq!(active, want);
+                        }
+                    }
+                }
+                // The fixed header can grow or shrink. Only append-only rows
+                // carry over when the next prompt lands on the opposite side.
+                for (a, b) in [(16, 17), (31, 32), (32, 47), (47, 48), (49, 63)] {
+                    let old = Layout::new(&bound, a, a - 1, plan.dim as usize).unwrap();
+                    let mut new = Layout::new(&bound, b, b - 1, plan.dim as usize).unwrap();
+                    let (before, after) = (old.total - old.rows_bytes, new.total - new.rows_bytes);
+                    assert_eq!(before.cmp(&after), (a % 16 != 0).cmp(&(b % 16 != 0)));
+                    let total = new.total;
+                    let delta = new.delta(&old).unwrap();
+                    assert_eq!(delta[..8], before.to_le_bytes());
+                    assert_eq!(delta[8..16], after.to_le_bytes());
+                    assert_eq!(new.total + old.rows_bytes, total);
                 }
             }
         }
@@ -504,102 +546,126 @@ mod tests {
             sparse: vec![],
             mtp: vec![],
         };
-        let mut layout = Layout::new(&bound, 32, 30, 2).unwrap();
-        layout.fields[1].1 = 8;
-        layout.hidden = 4;
-        layout
-            .fields
-            .push((Field::Rows(base.subspan(512, size).unwrap()), size));
-        layout.total += size + 8;
-        layout.rows_bytes = size;
-        let mut st = LaneRuntimeState::new(1);
-        st.pos = 39;
-        st.checkpoints.insert(
-            32,
-            LaneGdpCheckpoint {
-                conv_slot: vec![1],
-                gdp_state: vec![vec![1; 128]],
-                gdp_conv: vec![vec![2; 128]],
-                gdp_kp: vec![Some(vec![3; 128])],
-                gdp_p: vec![Some(vec![4; 128])],
-                mtp_h_base: 29,
-                mtp_h: vec![11, 12, 13, 14, 15, 16],
-            },
-        );
-        let mut io = Memory(vec![9; size as usize + 4096]);
-        let copy = |io: &mut Memory, st: &mut LaneRuntimeState, op| {
-            copy_part(
-                io,
+        for (pos, slot, pending) in [(32, 0, false), (51, 1, true)] {
+            check_codec(&bound, base, size, pos, slot, pending);
+        }
+        assert!(region(span(0), span(128), 0, 1).is_err());
+
+        fn check_codec(bound: &BoundLaneState, base: Span, size: u64, pos: u64, slot: usize, pending: bool) {
+            let valid = pos - 2;
+            let mut layout = Layout::new(bound, pos, valid, 2).unwrap();
+            layout.fields[1].1 = 8;
+            layout.hidden = 4;
+            layout
+                .fields
+                .push((Field::Rows(base.subspan(512, size).unwrap()), size));
+            layout.total += size + 8;
+            layout.rows_bytes = size;
+            let mut st = LaneRuntimeState::new(1);
+            st.pos = pos + 7;
+            st.checkpoints.insert(
+                pos,
+                LaneGdpCheckpoint {
+                    conv_slot: vec![1],
+                    gdp_state: vec![vec![1; 64]],
+                    gdp_conv: vec![vec![2; 64]],
+                    gdp_kp: vec![pending.then(|| vec![3; 64])],
+                    gdp_p: vec![pending.then(|| vec![4; 64])],
+                    mtp_h_base: valid - 1,
+                    mtp_h: vec![11, 12, 13, 14, 15, 16],
+                },
+            );
+            let saved = st.checkpoints.get(&pos).unwrap();
+            let parts = saved.restore_parts(bound, pos).unwrap();
+            assert_eq!(parts.len(), if pending { 4 } else { 2 });
+            assert_eq!(parts[0].0, base.subspan(64 * slot as u64, 64).unwrap());
+            assert_eq!(parts[1].0, base.subspan(192, 64).unwrap());
+            let mut bad = saved.clone();
+            bad.gdp_p[0] = Some(vec![0; 63]);
+            assert!(bad.restore_parts(bound, pos).is_err());
+            bad.gdp_p[0] = (!pending).then(|| vec![0; 64]);
+            assert!(bad.restore_parts(bound, pos).is_err());
+            let mut io = Memory(vec![9; size as usize + 4096]);
+            let copy = |io: &mut Memory, st: &mut LaneRuntimeState, op| {
+                copy_part(
+                    io,
+                    base,
+                    bound,
+                    &layout,
+                    st,
+                    PrefixPart {
+                        lane: 0,
+                        pos,
+                        valid,
+                        op,
+                    },
+                )
+            };
+            let first = copy(&mut io, &mut st, PrefixOp::Read { offset: 0 }).unwrap();
+            let last = copy(&mut io, &mut st, PrefixOp::Read { offset: size }).unwrap();
+            // Poison the parent's rows after the full read. The compact request
+            // must refresh every state byte but never fetch those poisoned rows.
+            let half = size / 2;
+            let mut old = Layout::new(bound, 16, 15, 2).unwrap();
+            old.fields
+                .push((Field::Rows(base.subspan(512, half).unwrap()), half));
+            old.rows_bytes = half;
+            old.total += half;
+            let mut compact = Layout {
+                fields: layout.fields.clone(),
+                total: layout.total,
+                hidden: layout.hidden,
+                rows_bytes: layout.rows_bytes,
+            };
+            compact.delta(&old).unwrap();
+            io.0[512..512 + half as usize].fill(77);
+            let delta = copy_part(
+                &mut io,
                 base,
-                &bound,
-                &layout,
-                st,
+                bound,
+                &compact,
+                &mut st,
                 PrefixPart {
                     lane: 0,
-                    pos: 32,
-                    valid: 30,
-                    op,
+                    pos,
+                    valid,
+                    op: PrefixOp::Read { offset: 0 },
                 },
             )
-        };
-        let first = copy(&mut io, &mut st, PrefixOp::Read { offset: 0 }).unwrap();
-        let last = copy(&mut io, &mut st, PrefixOp::Read { offset: size }).unwrap();
-        // Poison the parent's rows after the full read. The compact request
-        // must refresh every state byte but never fetch those poisoned rows.
-        let half = size / 2;
-        let mut old = Layout::new(&bound, 16, 15, 2).unwrap();
-        old.fields
-            .push((Field::Rows(base.subspan(512, half).unwrap()), half));
-        old.rows_bytes = half;
-        old.total += half;
-        let mut compact = Layout {
-            fields: layout.fields.clone(),
-            total: layout.total,
-            hidden: layout.hidden,
-            rows_bytes: layout.rows_bytes,
-        };
-        compact.delta(&old).unwrap();
-        io.0[512..512 + half as usize].fill(77);
-        let delta = copy_part(
-            &mut io,
-            base,
-            &bound,
-            &compact,
-            &mut st,
-            PrefixPart {
-                lane: 0,
-                pos: 32,
-                valid: 30,
-                op: PrefixOp::Read { offset: 0 },
-            },
-        )
-        .unwrap();
-        let state = (layout.total - layout.rows_bytes) as usize;
-        assert_eq!(delta.bytes.len(), state + half as usize);
-        assert_eq!(delta.bytes[..state], first.bytes[..state]);
-        assert!(delta.bytes[state..].iter().all(|&v| v == 9));
-        let write = |offset, bytes: Vec<u8>| PrefixOp::Write {
-            offset,
-            total: layout.total,
-            bytes: bytes.into(),
-        };
-        io.0.fill(0);
-        assert!(copy(&mut io, &mut st, write(size, last.bytes.clone())).is_err());
-        let mut invalid = first.bytes.clone();
-        invalid[0] = 2;
-        assert!(copy(&mut io, &mut st, write(0, invalid)).is_err());
-        copy(&mut io, &mut st, write(0, first.bytes)).unwrap();
-        assert_eq!(st.pos, 0);
-        assert!(st.checkpoints.is_empty());
-        copy(&mut io, &mut st, write(size, last.bytes)).unwrap();
-        assert_eq!((st.pos, st.mtp_pos, st.pending_mtp_h_base), (32, 30, 30));
-        assert_eq!(st.conv_slot, [1]);
-        assert_eq!(st.pending_mtp_h, [13, 14, 15, 16]);
-        for (i, field) in io.0[..512].chunks_exact(128).enumerate() {
-            assert!(field.iter().all(|&b| b == i as u8 + 1));
+            .unwrap();
+            let state = (layout.total - layout.rows_bytes) as usize;
+            assert_eq!(delta.bytes.len(), state + half as usize);
+            assert_eq!(delta.bytes[..state], first.bytes[..state]);
+            assert!(delta.bytes[state..].iter().all(|&v| v == 9));
+            let write = |offset, bytes: Vec<u8>| PrefixOp::Write {
+                offset,
+                total: layout.total,
+                bytes: bytes.into(),
+            };
+            io.0.fill(0);
+            assert!(copy(&mut io, &mut st, write(size, last.bytes.clone())).is_err());
+            let mut invalid = first.bytes.clone();
+            invalid[0] = 2;
+            assert!(copy(&mut io, &mut st, write(0, invalid)).is_err());
+            copy(&mut io, &mut st, write(0, first.bytes)).unwrap();
+            assert_eq!(st.pos, 0);
+            assert!(st.checkpoints.is_empty());
+            copy(&mut io, &mut st, write(size, last.bytes)).unwrap();
+            assert_eq!((st.pos, st.mtp_pos, st.pending_mtp_h_base), (pos, valid, valid));
+            assert_eq!(st.conv_slot, [1]);
+            assert_eq!(st.pending_mtp_h, [13, 14, 15, 16]);
+            assert_eq!(io.0[slot * 64..][..64], [1; 64]);
+            assert_eq!(io.0[(1 - slot) * 64..][..64], [0; 64]);
+            assert_eq!(io.0[128..192], [0; 64]);
+            assert_eq!(io.0[192..256], [2; 64]);
+            for (start, byte) in [(256, 3), (384, 4)] {
+                for index in 0..2 {
+                    let value = if pending && index == slot { byte } else { 0 };
+                    assert_eq!(io.0[start + 64 * index..][..64], [value; 64]);
+                }
+            }
+            assert!(io.0[512..512 + PREFIX_CHUNK].iter().all(|&b| b == 9));
+            assert!(io.0[512 + PREFIX_CHUNK..].iter().all(|&b| b == 0));
         }
-        assert!(io.0[512..512 + PREFIX_CHUNK].iter().all(|&b| b == 9));
-        assert!(io.0[512 + PREFIX_CHUNK..].iter().all(|&b| b == 0));
-        assert!(region(span(0), span(128), 0, 1).is_err());
     }
 }

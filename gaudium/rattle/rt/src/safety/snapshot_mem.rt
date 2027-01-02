@@ -308,6 +308,74 @@ pub(crate) fn rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64) -> R
     if len > 0 && range_inside(off, len, bytes) { Rows { ok: true, off, len } } else { none }
 }
 
+/// Live alternating slot and intra-chunk pending row count at a position, or invalid geometry.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ChunkSlot {
+    pub(crate) ok: bool,
+    pub(crate) slot: u64,
+    pub(crate) pending: u64,
+}
+
+/// `kv_chunk_slot`: live alternating slot `(pos / chunk) % slots` and optional pending chunk rows
+/// `pos % chunk` (`0` on a chunk boundary, `1..chunk` inside a partial chunk) for `chunk > 0` and
+/// `slots in 1..=2`.
+pub(crate) fn chunk_slot(pos: u64, slots: u64, chunk: u64) -> ChunkSlot
+    ensures valid_inputs { result.ok ≡ true → (0 < chunk) × ((slots ≡ 1) ⊎ (slots ≡ 2)) }
+    ensures in_bounds { result.ok ≡ true → (result.slot < slots) × (result.pending < chunk) }
+    ensures single_slot { result.ok ≡ true → slots ≡ 1 → result.slot ≡ 0 }
+    ensures dual_slot { result.ok ≡ true → slots ≡ 2 → result.slot ≡ (pos / chunk) % 2 }
+    ensures exact_pending { result.ok ≡ true → result.pending ≡ pos % chunk }
+    ensures aligned_empty { result.ok ≡ true → pos % chunk ≡ 0 → result.pending ≡ 0 }
+    ensures partial_nonempty { result.ok ≡ true → 0 < pos % chunk → (0 < result.pending) × (result.pending < chunk) }
+    ensures refused {
+        result.ok ≡ false →
+        ((chunk ≡ 0) ⊎ (slots ≡ 0) ⊎ (2 < slots)) × (result.slot ≡ 0) × (result.pending ≡ 0)
+    }
+    ensures complete { 0 < chunk → (slots ≡ 1) ⊎ (slots ≡ 2) → result.ok ≡ true }
+{
+    let none = ChunkSlot { ok: false, slot: 0, pending: 0 };
+    if chunk == 0 || (slots != 1 && slots != 2) {
+        return none;
+    }
+    let slot = if slots == 1 { 0 } else { (pos / chunk) % 2 };
+    ChunkSlot { ok: true, slot, pending: pos % chunk }
+}
+
+/// `kv_slot_span`: byte interval `(off, len)` of slot `slot` inside a buffer of `bytes` bytes
+/// evenly partitioned into `slots` non-empty slots (`slots > 0`, `slot < slots`, `bytes > 0`,
+/// `bytes % slots == 0`). Reuses `rows_span`.
+pub(crate) fn slot_span(slot: u64, slots: u64, bytes: u64) -> Rows
+    ensures valid_inputs { result.ok ≡ true → (0 < slots) × (slot < slots) × (0 < bytes) × (bytes % slots ≡ 0) }
+    ensures exact_slot {
+        result.ok ≡ true →
+        (result.len ≡ bytes / slots) × (result.off ≡ slot * result.len) × (slots * result.len ≡ bytes)
+    }
+    ensures inside { result.ok ≡ true → (0 < result.len) × (result.off + result.len ≤ bytes) }
+    ensures disjoint_after {
+        (other : ℕ) → result.ok ≡ true → slot < other → result.off + result.len ≤ other * result.len
+    }
+    ensures disjoint_before {
+        (other : ℕ) → result.ok ≡ true → other < slot → (other + 1) * result.len ≤ result.off
+    }
+    ensures refused {
+        result.ok ≡ false →
+        ((slots ≡ 0) ⊎ (slots ≤ slot) ⊎ (bytes ≡ 0) ⊎ (0 < bytes % slots)) × (result.off ≡ 0) × (result.len ≡ 0)
+    }
+    ensures complete { 0 < slots → slot < slots → 0 < bytes → bytes % slots ≡ 0 → result.ok ≡ true }
+{
+    let none = Rows { ok: false, off: 0, len: 0 };
+    if slots == 0 || slot >= slots || bytes == 0 || bytes % slots != 0 {
+        return none;
+    }
+    let each = bytes / slots;
+    prove! { slots * each ≡ bytes };
+    prove! { 0 < each };
+    prove! { (slot + 1) * each ≤ slots * each };
+    prove! { (other : ℕ) → other < slot → (other + 1) * each ≤ slot * each };
+    rows_span(slot, 1, each, bytes)
+}
+
 /// `code_slots_left`: the kernels that may still be staged into the `total` pages that they share with commands, at 16
 /// pages each, with one and a half times the `control` pages kept for commands, and 2,048 at least.
 pub(crate) fn code_slots_left(total: u64, control: u64) -> u64
@@ -424,6 +492,16 @@ pub extern "C" fn gr_safety_range_inside(off: u64, len: u64, bytes: u64) -> bool
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_safety_rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64, out: &mut Rows) {
     *out = rows_span(start, count, row_bytes, bytes);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_chunk_slot(pos: u64, slots: u64, chunk: u64, out: &mut ChunkSlot) {
+    *out = chunk_slot(pos, slots, chunk);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_slot_span(slot: u64, slots: u64, bytes: u64, out: &mut Rows) {
+    *out = slot_span(slot, slots, bytes);
 }
 
 #[unsafe(no_mangle)]
