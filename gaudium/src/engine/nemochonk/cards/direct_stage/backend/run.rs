@@ -238,14 +238,20 @@ impl DirectStageBackend {
     }
 
     pub(in crate::engine::nemochonk::cards::direct_stage) fn upload_bytes(&mut self, dst: Span, bytes: &[u8]) -> Result<(), String> {
+        Self::upload_parts(&self.shared, &mut self.step_profile, &[(dst, bytes)])
+    }
+
+    pub(super) fn upload_parts(
+        shared: &SharedCardSession, profile: &mut StageStepProfile, parts: &[(Span, &[u8])],
+    ) -> Result<(), String> {
         let t0 = Instant::now();
-        let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+        let mut guard = shared.lock().map_err(|_| "SharedCardSession poisoned")?;
         let live = guard
             .as_mut()
             .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
-        let r = live.upload_span(dst, bytes);
-        self.step_profile.upload_us += t0.elapsed().as_secs_f64() * 1e6;
-        r
+        let result = parts.iter().try_for_each(|&(dst, bytes)| live.upload_span(dst, bytes));
+        profile.upload_us += t0.elapsed().as_secs_f64() * 1e6;
+        result
     }
 
     pub(in crate::engine::nemochonk::cards::direct_stage) fn download_bytes(&mut self, src: Span) -> Result<Vec<u8>, String> {

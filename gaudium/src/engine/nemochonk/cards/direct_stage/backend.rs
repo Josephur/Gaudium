@@ -8,6 +8,33 @@ use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
 use super::*;
 use crate::engine::multi_card::worker::WorkerCmd;
 
+impl LaneGdpCheckpoint {
+    fn restore_parts(&self, bound: &BoundLaneState, pos: u64) -> Result<Vec<(Span, &[u8])>, String> {
+        if [self.gdp_state.len(), self.gdp_conv.len(), self.gdp_kp.len(), self.gdp_p.len(), self.conv_slot.len()]
+            .into_iter().any(|n| n != bound.gdp.len())
+        {
+            return Err("restore_lane_checkpoint GDP block count mismatch".into());
+        }
+        let mut parts = Vec::new();
+        for (i, block) in bound.gdp.iter().enumerate() {
+            let g = block.checkpoint(pos, self.conv_slot[i]).map_err(|e| e.to_string())?;
+            for (span, data) in [
+                (Some(g.state), Some(self.gdp_state[i].as_slice())),
+                (Some(g.conv), Some(self.gdp_conv[i].as_slice())),
+                (g.kp, self.gdp_kp[i].as_deref()),
+                (g.p, self.gdp_p[i].as_deref()),
+            ] {
+                match (span, data) {
+                    (Some(dst), Some(bytes)) if dst.bytes() == bytes.len() as u64 => parts.push((dst, bytes)),
+                    (None, None) => {}
+                    _ => return Err(format!("invalid GDP checkpoint payload for block {i}")),
+                }
+            }
+        }
+        Ok(parts)
+    }
+}
+
 /// The parts of the caller's HBM arena that belong to this rank.
 fn stage_hbm_report(
     arena: &StageArenaPlan, vision: u64, transport: u64, readers: u64,
@@ -634,7 +661,6 @@ impl CardStageBackend for DirectStageBackend {
         let ckpt = self.lane_states[lane]
             .checkpoints
             .get(&pos)
-            .cloned()
             .ok_or_else(|| {
                 let held: Vec<u64> = self.lane_states[lane].checkpoints.keys().copied().collect();
                 format!(
@@ -643,33 +669,25 @@ impl CardStageBackend for DirectStageBackend {
                 )
             })?;
         let bound = self.bound_lane(lane)?;
-        if [ckpt.gdp_state.len(), ckpt.gdp_conv.len(), ckpt.gdp_kp.len(), ckpt.gdp_p.len(), ckpt.conv_slot.len()]
-            .into_iter().any(|n| n != bound.gdp.len())
-        {
-            return Err("restore_lane_checkpoint GDP block count mismatch".into());
+        // TODO(proof #1217): validate the entire restore before the first DMA.
+        // Borrow the saved bytes. Only the two mutable cursors need their own copy.
+        let parts = ckpt.restore_parts(&bound, pos)?;
+        if let Err(e) = Self::upload_parts(&self.shared, &mut self.step_profile, &parts) {
+            // A failed transfer can leave an incomplete mix of two prefixes.
+            self.lane_states[lane] = LaneRuntimeState::new(bound.gdp.len());
+            return Err(e);
         }
-        for (i, block) in bound.gdp.iter().enumerate() {
-            let g = block.checkpoint(pos, ckpt.conv_slot[i]).map_err(|e| e.to_string())?;
-            if g.kp.is_some() != ckpt.gdp_kp[i].is_some() || g.p.is_some() != ckpt.gdp_p[i].is_some() {
-                return Err("checkpoint pending grid mismatch".into());
-            }
-            self.upload_bytes(g.state, &ckpt.gdp_state[i])?;
-            self.upload_bytes(g.conv, &ckpt.gdp_conv[i])?;
-            if let (Some(span), Some(bytes)) = (g.kp, ckpt.gdp_kp[i].as_ref()) {
-                self.upload_bytes(span, bytes)?;
-            }
-            if let (Some(span), Some(bytes)) = (g.p, ckpt.gdp_p[i].as_ref()) {
-                self.upload_bytes(span, bytes)?;
-            }
-        }
+        let conv_slot = ckpt.conv_slot.clone();
+        let mtp_h_base = ckpt.mtp_h_base;
+        let mtp_h = ckpt.mtp_h.clone();
         let st = &mut self.lane_states[lane];
         st.checkpoints.retain(|&k, _| k <= pos);
         st.pos = pos;
-        st.conv_slot = ckpt.conv_slot;
+        st.conv_slot = conv_slot;
         st.mtp_pos = pos.saturating_sub(1);
         st.rollback_snap = None;
-        st.pending_mtp_h_base = ckpt.mtp_h_base;
-        st.pending_mtp_h = ckpt.mtp_h;
+        st.pending_mtp_h_base = mtp_h_base;
+        st.pending_mtp_h = mtp_h;
         st.soft_embeddings.retain(|&p, _| p < pos);
         Ok(())
     }

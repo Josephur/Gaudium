@@ -723,11 +723,11 @@ impl BoundGdpBlock {
         }
         let pending = |grid: Option<Span>| -> Result<Option<Span>> {
             let Some(span) = grid else { return Ok(None) };
+            let (offset, bytes) = crate::decisions::kv_slot_span(slot, slots, span.bytes())
+                .ok_or("invalid GDP pending grid extent")?;
             if rows == 0 {
                 return Ok(None);
             }
-            let (offset, bytes) = crate::decisions::kv_slot_span(slot, slots, span.bytes())
-                .ok_or("invalid GDP pending grid extent")?;
             Ok(Some(span.subspan(offset, bytes)?))
         };
         Ok(GdpCheckpointSpans {
@@ -737,7 +737,6 @@ impl BoundGdpBlock {
             p: pending(self.p)?,
         })
     }
-
 
     /// Active recurrent matrix `S` span for slot `slot` (`0` or `1`).
     pub fn state_slot(&self, slot: u32) -> Result<Span> {
