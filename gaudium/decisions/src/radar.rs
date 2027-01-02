@@ -166,3 +166,20 @@ fn live_key_view_requires_bf16_single_group_and_padded_capacity_fit() {
         }
     }
 }
+
+/// Acknowledge the end on exactly the stages that saw this request.
+/// Before Begin, only a successful key prefill creates an owner obligation.
+#[inline]
+pub fn rd_observer_end(prepared: bool, begun: bool, owner: bool) -> bool {
+    begun || (prepared && owner)
+}
+
+#[test]
+fn key_prefill_end_only_goes_to_started_stages() {
+    for owner in [false, true] {
+        assert!(!rd_observer_end(false, false, owner));
+        assert_eq!(rd_observer_end(true, false, owner), owner);
+        assert!(rd_observer_end(false, true, owner));
+        assert!(rd_observer_end(true, true, owner));
+    }
+}

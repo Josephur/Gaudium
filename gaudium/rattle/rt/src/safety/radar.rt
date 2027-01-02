@@ -386,3 +386,18 @@ pub extern "C" fn gr_radar_live_key_bytes(
 ) -> u64 {
     live_key_bytes(bf16, groups, context_rows, capacity_rows, chunk_rows, row_bytes)
 }
+
+/// The caller sets prepared only after the reader acknowledged Prefill
+/// and begun only after every stage acknowledged Begin.
+pub(crate) fn observer_end(prepared: bool, begun: bool, owner: bool) -> bool
+    ensures all_started { begun ≡ true → result ≡ true }
+    ensures owner_started { prepared ≡ true → owner ≡ true → result ≡ true }
+    ensures no_stray_end { begun ≡ false → result ≡ true → (prepared ≡ true) × (owner ≡ true) }
+{
+    begun || (prepared && owner)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_observer_end(prepared: bool, begun: bool, owner: bool) -> bool {
+    observer_end(prepared, begun, owner)
+}

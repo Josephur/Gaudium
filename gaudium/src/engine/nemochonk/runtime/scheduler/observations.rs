@@ -8,6 +8,21 @@ use crate::engine::multi_card::worker::Observation;
 use crate::nic::insight::InsightTap;
 use std::io::{self, Read};
 
+/// Set only after a worker acknowledges the corresponding command. A
+/// prompt-only request can record a completion time without starting readers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Started {
+    None,
+    Owner,
+    All,
+}
+
+impl Started {
+    pub(super) fn needs_end(self, owner: bool) -> bool {
+        crate::decisions::rd_observer_end(self == Self::Owner, self == Self::All, owner)
+    }
+}
+
 fn readout(mut bytes: &[u8], tap: Option<&InsightTap>, emitted: usize) -> io::Result<()> {
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "unexpected committed readout");
     while let Some((&tag, rest)) = bytes.split_first() {
@@ -105,7 +120,7 @@ pub(super) fn send(
     // Before Begin only the owner has heard of the request. A cancelled
     // read must release that owner without ending any peer's observation.
     let owner_only = matches!(event, Observation::Prefill)
-        || (matches!(event, Observation::End) && a.first_token_at.is_none());
+        || (matches!(event, Observation::End) && !a.observers.needs_end(false));
     if owner_only {
         let rank = reader.ok_or("no radar owner")?;
         if !receive(dispatch(rank, event)?)?.is_empty() {

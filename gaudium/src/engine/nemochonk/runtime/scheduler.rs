@@ -936,8 +936,8 @@ struct ActiveLane {
     first_token_at: Option<Instant>,
     /// Next prompt index to inject into stage 0.
     prompt_injected: usize,
-    /// An owner-only Prefill needs an End on cancellation even before Begin.
-    preparing_keys: bool,
+    /// Stages that acknowledged this request before retirement.
+    observers: observations::Started,
     /// Prompt tokens fully committed at stage `N - 1`.
     prompt_committed: usize,
     /// Prefix tokens reused from this lane's prior state without re-prefill.
@@ -1993,7 +1993,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             host_report,
                             started_at,
                             first_token_at: None,
-                            prompt_injected: reused, preparing_keys: false,
+                            prompt_injected: reused, observers: observations::Started::None,
                             prompt_committed: reused,
                             reused_tokens: reused,
                             prefix_lcp: lcp,
@@ -2350,7 +2350,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         host_report,
                         started_at,
                         first_token_at: None,
-                        prompt_injected: reused, preparing_keys: false,
+                        prompt_injected: reused, observers: observations::Started::None,
                         prompt_committed: reused,
                         reused_tokens: reused,
                         prefix_lcp: lcp,
@@ -2409,7 +2409,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         (None, true) => Outcome::Cancelled,
                         (None, false) => Outcome::Done,
                     };
-                    if cfg.observes(a) && (a.first_token_at.is_some() || a.preparing_keys) {
+                    if a.observers.needs_end(true) {
                         if let Err(e) = observations::send(&stage_txs, cfg.reader_rank, &mut next_seq, lane_idx, a, Observation::End) {
                             fatal = Some(e);
                             break 'main;
@@ -2835,7 +2835,9 @@ pub(crate) fn serve_lane_feed_with_vision(
                     // At this point the lane is reset or restored. No summaries
                     // are retained from an earlier owner, even on a cache hit.
                     if cfg.prefill_keys && cfg.max_lanes == 1 && cfg.reader_rank.is_some()
-                        && !active.preparing_keys && active.job.params.insight.is_some()
+                        && active.observers == observations::Started::None
+                        && active.max_tokens() != 0 && (start != 0 || !is_last)
+                        && active.job.params.insight.is_some()
                         && cfg.observes(active)
                     {
                         if let Err(e) = observations::send(
@@ -2844,7 +2846,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             fatal = Some(e);
                             break 'main;
                         }
-                        active.preparing_keys = true;
+                        active.observers = observations::Started::Owner;
                     }
                     active.prompt_injected += take;
                     active.in_flight += 1;
@@ -3375,6 +3377,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                                                                 fatal = Some(e);
                                                                 break 'main;
                                                             }
+                                                            active.observers = observations::Started::All;
                                                         }
                                                         active.first_token_at = Some(Instant::now());
                                                         active.emitted_tokens.push(first_tok);

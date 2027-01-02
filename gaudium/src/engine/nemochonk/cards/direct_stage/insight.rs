@@ -1098,6 +1098,7 @@ mod tests {
     #[test]
     fn step_readers_reject_an_unresolved_proposal_only_in_its_own_lane() {
         let mut obs = Observations {
+            preparing: None,
             share: None, nic: None, capture: None, sequence: 0, hbm: 0,
             lanes: vec![None, Some(Request {
                 tapped: true, id: 9, pos: 512, tap: None, writer: None,

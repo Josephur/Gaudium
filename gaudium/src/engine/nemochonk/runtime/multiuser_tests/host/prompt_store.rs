@@ -1301,3 +1301,71 @@ fn cancelling_leader_or_follower_releases_waiters_and_keeps_other_answers_exact(
         cluster.close_all().unwrap();
     }
 }
+
+#[test]
+fn key_prefill_retires_only_the_stages_that_started() {
+    use crate::engine::multi_card::worker::Observation;
+    use crate::nic::insight::InsightTap;
+    for ranks in [1, 4] {
+        let owner = ranks / 2;
+        let (mut cluster, seen) = cards::cards(prefix_setup(1, false), ranks);
+        seen.reader.set(owner).unwrap();
+        let mut prefix = PrefixTracker::new(1, 1024);
+        // A cancelled read, a zero-token request, an opt-out and two new
+        // readers reuse the same lane. The short read needs no preparation.
+        for (id, rows, out, watched, cancel) in [
+            (11, 2049, 1, true, true),
+            (12, 2049, 0, true, false),
+            (13, 2049, 1, false, false),
+            (14, 2049, 2, true, false),
+            (15, 32, 1, true, false),
+        ] {
+            let stop = Arc::new(AtomicBool::new(false));
+            if cancel {
+                *seen.cancel_tile.lock().unwrap() = Some(stop.clone());
+            }
+            let mut job = snapshot_job(stop);
+            job.id = id;
+            job.prompt = vec![id as i32; rows];
+            job.params.cache_prompt = false;
+            job.params.max_new = out;
+            if watched {
+                job.params.insight = Some(InsightTap::new());
+            }
+            let mut cfg = SchedulerConfig::for_cluster(1, MAX_CTX, 1024, ranks);
+            cfg.committed_observations = true;
+            cfg.reader_rank = Some(owner);
+            cfg.prefill_keys = true;
+            serve_single_with_prefix(&mut cluster, &mut NullDrafter, cfg, job, &mut prefix).unwrap();
+            let trace = std::mem::take(&mut *seen.observed.lock().unwrap());
+            for rank in 0..ranks {
+                let events = trace.iter().filter(|e| e.0 == rank).map(|(_, lane, request, e)| {
+                    assert_eq!((*lane, *request), (0, id));
+                    match e {
+                        Observation::Prefill => "prefill",
+                        Observation::Begin { .. } => "begin",
+                        Observation::Commit { .. } => "commit",
+                        Observation::End => "end",
+                    }
+                }).collect::<Vec<_>>();
+                let mut expected = vec![];
+                if watched && out != 0 {
+                    if rows > 1024 && rank == owner {
+                        expected.push("prefill");
+                    }
+                    if !cancel {
+                        expected.push("begin");
+                        if out > 1 {
+                            expected.push("commit");
+                        }
+                    }
+                    if !expected.is_empty() {
+                        expected.push("end");
+                    }
+                }
+                assert_eq!(events, expected, "request {id} rank {rank}/{ranks}");
+            }
+        }
+        cluster.close_all().unwrap();
+    }
+}

@@ -172,3 +172,17 @@ fn live_key_bytes_matches_rattle() {
     }
     seen.each_at_least(500);
 }
+
+#[test]
+fn key_prefill_end_for_every_flag_combination() {
+    for prepared in [false, true] {
+        for begun in [false, true] {
+            for owner in [false, true] {
+                alike(
+                    || v::rd_observer_end(prepared, begun, owner),
+                    || radar::observer_end(prepared, begun, owner),
+                );
+            }
+        }
+    }
+}

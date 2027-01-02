@@ -2,6 +2,7 @@
 use super::{yes_no, Num};
 
 extern "C" {
+    fn gr_radar_observer_end(prepared: bool, begun: bool, owner: bool) -> bool;
     fn gr_radar_chunks_for(n: u64, tokens: u64) -> Num;
     fn gr_radar_whole_parts(all: u64, part: u64) -> u64;
     fn gr_radar_chunk_ok(tokens: u64, context: u64, cap: u64, kv_chunk: u64, most: u64) -> u8;
@@ -102,4 +103,10 @@ pub fn live_key_bytes(
     row_bytes: u64,
 ) -> u64 {
     unsafe { gr_radar_live_key_bytes(bf16, groups, context_rows, capacity_rows, chunk_rows, row_bytes) }
+}
+
+/// As `rd_observer_end`.
+#[inline]
+pub fn observer_end(prepared: bool, begun: bool, owner: bool) -> bool {
+    unsafe { gr_radar_observer_end(prepared, begun, owner) }
 }
