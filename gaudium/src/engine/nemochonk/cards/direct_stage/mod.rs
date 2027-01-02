@@ -20,6 +20,7 @@ mod heads;
 pub(crate) mod insight;
 mod live_worker;
 pub(in crate::engine::nemochonk) use live_worker::spawn_with_readers;
+pub(in crate::engine::nemochonk::cards) mod mixer_timing;
 mod mixers;
 mod pipeline_check;
 mod prefill;

@@ -1590,6 +1590,13 @@ Engine environment variables:
                         Set at all (0,0), an --ik2-direct model also prints each
                         program it prepares and, at its end, its steps by shape
                         with their mean time.
+  GAUDIUM_NEMO_MIXER_TIMING  walls = print the time of the mixer programs of every cached
+                        NemoChonk prompt tile (index, scan and selection, gather and
+                        attention, recurrence), from the same submissions as without
+                        it. queues=<tile start>[,<tile start>...] also runs the tiles
+                        that start there with queue marks and prints bounds for the
+                        parts that share a program. Read both with
+                        tools/bench/mixer_costs.py. Default 0. For tests only.
   GAUDIUM_DIRECT_ENGINE_TRACE  <file> = of the steps GAUDIUM_DIRECT_STEP_PROF marks
                         on a Direct model, every other one runs unchanged while the
                         card notes when each vector core starts and stops, and the

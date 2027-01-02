@@ -40,7 +40,6 @@ pub(super) struct Recorded {
 }
 
 impl Recorded {
-    #[cfg(feature = "rapid-stage")]
     pub(super) fn file(&self) -> &'static str {
         match &self.kernel {
             Kernel::Named { k, .. } => k.file(),

@@ -171,6 +171,13 @@ pub(super) fn print_tail() {
          \x20                       Set at all (0,0), an --ik2-direct model also prints each\n\
          \x20                       program it prepares and, at its end, its steps by shape\n\
          \x20                       with their mean time.\n\
+         \x20 GAUDIUM_NEMO_MIXER_TIMING  walls = print the time of the mixer programs of every cached\n\
+         \x20                       NemoChonk prompt tile (index, scan and selection, gather and\n\
+         \x20                       attention, recurrence), from the same submissions as without\n\
+         \x20                       it. queues=<tile start>[,<tile start>...] also runs the tiles\n\
+         \x20                       that start there with queue marks and prints bounds for the\n\
+         \x20                       parts that share a program. Read both with\n\
+         \x20                       tools/bench/mixer_costs.py. Default 0. For tests only.\n\
          \x20 GAUDIUM_DIRECT_ENGINE_TRACE  <file> = of the steps GAUDIUM_DIRECT_STEP_PROF marks\n\
          \x20                       on a Direct model, every other one runs unchanged while the\n\
          \x20                       card notes when each vector core starts and stops, and the\n\

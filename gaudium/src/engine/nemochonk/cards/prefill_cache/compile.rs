@@ -9,6 +9,7 @@ use super::layout::{
 use super::options::{PrefillOptions, Reordered};
 use super::plan::plan_cached_stage_prefill;
 use super::record::{fingerprint, launches_in, touches, Recorded, Recorder};
+use super::roles::{Listed, Role, Roles};
 use super::super::window_fit::{undone, PrepareError};
 use crate::engine::{direct_close::all as every, direct_prefix::release, direct_refusal::left_something};
 use crate::engine::direct_abi::Pinned;
@@ -307,7 +308,7 @@ impl PrefillDonor {
 
     /// What may be shared, by [`fingerprint`].
     // TODO(proof #1217): a program of another user is offered only if it touches no user's state.
-    fn programs(&self) -> BTreeMap<u128, Arc<PreparedDag>> {
+    fn programs(&self) -> BTreeMap<u128, (Arc<PreparedDag>, Option<Roles>)> {
         let (own, others) = match self {
             Self::CrossLane(all) => ([].as_slice(), all.as_slice()),
             Self::SameUser { own, others } => (own.as_slice(), others.as_slice()),
@@ -315,9 +316,9 @@ impl PrefillDonor {
         let mut found = BTreeMap::new();
         for (all, other_users) in [(own, false), (others, true)] {
             for fixed in all {
-                for ((&key, dag), &free) in fixed.dag_keys.iter().zip(&fixed.dags).zip(&fixed.lane_invariant) {
+                for (i, ((&key, dag), &free)) in fixed.dag_keys.iter().zip(&fixed.dags).zip(&fixed.lane_invariant).enumerate() {
                     if key != 0 && (free || !other_users) {
-                        found.entry(key).or_insert_with(|| Arc::clone(dag));
+                        found.entry(key).or_insert_with(|| (Arc::clone(dag), fixed.roles.get(i).cloned().flatten()));
                     }
                 }
             }
@@ -347,7 +348,7 @@ struct Builder<'a> {
     bank: &'a KernelBank,
     options: PrefillOptions,
     launches: std::slice::Iter<'a, Recorded>,
-    shared: BTreeMap<u128, Arc<PreparedDag>>,
+    shared: BTreeMap<u128, (Arc<PreparedDag>, Option<Roles>)>,
     /// Only programs that touch no user's state are shared.
     other_users: bool,
     /// The state of all users.
@@ -357,11 +358,17 @@ struct Builder<'a> {
     dag_keys: Vec<u128>,
     lane_invariant: Vec<bool>,
     ctx_dags: Vec<PreparedDag>,
+    /// The mixer timing asks what each step does. Without it the two lists stay empty.
+    timed: bool,
+    roles: Vec<Option<Roles>>,
+    ctx_roles: Vec<Option<Roles>>,
     reach: BTreeMap<PrefillDagRef, crate::engine::nemochonk::sparse::KeyReach>,
 }
 
 impl Builder<'_> {
-    fn build(&mut self, kind: &PrefillDagKind, nodes: Vec<Node>, reuse: &[Span], launches: &[Recorded]) -> Result<PreparedDag, String> {
+    fn build(&mut self, kind: &PrefillDagKind, nodes: Vec<Node>, reuse: &[Span], launches: &[Recorded]) -> Result<(PreparedDag, Option<Roles>), String> {
+        let copies = (self.timed && matches!(kind, PrefillDagKind::Edma)).then(|| vec![Role::Copy; nodes.len()].into());
+        let (timed, mut roles) = (self.timed, copies);
         let mut nodes = Some(nodes);
         let mut once = || nodes.take().ok_or("a program was asked for its steps twice");
         let done = match kind {
@@ -375,20 +382,24 @@ impl Builder<'_> {
                     for (node, launch) in kernels.zip(launches) {
                         node.op = Operation::Tpc(launch.launch(&launcher)?);
                     }
+                    // (before the edges of reuse, which are no data)
+                    let listed = if timed { Listed::of(&nodes, launches) } else { None };
+                    let issued = order.issue(binder.with_tiled_reuse(nodes, reuse)?, orders)?;
                     #[cfg(feature = "rapid-stage")]
-                    return Ok(crate::engine::nemochonk::cards::direct_stage::rapid::issue(
-                        order.issue(binder.with_tiled_reuse(nodes, reuse)?, orders)?,
-                    )?);
-                    #[cfg(not(feature = "rapid-stage"))]
-                    order.issue(binder.with_tiled_reuse(nodes, reuse)?, orders).map_err(Into::into)
+                    let issued = crate::engine::nemochonk::cards::direct_stage::rapid::issue(issued)?;
+                    roles = listed.and_then(|l| l.follow(&issued));
+                    Ok(issued)
                 })
             }
             PrefillDagKind::SplitLoop(_) | PrefillDagKind::WideMoe(_) => return Err("not a program of its own".into()),
         };
-        done.map_err(|e| e.to_string())
+        Ok((done.map_err(|e| e.to_string())?, roles))
     }
 
-    fn keep(&mut self, dag: Arc<PreparedDag>, key: u128, free: bool) -> usize {
+    fn keep(&mut self, (dag, roles): (Arc<PreparedDag>, Option<Roles>), key: u128, free: bool) -> usize {
+        if self.timed {
+            self.roles.push(roles);
+        }
         self.dags.push(dag);
         self.dag_keys.push(key);
         self.lane_invariant.push(free);
@@ -406,8 +417,11 @@ impl Builder<'_> {
             .ok_or("internal: a prompt program has more kernels than were recorded")?;
         self.launches = rest.iter();
         let placed = if ctx_dependent {
-            let built = self.build(&kind, nodes, &reuse, launches)?;
+            let (built, roles) = self.build(&kind, nodes, &reuse, launches)?;
             self.ctx_dags.push(built);
+            if self.timed {
+                self.ctx_roles.push(roles);
+            }
             Placed::Ctx(self.ctx_dags.len() - 1)
         } else {
             let free = !touches(&nodes, &reuse, launches, &self.held);
@@ -418,9 +432,12 @@ impl Builder<'_> {
                     crate::engine::nemochonk::cards::direct_stage::rapid::note_reused_kernels(
                         launches.iter().map(Recorded::file),
                     );
-                    Arc::clone(dag)
+                    dag.clone()
                 }
-                None => Arc::new(self.build(&kind, nodes, &reuse, launches)?),
+                None => {
+                    let (dag, roles) = self.build(&kind, nodes, &reuse, launches)?;
+                    (Arc::new(dag), roles)
+                }
             };
             Placed::Fixed(self.keep(dag, key, free))
         };
@@ -434,8 +451,11 @@ impl Builder<'_> {
         let free = !copies.iter().any(|c| self.held.iter().any(|h| c.src.overlaps(*h) || c.dst.overlaps(*h)));
         let key = fingerprint(&nodes, &[], &[]);
         let dag = match self.shared.get(&key).filter(|_| free || !self.other_users) {
-            Some(dag) => Arc::clone(dag),
-            None => Arc::new(self.build(&PrefillDagKind::Edma, nodes, &[], &[])?),
+            Some(dag) => dag.clone(),
+            None => {
+                let (dag, roles) = self.build(&PrefillDagKind::Edma, nodes, &[], &[])?;
+                (Arc::new(dag), roles)
+            }
         };
         Ok(self.keep(dag, key, free))
     }
@@ -576,6 +596,9 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         dag_keys: Vec::new(),
         lane_invariant: Vec::new(),
         ctx_dags: Vec::new(),
+        timed: crate::engine::nemochonk::cards::direct_stage::mixer_timing::on(),
+        roles: Vec::new(),
+        ctx_roles: Vec::new(),
         reach: BTreeMap::new(),
     };
     let mut steps = Vec::with_capacity(dags.len());
@@ -610,13 +633,14 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         return key.unbuilt(options, checked, undone(e, b.release()));
     }
     b.log_orders(arena.rank, key);
-    let Builder { dags, dag_keys, lane_invariant, ctx_dags, reach, .. } = b;
+    let Builder { dags, dag_keys, lane_invariant, ctx_dags, roles, ctx_roles, reach, .. } = b;
     let fixed = Arc::new(CachedPrefillFixed {
         key: PrefillFixedKey::from_program_key(key),
         ctrl: plan.ctrl,
         dags,
         dag_keys,
         lane_invariant,
+        roles,
         next_conv_slot: plan.next_conv_slot,
         all_hidden: plan.all_hidden,
         last_head: plan.last_head,
@@ -625,6 +649,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
     Ok(Some(CachedPrefillProgram {
         ctrl: fixed.ctrl.clone(),
         ctx_dags,
+        ctx_roles,
         steps,
         next_conv_slot: fixed.next_conv_slot,
         all_hidden: fixed.all_hidden,
