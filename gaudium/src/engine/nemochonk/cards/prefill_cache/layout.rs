@@ -1,6 +1,7 @@
 //! What names a prompt program, and the control memory and parts of one.
 
 use super::mask::Mask;
+use super::roles::Roles;
 use crate::engine::{direct_close::both, direct_prefix::release};
 use crate::engine::nemochonk::cards::decode_cache::{ExpertClass, MixerFormats};
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;
@@ -337,6 +338,8 @@ pub(crate) struct CachedPrefillFixed {
     // TODO(proof #1217): lane_invariant[i] == true implies no tensor, matrix, eDMA, or
     // reuse span of dags[i] overlaps any lane's KV, indexer, GDP state/conv, or MTP cache.
     pub lane_invariant: Vec<bool>,
+    /// What the steps of `dags[i]` do, for the mixer timing. Empty without it.
+    pub roles: Vec<Option<Roles>>,
     pub next_conv_slot: u32,
     pub all_hidden: Option<Span>,
     pub last_head: Option<(Span, Span)>,
@@ -373,6 +376,8 @@ pub(crate) struct CachedPrefillProgram {
     pub fixed: Arc<CachedPrefillFixed>,
     /// `ctx_bucket`-dependent Full Sparse indexer-scan DAGs owned exclusively by this bucket.
     pub ctx_dags: Vec<PreparedDag>,
+    /// What the steps of `ctx_dags[i]` do, for the mixer timing. Empty without it.
+    pub ctx_roles: Vec<Option<Roles>>,
     pub steps: Vec<CachedPrefillStep>,
     /// Final conv slot after executing all GDP waves on this segment.
     pub next_conv_slot: u32,
@@ -423,6 +428,7 @@ impl CachedPrefillProgram {
                 dags: dags.into_iter().map(Arc::new).collect(),
                 dag_keys: vec![0; n],
                 lane_invariant: vec![false; n],
+                roles: Vec::new(),
                 next_conv_slot: plan.next_conv_slot,
                 all_hidden: plan.all_hidden,
                 last_head: plan.last_head,
@@ -430,6 +436,7 @@ impl CachedPrefillProgram {
             }),
             ctrl: plan.ctrl,
             ctx_dags: Vec::new(),
+            ctx_roles: Vec::new(),
             steps,
             next_conv_slot: plan.next_conv_slot,
             all_hidden: plan.all_hidden,
@@ -467,6 +474,16 @@ impl CachedPrefillProgram {
             PrefillDagRef::Fixed(i) => &self.fixed.dags[i],
             PrefillDagRef::Ctx(i) => &self.ctx_dags[i],
         }
+    }
+
+    /// What the steps of program `r` do, if the load kept it and could tell.
+    pub(crate) fn roles(&self, r: PrefillDagRef) -> Option<Roles> {
+        match r {
+            PrefillDagRef::Fixed(i) => self.fixed.roles.get(i),
+            PrefillDagRef::Ctx(i) => self.ctx_roles.get(i),
+        }
+        .cloned()
+        .flatten()
     }
 
     pub(crate) fn prepared_dag_count(&self) -> usize {

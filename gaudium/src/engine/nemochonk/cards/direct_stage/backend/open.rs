@@ -106,6 +106,7 @@ impl DirectStageBackend {
             .map_err(|e| format!("verify H6 ({} B): {e}", h6_bytes.len()))?;
         let vision_hbm = StageVision::hbm_reserve(&spec, vision_max_patches)?;
         let border_buffers = border_buffers_from_env()?;
+        mixer_timing::check()?;
         let border_banks_layout = BorderBanksLayout::plan(&arena, border_buffers)?;
         let border_banks_hbm = border_banks_layout.map_or(0, |l| l.total_bytes);
 

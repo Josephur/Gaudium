@@ -2,6 +2,7 @@
 
 mod pages;
 mod pieces;
+mod roles;
 mod share;
 mod verify;
 
@@ -272,6 +273,8 @@ enum Check {
     Census,
     /// Bind every prompt program at the first streamed index panel and at score format edges.
     MaskedScan,
+    /// What each step does, in every order: [`roles`].
+    Roles,
     /// The same stage for tiles of so many rows: [`pieces`] compares the ways to run one.
     Tiles(u32),
 }
@@ -412,6 +415,13 @@ fn check_stage(name: &str, spec: NemoChonkSpec, n_cards: usize, ctx_cap: u64, ra
                     &dense_cfgs, &moe_cfgs, &gdp_idx_map, &sp_idx_map, key, true, options, |_| Ok(()),
                 ).unwrap()
             });
+            return;
+        }
+        if check == Check::Roles {
+            roles::check(
+                &spec, &arena, backing, sram_sp, &host, &bound_lane, gdp_geom, dsa_geom, &dense_cfgs, &moe_cfgs,
+                &gdp_idx_map, &sp_idx_map,
+            );
             return;
         }
         if let Check::Tiles(rows) = check {
