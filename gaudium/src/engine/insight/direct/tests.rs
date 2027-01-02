@@ -602,6 +602,7 @@ fn packed_8bit_keys_plan_validate_and_chunk_pieces_match_with_fail_closed_caps()
         setup,
         chunk_tokens: pick.chunk_tokens,
         kv_chunk: m.kv_chunk,
+        key_groups: m.nkv,
         kcaches: vec![
             KeyCache { rows: (r0.address(), r0.bytes()), steps: Some((s0.address(), s0.bytes())) },
             KeyCache { rows: (r1.address(), r1.bytes()), steps: Some((s1.address(), s1.bytes())) },

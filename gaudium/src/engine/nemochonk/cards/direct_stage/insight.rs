@@ -90,7 +90,7 @@ fn reader_model(spec: &NemoChonkSpec) -> Result<crate::engine::insight::TapModel
     // independently of the trunk's 128-position KV allocation granularity.
     model.kv_chunk = crate::nic::layout::DEF_CHUNK_POS;
     // TODO(proof #1217): split MQA heads into equal groups over identical
-    // mirrored keys. Every original query contributes exactly once to the score.
+    // keys. Every original query contributes exactly once to the score.
     let limit = crate::nic::layout::MAX_GQ;
     if model.nkv != 1 {
         return Err("NemoChonk reader requires shared DSA keys".into());
@@ -190,10 +190,14 @@ fn sizes(p: &DirectPlan, kv: KvCacheFormat) -> Result<PlaneSizes, String> {
     // LaneTaps invalidates stale results but can still be finishing a chunk
     // when the next owner starts overwriting the cache. Keep its mirror.
     // TODO(proof #1217): no asynchronous reader may borrow the writing cache.
-    let live = key != 0 && p.lanes() == 1 && crate::decisions::rd_live_key_bytes(
-        kv == KvCacheFormat::Bf16, m.nkv, p.max_ctx(), u64::from(capacity), m.kv_chunk, KEY,
-    ) == key;
+    // reader_model checks MQA before it splits the queries. Only a mirror
+    // has one copy per logical group. The trunk always holds one physical key.
+    let physical = crate::decisions::rd_live_key_bytes(
+        kv == KvCacheFormat::Bf16, 1, p.max_ctx(), u64::from(capacity), m.kv_chunk, KEY,
+    );
+    let live = key != 0 && p.lanes() == 1 && physical.checked_mul(m.nkv) == Some(key);
     let mirror = if live { 0 } else { key };
+    let key = if live { physical } else { key };
     let units = if p.observes() {
         m.units
     } else {
@@ -315,7 +319,7 @@ impl Nic {
     }
 
     fn bind(
-        p: DirectPlan,
+        mut p: DirectPlan,
         arena: &StageArenaPlan,
         backing: ResidentBuffer,
         dir: &Path,
@@ -323,6 +327,9 @@ impl Nic {
         arcs: &VerifiedArcs,
     ) -> Result<Self, String> {
         let layout = sizes(&p, arena.lane_state.kv_format)?;
+        if layout.live {
+            p.share_radar_keys()?;
+        }
         let buf = s.alloc_hbm_aligned(layout.bytes, 4096).map_err(|e| e.to_string())?;
         let mut offset = 0;
         let mut take = |n| -> Result<Span, String> {
@@ -365,7 +372,7 @@ impl Nic {
             query,
             keys,
             live_keys,
-            groups: m.nkv,
+            groups: p.key_groups(),
             heads: m.nkv * m.gq,
         };
         let model = observer::Model::dense(dir, "BF16", m.units as usize, m.hidden_stride);
@@ -1180,13 +1187,40 @@ mod tests {
             }
         }
         let spec = crate::engine::nemochonk::spec::tests::flash_spec_for_tests();
-        let plan = DirectPlan::planned_lanes(
-            reader_model(&spec).unwrap(), 8192, direct::Lanes { count: 1, rows: 1 },
-            true, false, false,
-        ).unwrap();
-        let flash = sizes(&plan, KvCacheFormat::Bf16).unwrap();
-        assert!(!flash.live);
-        assert_eq!(flash.key, 8192 * KEY * 2);
+        for (rows, count, eligible) in [(8192, 1, true), (8193, 1, false), (8192, 2, false)] {
+            let mut plan = DirectPlan::planned_lanes(
+                reader_model(&spec).unwrap(), rows, direct::Lanes { count, rows: 1 },
+                true, false, false,
+            ).unwrap();
+            let plain = sizes(&plan, KvCacheFormat::Bf16).unwrap();
+            let packed = sizes(&plan, KvCacheFormat::Fp8Group128F32Scale).unwrap();
+            assert_eq!(plain.live, eligible);
+            assert!(!packed.live);
+            assert_eq!(plain.key * if eligible { 2 } else { 1 }, packed.key);
+            if count != 1 {
+                assert!(plan.share_radar_keys().is_err());
+            }
+            if !eligible {
+                assert_eq!(plain.bytes, packed.bytes);
+                continue;
+            }
+            assert_eq!(packed.bytes - plain.bytes, 2 * rows * KEY);
+            let whole = g2cf_exec::arena::Arena::hbm(0x1001_6080_0000_0000, packed.key).unwrap().backing();
+            let one = whole.subspan(0, plain.key).unwrap();
+            let blocks = |count| Blocks { count, row: KEY };
+            let heads = blocks(spec.n_heads);
+            assert!(plan.check_key_spans(&[(one, None)]).is_err());
+            assert!(plan.reads([blocks(1), heads]).is_err());
+            plan.share_radar_keys().unwrap();
+            assert_eq!(plan.model().nkv, 2);
+            assert_eq!(plan.key_groups(), 1);
+            plan.reads([blocks(1), heads]).unwrap();
+            assert!(plan.reads([blocks(2), heads]).is_err());
+            assert!(plan.reads([blocks(1), blocks(spec.n_heads / 2)]).is_err());
+            plan.check_key_spans(&[(one, None)]).unwrap();
+            assert!(plan.check_key_spans(&[(whole, None)]).is_err());
+            assert!(plan.check_key_spans(&[(one.subspan(0, plain.key - KEY).unwrap(), None)]).is_err());
+        }
     }
 
     #[test]
@@ -1307,7 +1341,8 @@ mod tests {
             let model = plan.model();
             assert_eq!(model.nkv * model.gq, spec.n_heads);
             assert_eq!(model.nkv, 2);
-            assert!(w.bytes >= ctx * KEY * model.nkv);
+            let mirrored = workspace(Some(&plan), KvCacheFormat::Fp8Group128F32Scale).unwrap().unwrap();
+            assert_eq!(mirrored.bytes - w.bytes, ctx * KEY * model.nkv);
             let cards = parse_pci_list("01:00.0,02:00.0,03:00.0,04:00.0")
                 .unwrap()
                 .into_iter()

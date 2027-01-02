@@ -183,3 +183,29 @@ fn key_prefill_end_only_goes_to_started_stages() {
         assert!(rd_observer_end(true, true, owner));
     }
 }
+
+/// Physical key group for a logical radar head. An MQA reader may split
+/// the queries into groups while all of them read the same key rows.
+#[inline]
+pub fn rd_key_head(head: u64, query_groups: u64, key_groups: u64) -> Option<u64> {
+    if head >= query_groups {
+        None
+    } else if key_groups == query_groups {
+        Some(head)
+    } else if key_groups == 1 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn a_radar_head_may_share_one_key_or_read_its_own() {
+    assert_eq!(rd_key_head(1, 2, 1), Some(0));
+    assert_eq!(rd_key_head(1, 2, 2), Some(1));
+    assert_eq!(rd_key_head(1, 2, 3), None);
+    assert_eq!(rd_key_head(1, 3, 2), None);
+    assert_eq!(rd_key_head(2, 2, 1), None);
+    assert_eq!(rd_key_head(0, 1, 0), None);
+    assert_eq!(rd_key_head(0, 0, 0), None);
+}

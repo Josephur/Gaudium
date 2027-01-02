@@ -61,6 +61,9 @@ pub struct RadarGeometry {
     /// Context positions per chunk (what `setup.shape.pos` allows), and per cache chunk.
     pub chunk_tokens: u64,
     pub kv_chunk: u64,
+    /// Physical key groups per chunk. With shared BF16 keys this may be one
+    /// even though the radar keeps separate summaries for several query groups.
+    pub key_groups: u64,
     /// Each lane's key cache of the layer, by lane.
     pub kcaches: Vec<KeyCache>,
     /// The one the lanes' prompts are read in, one at a time, before its rows go to the lane's own
@@ -88,7 +91,8 @@ impl RadarGeometry {
     fn run(&self, buf: (u64, u64), c: u64, g: u64, row1: u64) -> Option<u64> {
         let per = v::rd_per(self.kv_chunk, self.chunk_tokens);
         let (ch, row0) = (v::rd_kv_chunk(c, per), v::rd_row0(c, per, self.chunk_tokens));
-        let off = v::kv_batch_off(ch, g, self.shape().nkv as u64, v::nc_rows_bytes(self.kv_chunk, row1)) + v::nc_row_off(row0, row1);
+        let head = v::rd_key_head(g, self.shape().nkv as u64, self.key_groups)?;
+        let off = v::kv_batch_off(ch, head, self.key_groups, v::nc_rows_bytes(self.kv_chunk, row1)) + v::nc_row_off(row0, row1);
         let len = v::nc_rows_bytes(self.chunk_tokens, row1);
         (v::kv_range_inside(off, len, buf.1) && wire::in_device_range(buf.0 + off, len)).then_some(buf.0 + off)
     }
@@ -105,6 +109,11 @@ impl RadarGeometry {
     fn pieces_in(&self, cache: &KeyCache, c: u64) -> Option<Vec<Piece>> {
         let s = self.shape();
         let dh = s.dh as u64;
+        if self.key_groups != s.nkv as u64 &&
+            (s.packed || cache.steps.is_some() || s.elem != 2 || self.lanes() != 1 || self.staging.is_some())
+        {
+            return None;
+        }
         let mut out = Vec::new();
         for g in 0..s.nkv as u64 {
             out.extend(match cache.steps {
@@ -482,9 +491,39 @@ mod tests {
             },
             chunk_tokens: 256,
             kv_chunk: 4096,
+            key_groups: 4,
             kcaches: vec![(kaddr, 64 * 4 * 4096 * 256 * elem as u64).into()],
             staging: None,
         }
+    }
+
+    #[test]
+    fn shared_bf16_keys_keep_every_logical_head_and_the_physical_chunk_stride() {
+        let base = 0x1001_6010_0000_0000;
+        let mut g = geo(2, base);
+        g.key_groups = 1;
+        g.kcaches[0].rows.1 = 2 * g.kv_chunk * 512;
+        for c in [0, 1, 15, 16, 17, 31] {
+            let pieces = g.chunk_pieces(0, c).unwrap();
+            assert_eq!(pieces.len(), 4);
+            for (head, piece) in pieces.iter().enumerate() {
+                assert_eq!((piece.head, piece.addr), (head as u64, base + c * 256 * 512));
+                assert_eq!((piece.elems, piece.chan), (256 * 256, 0));
+            }
+        }
+        assert!(g.chunk_pieces(0, 32).is_none());
+        assert!(g.chunk_pieces(1, 0).is_none());
+        g.key_groups = 2;
+        assert!(g.chunk_pieces(0, 0).is_none());
+        g.key_groups = 1;
+        g.staging = Some(g.kcaches[0]);
+        assert!(g.chunk_pieces(0, 0).is_none());
+        g.staging = None;
+        g.kcaches[0].steps = Some((base, 8192));
+        assert!(g.chunk_pieces(0, 0).is_none());
+        g.kcaches[0].steps = None;
+        g.setup.shape.elem = 1;
+        assert!(g.chunk_pieces(0, 0).is_none());
     }
 
     #[test]
@@ -555,6 +594,7 @@ mod tests {
             steps: Some((0x1001_6041_0000_0000 - (3 * KV + 1000) * 2, steps)),
         };
         let mut g = geo(2, 0);
+        g.key_groups = 2;
         g.setup.shape = RadarShape { nkv: 2, gq: 8, hx: vec![0; 2], pos: 2048, packed: true, ..g.setup.shape };
         (g.chunk_tokens, g.kcaches) = (2048, vec![lane0, lane1]);
         assert_eq!(g.per_lane(), 512);

@@ -564,7 +564,7 @@ impl DirectPlan {
         let key_elem = if m.kstep_name.is_some() { 1 } else { kv_cache::elem_bytes(m.kv_dtype) };
         let q_elem = kv_cache::elem_bytes(m.kv_dtype);
         let read = [
-            Blocks { count: m.nkv, row: m.dh * key_elem },
+            Blocks { count: self.key_groups, row: m.dh * key_elem },
             Blocks { count: m.nkv * m.gq, row: m.dh * q_elem },
         ];
         if lie == read {

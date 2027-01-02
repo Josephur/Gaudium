@@ -2,6 +2,7 @@
 use super::{yes_no, Num};
 
 extern "C" {
+    fn gr_radar_key_head(head: u64, queries: u64, keys: u64) -> Num;
     fn gr_radar_observer_end(prepared: bool, begun: bool, owner: bool) -> bool;
     fn gr_radar_chunks_for(n: u64, tokens: u64) -> Num;
     fn gr_radar_whole_parts(all: u64, part: u64) -> u64;
@@ -109,4 +110,10 @@ pub fn live_key_bytes(
 #[inline]
 pub fn observer_end(prepared: bool, begun: bool, owner: bool) -> bool {
     unsafe { gr_radar_observer_end(prepared, begun, owner) }
+}
+
+/// As `rd_key_head`.
+#[inline]
+pub fn key_head(head: u64, queries: u64, keys: u64) -> Option<u64> {
+    unsafe { gr_radar_key_head(head, queries, keys) }.get()
 }

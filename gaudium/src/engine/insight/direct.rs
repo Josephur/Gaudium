@@ -85,6 +85,8 @@ impl Lanes {
 #[derive(Debug)]
 pub(crate) struct DirectPlan {
     model: TapModel,
+    // Physical K groups. The firmware still summarizes every logical query group.
+    key_groups: u64,
     max_ctx: u64,
     lanes: u64,
     names: TapNames,
@@ -330,6 +332,7 @@ impl DirectPlan {
             0
         };
         Ok(Self {
+            key_groups: model.nkv,
             model,
             max_ctx,
             lanes: lanes.count,
@@ -425,6 +428,23 @@ impl DirectPlan {
     /// The description this plan was made for.
     pub(crate) fn model(&self) -> &TapModel {
         &self.model
+    }
+
+    /// The source has one contiguous BF16 key per position shared by every
+    /// query. Keep the logical query, score table and output shapes unchanged.
+    pub(crate) fn share_radar_keys(&mut self) -> Result<(), String> {
+        if self.lanes != 1 || self.radar.is_none() || self.model.nkv == 0
+            || self.model.kstep_name.is_some()
+            || self.model.kv_dtype != crate::decisions::KvDtype::KvBf16
+        {
+            return Err("shared radar keys require a single lane of contiguous BF16 keys".into());
+        }
+        self.key_groups = 1;
+        Ok(())
+    }
+
+    pub(crate) fn key_groups(&self) -> u64 {
+        self.key_groups
     }
 
     pub(crate) fn lanes(&self) -> u64 {
@@ -538,7 +558,7 @@ impl DirectPlan {
         let positions = self.max_ctx.div_ceil(m.kv_chunk).checked_mul(m.kv_chunk)
             .ok_or("Direct NIC key cache position overflow")?;
         let key_elem = if packed { 1 } else { kv_cache::elem_bytes(m.kv_dtype) };
-        let slices = positions.checked_mul(m.nkv).ok_or("Direct NIC key cache row count overflow")?;
+        let slices = positions.checked_mul(self.key_groups).ok_or("Direct NIC key cache row count overflow")?;
         let row_bytes = slices.checked_mul(m.dh).and_then(|n| n.checked_mul(key_elem))
             .ok_or("Direct NIC key cache size overflow")?;
         let step_bytes = slices.checked_mul(2).ok_or("Direct NIC key step cache size overflow")?;
@@ -625,6 +645,7 @@ impl DirectPlan {
             },
             chunk_tokens: pick.chunk_tokens,
             kv_chunk: self.model.kv_chunk,
+            key_groups: self.key_groups,
             kcaches,
             staging: caches.next(),
         });

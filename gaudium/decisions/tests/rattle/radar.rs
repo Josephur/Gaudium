@@ -186,3 +186,14 @@ fn key_prefill_end_for_every_flag_combination() {
         }
     }
 }
+
+#[test]
+fn radar_key_head_matches_rattle() {
+    for q in [0u64, 1, 2, 3, 4, 32, u64::MAX] {
+        for k in [0, 1, 2, 3, 4, q, u64::MAX] {
+            for h in [0, 1, 2, q.saturating_sub(1), q, u64::MAX] {
+                alike(|| v::rd_key_head(h, q, k), || radar::key_head(h, q, k));
+            }
+        }
+    }
+}

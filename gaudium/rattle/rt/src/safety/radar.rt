@@ -401,3 +401,30 @@ pub(crate) fn observer_end(prepared: bool, begun: bool, owner: bool) -> bool
 pub extern "C" fn gr_radar_observer_end(prepared: bool, begun: bool, owner: bool) -> bool {
     observer_end(prepared, begun, owner)
 }
+
+/// The address uses the physical key group. The caller keeps the original
+/// logical head in the wire descriptor so every query has its own summary.
+pub(crate) fn key_head(head: u64, queries: u64, keys: u64) -> Option<u64>
+    ensures inside { (k : ℕ) → result ≡ Some k → (head < queries) × (k < keys) }
+    ensures exact {
+        (k : ℕ) → result ≡ Some k →
+        ((keys ≡ queries) × (k ≡ head)) ⊎ ((keys ≡ 1) × (k ≡ 0))
+    }
+    ensures ordinary { head < queries → keys ≡ queries → result ≡ Some head }
+    ensures shared { head < queries → keys ≡ 1 → result ≡ Some 0 }
+{
+    if head >= queries {
+        None
+    } else if keys == queries {
+        Some(head)
+    } else if keys == 1 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_key_head(head: u64, queries: u64, keys: u64) -> Num {
+    num(key_head(head, queries, keys))
+}
