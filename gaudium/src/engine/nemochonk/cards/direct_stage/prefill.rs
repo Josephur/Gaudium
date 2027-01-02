@@ -1464,9 +1464,14 @@ impl DirectStageBackend {
 
     /// Physical program width. All positions and transport lengths stay logical.
     // TODO(proof #1217): padding fits the same border bank and never applies to a writing step.
-    pub(super) fn prompt_width(&self, rows: u32, offset: u32, class: ExpertClass) -> u32 {
+    pub(super) fn prompt_width(&self, cur_pos: u64, rows: u32, offset: u32, class: ExpertClass) -> u32 {
         if self.prefill_options.mask_tail && class == ExpertClass::Reading && rows > 16 {
-            tail_width(rows, self.arena.border_rows.saturating_sub(offset), self.prefill_options.resident_tail)
+            tail_width_at(
+                cur_pos,
+                rows,
+                self.arena.border_rows.saturating_sub(offset),
+                self.prefill_options.resident_tail,
+            )
         } else {
             rows
         }
@@ -1976,9 +1981,20 @@ impl DirectStageBackend {
 // suffixes. The full width is still resident if the smaller one did not fit.
 const FILE_TAIL_ROWS: u32 = 128;
 
+#[cfg(test)]
 fn tail_width(rows: u32, capacity: u32, resident: u32) -> u32 {
+    tail_width_at(0, rows, capacity, resident)
+}
+
+// The small panel is prepared only up to PREPARED_LENGTH. Beyond it, building
+// a new panel for a short suffix can evict all the full-tile programs.
+fn tail_width_at(pos: u64, rows: u32, capacity: u32, resident: u32) -> u32 {
     let canonical = masked_width(rows, capacity);
-    let full = if resident == 0 || rows <= 16 || (resident == PREFILL_MIXER_CHUNK_ROWS && rows <= 32) {
+    let full = if resident == 0 || rows <= 16 {
+        0
+    } else if !crate::decisions::kv_range_inside(pos, rows.into(), reclaim::PREPARED_LENGTH.into()) {
+        PREFILL_MIXER_CHUNK_ROWS
+    } else if resident == PREFILL_MIXER_CHUNK_ROWS && rows <= 32 {
         0
     } else if rows <= resident {
         resident
@@ -1991,6 +2007,28 @@ fn tail_width(rows: u32, capacity: u32, resident: u32) -> u32 {
         u64::from(canonical),
         u64::from(full),
     ) as u32
+}
+
+#[test]
+fn long_masked_tails_reuse_a_full_tile_only_when_the_border_allows_it() {
+    let end = u64::from(reclaim::PREPARED_LENGTH);
+    for rows in 1..=PREFILL_MIXER_CHUNK_ROWS {
+        let last = end - u64::from(rows);
+        for resident in [0, FILE_TAIL_ROWS, PREFILL_MIXER_CHUNK_ROWS] {
+            assert_eq!(
+                tail_width_at(last, rows, 1024, resident),
+                tail_width(rows, 1024, resident),
+            );
+            for pos in [last + 1, 66_560, 1_047_552, u64::MAX] {
+                let want = if resident != 0 && rows > 16 { 1024 } else { masked_width(rows, 1024) };
+                assert_eq!(tail_width_at(pos, rows, 1024, resident), want);
+                assert_eq!(tail_width_at(pos, rows, rows, resident), rows);
+                assert_eq!(tail_width_at(pos, rows, 1023, resident), masked_width(rows, 1023));
+            }
+        }
+    }
+    assert_eq!(tail_width_at(66_560, 37, 1024, FILE_TAIL_ROWS), 1024);
+    assert_eq!(tail_width_at(13_216, 45, 1024, FILE_TAIL_ROWS), 128);
 }
 
 #[test]

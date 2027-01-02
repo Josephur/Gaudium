@@ -113,7 +113,7 @@ impl DirectStageBackend {
         }
         let segments = plan_stage_segments_for(pos, rows, self.max_wide_sub_rows(), false);
         let Some(&(cur_pos, valid_rows, _)) = segments.first() else { return Ok(()) };
-        let sub_rows = self.prompt_width(valid_rows, 0, class);
+        let sub_rows = self.prompt_width(cur_pos, valid_rows, 0, class);
         let conv_zero = [0u32; 1];
         let conv_slots: &[u32] = if self.prefill_buckets {
             &conv_zero

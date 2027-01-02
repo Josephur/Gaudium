@@ -179,3 +179,27 @@ fn physical_width_matches_rattle() {
     }
     seen.each_at_least(500);
 }
+
+#[test]
+fn resident_width_obeys_the_prepared_range() {
+    use gaudium_rattle::safety::snapshot_mem;
+    for end in [32_768, u64::MAX] {
+        for rows in [17, 32, 37, 45, 127, 128] {
+            for pos in [end - rows, end - rows + 1, end] {
+                let fits = alike(
+                    || v::kv_range_inside(pos, rows, end),
+                    || snapshot_mem::range_inside(pos, rows, end),
+                );
+                assert_eq!(fits, u128::from(pos) + u128::from(rows) <= u128::from(end));
+                let width = if fits { 128 } else { 1024 };
+                for cap in [rows, 128, 1023, 1024] {
+                    let got = alike(
+                        || v::pc_physical_width(rows, cap, rows, width),
+                        || reuse::physical_width(rows, cap, rows, width),
+                    );
+                    assert_eq!(got, if width <= cap { width } else { rows });
+                }
+            }
+        }
+    }
+}

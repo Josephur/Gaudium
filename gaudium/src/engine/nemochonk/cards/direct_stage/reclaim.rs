@@ -17,7 +17,7 @@ fn shared_width(rows: u32) -> bool {
 }
 
 /// The longest context a load prepares its prompt programs for.
-const PREPARED_LENGTH: u32 = 32_768;
+pub(super) const PREPARED_LENGTH: u32 = 32_768;
 
 /// Frees idle programs as far as `mode` goes. `room` tells whether a number of pages is free. The
 /// result is whether that held at the end, for a mode with a goal.

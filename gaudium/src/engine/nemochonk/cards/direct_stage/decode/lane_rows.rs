@@ -306,7 +306,7 @@ impl DirectStageBackend {
                     .next()
                     .is_some();
 
-            let width = self.prompt_width(sub_rows, border_row_offset + done, expert_class);
+            let width = self.prompt_width(cur_pos, sub_rows, border_row_offset + done, expert_class);
             // Under `GAUDIUM_NEMO_PREFILL_BUCKETS=1`, normalize any non-zero GDP conv slot back
             // to slot 0 via one tiny on-card EDMA before wide cached prefill so canonical buckets
             // (`1024..=32`) always hit the single `conv_slot_in = 0` program key even after odd
