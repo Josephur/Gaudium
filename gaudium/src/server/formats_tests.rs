@@ -83,7 +83,7 @@ fn site() -> &'static Site {
         let q4_flash = put("q4-dflash2", &q4_flash);
         crate::engine::qwen4::direct::draft_headers(&q4_flash, None);
         let q4_flash = Drafter::File(q4_flash);
-        let assistant = put("glimmer-dflash2", r#"{"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": 6656, "intermediate_size": 19968,
+        let assistant = put("glimmer-assistant", r#"{"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": 6656, "intermediate_size": 19968,
             "num_hidden_layers": 5, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-05, "vocab_size": 202048,
             "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "is_causal": false, "sliding_window": 2048, "use_sliding_window": true,
             "dflash_config": {"block_size": 16, "mask_token_id": 201818, "target_layer_ids": [1, 13, 25, 37, 49], "conv_kernel_size": 2,
@@ -655,7 +655,11 @@ fn glimmer_offers_values_drafter_and_the_drafters_format() {
     let site = site();
     let id = "formats-glimmer-scales";
     let fp8 = option(&screen(&site.cfg, id, "{}"), "weights", "fp8").clone();
-    let ask = |formats: &JsonValue| screen(&site.cfg, id, &format!(r#"{{"formats":{}}}"#, formats::json_of(&formats::parse(formats).unwrap())));
+    let ask = |formats: &JsonValue| {
+        let choice = formats::asked(&site.cfg, id, formats, &[]).unwrap();
+        formats::refuse_unbuilt(&site.cfg, id, &choice).unwrap();
+        screen(&site.cfg, id, &format!(r#"{{"formats":{}}}"#, formats::json_of(&formats::parse(formats).unwrap())))
+    };
     let s = ask(at(&fp8, &["formats"]));
     // (the weights take no other part along)
     assert_eq!(["keys", "values", "drafter"].map(|k| text(&s, &["formats", k])), ["bf16", "bf16", "none"]);
@@ -668,7 +672,7 @@ fn glimmer_offers_values_drafter_and_the_drafters_format() {
     assert_eq!(at(option(&s, "keys", "fp8"), &["issue"]).as_u64(), Some(447));
     let flash = options(&s, "drafter").into_iter().find(|o| text(o, &["label"]) == "DFlash2").unwrap();
     // (no name on this server drafts with it: it is found beside the checkpoint)
-    assert!(text(flash, &["value"]).ends_with("glimmer-dflash2") && text(flash, &["state"]) == "ok");
+    assert!(text(flash, &["value"]).ends_with("glimmer-assistant") && text(flash, &["state"]) == "ok");
     let s = ask(at(flash, &["formats"]));
     assert_eq!(["bf16", "fp8"].map(|v| state(&s, "draft", v)), ["ok", "ok"]);
     assert_eq!(text(&s, &["formats", "draft"]), "bf16", "it does not follow the model");
@@ -805,7 +809,7 @@ fn a_choice_reaches_the_next_start_whole_or_not_at_all() {
     let base = site.dir.join("registry");
     fs::create_dir_all(&base).unwrap();
     fs::write(base.join("roots"), "").unwrap();
-    let flash = Drafter::File(site.dir.join("glimmer-dflash2"));
+    let flash = Drafter::File(site.dir.join("glimmer-assistant"));
     let choice = Choice { parts: Default::default(), head_fp8: false, weights: Weights::Fp8, cache: Cache::Bf16, drafter: flash, draft_fp8: Some(false) };
     let (line, next) = formats::record(&site.cfg, id, &choice).unwrap();
     let line = line.unwrap();
@@ -831,7 +835,7 @@ fn a_choice_reaches_the_next_start_whole_or_not_at_all() {
     assert_eq!(asked(&choice).unwrap(), choice);
     assert!(asked(&Choice { drafter: Drafter::File("/elsewhere".into()), ..choice.clone() }).unwrap_err().contains("drafters shown"));
     // the files of an accepted choice went away: the server starts, keeps the context and says so
-    let gone = lines.replace("glimmer-dflash2", "glimmer-gone");
+    let gone = lines.replace("glimmer-assistant", "glimmer-gone");
     publish(&base, "active", &gone).unwrap();
     let mut cfg = site.cfg.clone();
     assert_eq!(restore_from(&mut cfg, &base), Ok(false));
@@ -898,7 +902,7 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     fs::create_dir(&base).unwrap();
     let _cleanup = TempClean(vec![base.clone()]);
     let target = base.join("glimmer");
-    let drafter = base.join("glimmer-dflash2");
+    let drafter = base.join("glimmer-assistant");
     fs::create_dir(&target).unwrap();
     fs::create_dir(&drafter).unwrap();
     fs::copy(site.dir.join("glimmer/config.json"), target.join("config.json")).unwrap();
@@ -906,7 +910,7 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     fs::write(target.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
     crate::engine::muse_glimmer::direct::draft_headers(&drafter);
     let layers = crate::engine::model_spec(&target).unwrap().n_layers;
-    let original_config = site.dir.join("glimmer-dflash2/config.json");
+    let original_config = site.dir.join("glimmer-assistant/config.json");
     let config = fs::read_to_string(&original_config).unwrap();
     fs::write(drafter.join("config.json"), config.replacen('{', &format!(r#"{{"num_target_layers": {layers},"#), 1)).unwrap();
 
@@ -1155,4 +1159,190 @@ fn holo4_calibration_follows_the_checkpoint_across_lane_counts() {
         cfg.precision = WeightPrecision::Bf16;
         assert_eq!(table::loaded(&cfg).unwrap().weights, Weights::Bf16);
     }
+}
+
+/// Regression test for #1694: when a Muse Glimmer DFlash2 checkpoint folder is named
+/// `*-assistant` and `registry::BASE` holds pre-`prepare` options (`direct_family == None`),
+/// switching from the FP8 alias (`bf16-fp8` cache + FP8 DFlash2) to the BF16 alias keeps DFlash2
+/// across `load_options`, `context_limits`, and `set_formats` instead of misclassifying the
+/// drafter as MTP ("This model's file has no MTP head.") or dropping default card vision.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn glimmer_assistant_dflash2_switches_from_fp8_to_bf16_on_model_screen() {
+    use super::embed_http_tests::TempClean;
+    use crate::engine::{
+        direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES},
+        fp8_graph::WeightPrecision,
+    };
+    // Isolate `set_formats`'s process-wide `signals::term_flag()` in a child process so sibling
+    // server tests never observe a restart signal mid-request, clearing `GAUDIUM_CARDS` and
+    // ambient drafter env vars so host settings never alter the test's single fake card or options.
+    if std::env::var_os("TEST_FORMATS_1694_ALONE").is_none() {
+        let mut cmd = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "server::http_tests::formats_tests::glimmer_assistant_dflash2_switches_from_fp8_to_bf16_on_model_screen",
+            "--nocapture",
+        ])
+        .env("TEST_FORMATS_1694_ALONE", "1")
+        .env_remove("GAUDIUM_CARDS");
+        for &var in crate::engine::step_opts::DRAFTER_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        return;
+    }
+    let site = site();
+    let work = site.dir.join("glimmer-1694");
+    fs::create_dir_all(&work).unwrap();
+    let _cleanup = TempClean(vec![work.clone()]);
+    let model_dir = work.join("Muse-Glimmer-1.5-30B");
+    let draft_dir = work.join("Muse-Glimmer-1.5-30B-assistant");
+    let reg = work.join("registry");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::create_dir_all(&draft_dir).unwrap();
+    fs::create_dir_all(&reg).unwrap();
+    fs::write(reg.join("roots"), "").unwrap();
+    publish(&reg, "active", "").unwrap();
+
+    fs::write(model_dir.join("config.json"), crate::engine::muse_glimmer::tests::glimmer_15_config()).unwrap();
+    fs::copy(site.dir.join("glimmer-assistant/config.json"), draft_dir.join("config.json")).unwrap();
+    crate::engine::muse_glimmer::direct::draft_headers(&draft_dir);
+
+    let mut e = build_embed_harness(
+        &[("Muse-Glimmer-1.5-30B-FP8", false, None), ("Muse-Glimmer-1.5-30B", false, None)],
+        1_048_576,
+        64,
+        1,
+        Vec::new(),
+        None,
+    );
+    let (_, fp8_values) = crate::core::kv_cache::parse_kv_cache("bf16-fp8").unwrap();
+    {
+        let state = Arc::get_mut(&mut e.h.state).unwrap();
+        state.cfg.mock_engine = None;
+        state.cfg.vision = true;
+        if let Some(kernels) = std::env::var_os("GAUDIUM_KERNELS") {
+            state.cfg.kernels_dir = kernels.into();
+        }
+        state.cfg.models = vec![
+            ModelSpecEntry { id: "Muse-Glimmer-1.5-30B-FP8".into(), dir: model_dir.clone() },
+            ModelSpecEntry { id: "Muse-Glimmer-1.5-30B".into(), dir: model_dir.clone() },
+        ];
+        // Pre-`direct::prepare` state (`direct_family: None`), matching `registry::BASE`.
+        state.cfg.per_model = vec![
+            (
+                "Muse-Glimmer-1.5-30B-FP8".into(),
+                ModelRunOptions {
+                    max_ctx: Some(1_048_576),
+                    parallel: Some(1),
+                    precision: Some(WeightPrecision::Fp8),
+                    kv_dtype: Some(crate::decisions::KvDtype::KvBf16),
+                    kv_fp8_values: fp8_values,
+                    draft_model: Some(draft_dir.clone()),
+                    draft_fp8: Some(true),
+                    direct_family: None,
+                    ..Default::default()
+                },
+            ),
+            (
+                "Muse-Glimmer-1.5-30B".into(),
+                ModelRunOptions {
+                    max_ctx: Some(1_048_576),
+                    parallel: Some(1),
+                    precision: Some(WeightPrecision::Bf16),
+                    draft_model: Some(draft_dir.clone()),
+                    direct_family: None,
+                    ..Default::default()
+                },
+            ),
+        ];
+        state.models[0].dir = model_dir.clone();
+        state.models[1].dir = model_dir.clone();
+    }
+
+    let mut owners = direct::selection_snapshot().unwrap();
+    let mut bind_cfg = e.h.state.cfg.clone();
+    owners.bind_added(&mut bind_cfg, "Muse-Glimmer-1.5-30B-FP8", &model_dir).unwrap();
+    owners.bind_added(&mut bind_cfg, "Muse-Glimmer-1.5-30B", &model_dir).unwrap();
+    assert!(e.h.state.cfg.per_model.iter().all(|(_, o)| o.direct_family.is_none()));
+    let _scope = direct::scope_selection(&owners);
+    let state = &e.h.state;
+
+    let req = crate::server::http_io::HttpRequest {
+        method: "POST".into(),
+        target: "/gaudium/engine".into(),
+        path: "/gaudium/engine".into(),
+        query: HashMap::new(),
+        headers: [("content-type", "application/json"), ("sec-fetch-site", "same-origin")]
+            .map(|(k, v)| (k.into(), v.into()))
+            .into(),
+        body: Vec::new(),
+        streamed: None,
+    };
+    let ask = |action: &str, id: &str, more: &str| {
+        crate::signals::term_flag().store(false, std::sync::atomic::Ordering::Release);
+        let body = json::parse_json(&format!(r#"{{"action":"{action}","id":"{id}"{more}}}"#)).unwrap();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+        let cards = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES))],
+            Ok(Some("/dev/accel/accel_controlD0".into())),
+        );
+        with_test_probes(cards, || {
+            crate::server::registry::handle_in(&state, &req, true, &mut conn, action, &body, &reg, &|| Ok(()));
+        });
+        let resp = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let (head, payload) = resp.split_once("\r\n\r\n").unwrap();
+        (head.starts_with("HTTP/1.1 200"), payload.to_string())
+    };
+
+    // 1. Open `load_options` on the FP8 alias and inspect clicking BF16 weights.
+    let (ok, fp8_body) = ask("load_options", "Muse-Glimmer-1.5-30B-FP8", "");
+    assert!(ok, "{fp8_body}");
+    let fp8_view = json::parse_json(&fp8_body).unwrap();
+    assert_eq!(text(&fp8_view, &["vision", "start"]), "on", "{fp8_body}");
+    let bf16_opt = option(&fp8_view, "weights", "bf16");
+    assert_eq!(text(bf16_opt, &["state"]), "ok", "{bf16_opt:?}");
+    assert_eq!(text(bf16_opt, &["entry"]), "Muse-Glimmer-1.5-30B");
+    let also: Vec<_> = at(bf16_opt, &["also"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(also, ["values BF16"]);
+    let bf16_formats = formats::json_of(&formats::parse(at(bf16_opt, &["formats"])).unwrap());
+
+    // 2. Query both `load_options` and `context_limits` on the redirected BF16 alias with the
+    //    clicked `formats` payload (exact sequence triggered by `pickFormat` in `ui/js/ui/setup.js`).
+    let more = format!(r#","formats":{bf16_formats}"#);
+    let (ok, bf16_body) = ask("load_options", "Muse-Glimmer-1.5-30B", &more);
+    assert!(ok, "load_options rejected BF16 + -assistant DFlash2: {bf16_body}");
+    let bf16_view = json::parse_json(&bf16_body).unwrap();
+    assert_eq!(
+        ["weights", "keys", "values", "draft"].map(|k| text(&bf16_view, &["formats", k])),
+        ["bf16", "bf16", "bf16", "fp8"],
+    );
+    assert_eq!(text(&bf16_view, &["label"]), "BF16 weights, BF16 cache, DFlash2 in FP8");
+    assert_eq!(text(&bf16_view, &["vision", "start"]), "on", "{bf16_body}");
+    assert!(at(&bf16_view, &["plan", "bytes"]).as_u64().unwrap() > 1 << 30, "{bf16_body}");
+
+    let (ok, limits_body) = ask("context_limits", "Muse-Glimmer-1.5-30B", &more);
+    assert!(ok, "context_limits rejected BF16 + -assistant DFlash2: {limits_body}");
+    let limits = json::parse_json(&limits_body).unwrap();
+    assert_eq!(at(&limits, &["model"]).as_u64(), Some(1_048_576), "{limits_body}");
+
+    // 3. Persist via `set_formats` and verify registry reload keeps BF16 weights + DFlash2.
+    let (ok, save_body) = ask("set_formats", "Muse-Glimmer-1.5-30B", &more);
+    assert!(ok, "set_formats rejected BF16 + -assistant DFlash2: {save_body}");
+    let mut reloaded = state.cfg.clone();
+    assert_eq!(restore_from(&mut reloaded, &reg), Ok(true));
+    let (resolved, kind) = formats::current(&reloaded, "Muse-Glimmer-1.5-30B").unwrap();
+    assert_eq!(
+        (resolved.weights, resolved.cache, kind, resolved.draft_fp8),
+        (Weights::Bf16, Cache::Bf16, Some(Kind::DFlash2), Some(true)),
+    );
+    crate::signals::term_flag().store(false, std::sync::atomic::Ordering::Release);
 }
