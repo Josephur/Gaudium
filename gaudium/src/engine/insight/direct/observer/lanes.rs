@@ -1537,17 +1537,18 @@ mod tests {
     #[test]
     fn a_late_completion_cannot_acknowledge_the_next_buffered_row() {
         let (mut o, recorded) = listener(2);
-        // Replace the worker with a receiver we drive here. It cannot answer
-        // before the timed wait ends.
-        let (tx, rx) = threads::sync_channel(2);
-        let original = std::mem::replace(&mut o.records.tx, tx);
         o.before_buffered_row();
         assert!(o.buffered_reply.is_none());
         let held = Arc::clone(&o.copies.lease);
         for last in [Some(true), Some(false)] {
+            // Hold the message until the wait has timed out. Restoring the
+            // worker first also closes this queue if nothing was sent.
+            let (tx, rx) = threads::sync_channel(1);
+            let original = std::mem::replace(&mut o.records.tx, tx);
             o.copies.held = last;
             o.before_buffered_row();
-            let Told::Flush(done) = rx.recv_timeout(Duration::from_millis(100)).unwrap() else {
+            o.records.tx = original;
+            let Told::Flush(done) = rx.recv().unwrap() else {
                 panic!("expected copy wait");
             };
             assert!(done.send(Ok(())).is_err());
@@ -1556,7 +1557,6 @@ mod tests {
         }
         drop(held);
         o.before_buffered_row();
-        o.records.tx = original;
         drop(o);
         assert!(recorded.recv().unwrap().is_empty());
     }
