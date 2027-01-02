@@ -265,6 +265,7 @@ pub(super) struct Cohorts {
     groups: Vec<LaneSet>,
     cohort_of: Vec<LaneSet>,
     eligible: LaneSet,
+    verified: LaneSet,
     current: LaneSet,
 }
 
@@ -276,6 +277,7 @@ impl Cohorts {
         packed_cap: usize,
     ) -> Option<Self> {
         let mut draft = LaneSet::default();
+        let mut drafted = 0usize;
         let mut draining = false;
         let mut live = LaneSet::default();
         let mut ready = LaneSet::default();
@@ -293,6 +295,7 @@ impl Cohorts {
             live.insert(i);
             if a.ready_for_decode_inject() {
                 ready.insert(i);
+                drafted += usize::from(cfg.spread_lanes && a.has_pending_verify_drafts(cfg));
                 // If a neural request is certain, issue it first. A peer with
                 // only its final anchor left can then verify in the same step.
                 if cfg.batched_draft
@@ -310,18 +313,33 @@ impl Cohorts {
         }
         let stages = stages.max(1);
         let max_width = packed_cap.max(1);
-        if cfg.prefill_interleave {
-            return Self::by_slot(live, &ready, &draft, lanes.len(), stages, max_width);
-        }
-        let threshold = if stages > 1 { stages } else { max_width };
-        if !draining && live.len() <= threshold {
-            return None;
-        }
-        if stages > 1 {
-            Self::partition_sticky(lanes, live, &ready, &draft, stages, max_width)
+        let mut out = if cfg.prefill_interleave {
+            Self::by_slot(live, &ready, &draft, lanes.len(), stages, max_width)
         } else {
-            Self::partition(live, &ready, &draft, lanes.len(), 1, max_width)
+            let threshold = if stages > 1 { stages } else { max_width };
+            if !draining && live.len() <= threshold {
+                return None;
+            }
+            if stages > 1 {
+                Self::partition_sticky(lanes, live, &ready, &draft, stages, max_width)
+            } else {
+                Self::partition(live, &ready, &draft, lanes.len(), 1, max_width)
+            }
+        }?;
+        // Wave packing can pace individual steps independently. Only the resolved
+        // spread switch enables a wait between cohorts. Once the partition is
+        // fixed, reuse its ready bits instead of allocating another wide set.
+        if drafted != 0 {
+            if drafted != ready.len() {
+                for (i, lane) in lanes.iter().enumerate() {
+                    if !lane.as_ref().is_some_and(|a| a.has_pending_verify_drafts(cfg)) {
+                        ready.remove(i);
+                    }
+                }
+            }
+            out.verified = ready;
         }
+        Some(out)
     }
 
     // TODO(proof #1217): each full slot range survives churn elsewhere unless it would
@@ -380,6 +398,7 @@ impl Cohorts {
             groups: vec![LaneSet::default(); num_lanes],
             cohort_of: vec![LaneSet::default(); num_lanes],
             eligible: LaneSet::default(),
+            verified: LaneSet::default(),
             current: LaneSet::default(),
         }
     }
@@ -536,6 +555,26 @@ impl Cohorts {
             }
             self.admit(&mask, ready, draft);
         }
+    }
+
+    // TODO(proof #1217): only delay a new group with actual drafts to verify.
+    // A group issuing drafts contains only lanes with no pending reply.
+    pub fn next_paced(
+        &self,
+        rr: usize,
+        pace: Option<&EntryPace>,
+        now_us: u64,
+    ) -> (Option<usize>, Option<u64>) {
+        if !self.current.is_empty() || pace.is_none() || self.verified.is_empty() {
+            return (self.next(rr), None);
+        }
+        let from = |start| std::iter::successors(self.eligible.first_at_or_after(start), |&i| {
+            self.eligible.first_at_or_after(i + 1)
+        });
+        let ready = from(rr)
+            .chain(from(0).take_while(|&i| i < rr))
+            .map(|rep| (rep, !self.groups[rep].is_disjoint(&self.verified)));
+        next_step(ready, pace, now_us)
     }
 
     pub fn next(&self, rr: usize) -> Option<usize> {
@@ -743,6 +782,46 @@ mod tests {
                 &LaneSet::from_mask(0xc0),
             ]
         );
+    }
+
+    #[test]
+    fn cohorts_pace_drafted_verify_waves_without_stalling_mid_cohort_or_draft_issue() {
+        let partition = |draft, verified| {
+            let live = LaneSet::from_range(8);
+            let mut groups =
+                Cohorts::partition(live.clone(), &live, &LaneSet::from_mask(draft), 8, 4, 4)
+                    .unwrap();
+            groups.verified = LaneSet::from_mask(verified);
+            groups
+        };
+        let mut pace = EntryPace::default();
+        pace.note_step(12_000.0);
+        pace.note_draft(6_000.0);
+        assert_eq!(pace.gap_us(), 15_000);
+        pace.entered(0, 100_000);
+
+        // Four pairs of 8 lanes: all 4 pairs carry verified drafts.
+        let mut all_verified = partition(0, 0xff);
+        // Cohort 0 (same rep as last entered) enters immediately; cohorts 2/4/6 wait.
+        assert_eq!(all_verified.next_paced(2, Some(&pace), 105_000), (Some(0), None));
+        all_verified.take(0);
+        // Mid-cohort member 1 emits immediately with zero wait.
+        assert_eq!(all_verified.next_paced(2, Some(&pace), 105_000), (Some(1), None));
+        all_verified.take(1);
+        // Remaining cohorts (2, 4, 6) are held for the remaining 10_000 us until deadline.
+        assert_eq!(all_verified.next_paced(2, Some(&pace), 105_000), (None, Some(10_000)));
+        assert_eq!(all_verified.next_paced(2, Some(&pace), 115_000), (Some(2), None));
+
+        // Undrafted (K=0) and draft-issuing cohorts are never held by EntryPace.
+        let k0 = partition(0, 0);
+        assert_eq!(k0.next_paced(2, Some(&pace), 105_000), (Some(2), None));
+        let issuing = partition(0x0c, 0xf3);
+        assert_eq!(issuing.next_paced(2, Some(&pace), 105_000), (Some(2), None));
+
+        // Anchor-only cohort whose pending_drafts was Some(empty) (e.g., EOS-first MTP batch)
+        // must never enter `verified` or be delayed by EntryPace.
+        let anchor_only = partition(0, 0xf3);
+        assert_eq!(anchor_only.next_paced(2, Some(&pace), 105_000), (Some(2), None));
     }
 
     #[test]
