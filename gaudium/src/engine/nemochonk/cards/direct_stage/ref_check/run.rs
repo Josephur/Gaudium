@@ -154,7 +154,7 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
         KvCacheFormat::Fp8Group128F32Scale
     };
     let prompt_options = PrefillOptions::for_load(
-        n, lanes, border_rows, &formats, (state_opts.kv_format, state_opts.indexer_format),
+        n, lanes, border_rows, &formats, (state_opts.kv_format, state_opts.indexer_format), state_opts.context_len,
     )?;
     let (mask_tail, rest_rows) = (prompt_options.mask_tail, prompt_options.tiles.rest_rows(border_rows));
     let req = PlacementRequest::from_spec_with_formats(

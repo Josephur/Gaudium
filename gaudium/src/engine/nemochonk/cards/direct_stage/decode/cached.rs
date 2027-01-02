@@ -1,5 +1,6 @@
 //! Prepares the programs of a decode step ahead of time and runs the prepared ones.
 
+use super::super::prefill::{masked_reserve, secondary_room};
 use super::*;
 
 /// Above this lane count, prewarm only lane 0's steady decode/verify widths so the 32,768-page
@@ -178,9 +179,9 @@ impl DirectStageBackend {
                 Err(PrepareError::Full(_)) => break 'outer,
                 Err(e) => return Err(e.message()),
             };
-            // TODO(proof #1217): a partial step may keep only pages above the
-            // compile reserve. Release its complete binding on a shortfall.
-            if partial && !super::super::prefill::secondary_room(&live.session, MIN_FREE_CMD_PAGES_FOR_COMPILE) {
+            // TODO(proof #1217): keep the same first-request reserve as the
+            // masked prompt. Release the complete binding on a shortfall.
+            if partial && !secondary_room(&live.session, masked_reserve()) {
                 prog.release(&mut live.session).map_err(|e| e.to_string())?;
                 break 'outer;
             }

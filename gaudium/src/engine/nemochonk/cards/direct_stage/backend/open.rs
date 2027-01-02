@@ -117,7 +117,7 @@ impl DirectStageBackend {
         check_v2_overlap(want_v2_moe)?;
         let mut prefill_options = PrefillOptions::for_load(
             arena.world_size, arena.lanes, arena.border_rows, &formats,
-            (arena.lane_state.kv_format, arena.lane_state.indexer_format),
+            (arena.lane_state.kv_format, arena.lane_state.indexer_format), u64::from(arena.lane_state.context_len),
         )?;
         let prefill_buckets = prefill_buckets_from_env()? || prefill_options.mask_tail;
         let h6 = Coefficients::verify(H6_VERSION, h6_bytes)

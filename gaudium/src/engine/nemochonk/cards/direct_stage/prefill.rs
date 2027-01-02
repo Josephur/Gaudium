@@ -147,11 +147,15 @@ fn masked_prefill_uses_an_optional_program_only_for_resident_full_tiles() {
     }
 }
 
-// Both lanes' steady decode programs are already resident. For the shared masked width,
-// count the compile watermark inside the reserve instead of holding those pages twice.
+// Once the steady decode programs are resident, count the compile watermark
+// inside the reserve. The first request still binds MTP and new context keys.
 // TODO(proof #1217): leave at least the compile watermark plus 1,024 pages for new keys.
+pub(super) fn masked_reserve() -> usize {
+    OTHER_LANE_RESERVE_PAGES.max(MIN_FREE_CMD_PAGES_FOR_COMPILE + 1_024)
+}
+
 fn masked_pair_fits(free: usize) -> bool {
-    free >= OTHER_LANE_RESERVE_PAGES.max(MIN_FREE_CMD_PAGES_FOR_COMPILE + 1_024)
+    free >= masked_reserve()
 }
 
 #[test]
@@ -162,6 +166,16 @@ fn masked_prefill_two_lanes_keep_room_for_decode() {
     let after_second_lane = 18_200 - 2 * 3_991 - 4_536 - 2 * 128;
     assert!(masked_pair_fits(after_second_lane));
     assert!(!masked_pair_fits(MIN_FREE_CMD_PAGES_FOR_COMPILE + 1_023));
+}
+
+#[test]
+fn partial_steps_leave_room_for_the_first_request() {
+    // Free after the two prompt widths, followed by T=3 and T=2 at 32K.
+    let free = 6_521 - 458 - 401;
+    let reserve = masked_reserve();
+    assert!(free >= reserve);
+    assert!(reserve >= MIN_FREE_CMD_PAGES_FOR_COMPILE + 1_024);
+    assert!(free - 458 - 401 < reserve);
 }
 
 /// Whether the prompt programs of `lane` for one context length are built at load, with `free`

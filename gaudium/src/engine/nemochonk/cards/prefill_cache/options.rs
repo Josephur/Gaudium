@@ -38,11 +38,15 @@ pub(crate) struct PrefillOptions {
 #[test]
 fn file_experts_require_warm_programs_and_the_measured_cache_layout() {
     let cache = (KvCacheFormat::Bf16, IndexerCacheFormat::Fp8Group128);
-    assert!(PrefillOptions::file_tail(cache, true, false));
-    assert!(!PrefillOptions::file_tail(cache, false, false));
-    assert!(!PrefillOptions::file_tail(cache, true, true));
-    assert!(!PrefillOptions::file_tail((cache.0, IndexerCacheFormat::Bf16), true, false));
-    assert!(!PrefillOptions::file_tail((KvCacheFormat::Fp8Group128F32Scale, cache.1), true, false));
+    let fits = |cache, context, warm, bypass| PrefillOptions::file_tail(cache, context, 1024, warm, bypass);
+    assert!(!fits(cache, 512, true, false));
+    assert!(!fits(cache, 1023, true, false));
+    assert!(fits(cache, 1024, true, false));
+    assert!(fits(cache, 1_048_576, true, false));
+    assert!(!fits(cache, 1024, false, false));
+    assert!(!fits(cache, 1024, true, true));
+    assert!(!fits((cache.0, IndexerCacheFormat::Bf16), 1024, true, false));
+    assert!(!fits((KvCacheFormat::Fp8Group128F32Scale, cache.1), 1024, true, false));
 }
 
 impl PrefillOptions {
@@ -69,13 +73,16 @@ impl PrefillOptions {
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     }
 
-    fn file_tail(cache: (KvCacheFormat, IndexerCacheFormat), warm: bool, bypass: bool) -> bool {
-        warm && !bypass && matches!(cache, (KvCacheFormat::Bf16, IndexerCacheFormat::Fp8Group128))
+    // TODO(proof #1217): the primary program must fit the lane before reserving its width.
+    fn file_tail(
+        cache: (KvCacheFormat, IndexerCacheFormat), context: u64, rows: u32, warm: bool, bypass: bool,
+    ) -> bool {
+        u64::from(rows) <= context && warm && !bypass && matches!(cache, (KvCacheFormat::Bf16, IndexerCacheFormat::Fp8Group128))
     }
 
     pub(crate) fn for_load(
         cards: usize, lanes: usize, rows: u32, formats: &StageFormats,
-        cache: (KvCacheFormat, IndexerCacheFormat),
+        cache: (KvCacheFormat, IndexerCacheFormat), context: u64,
     ) -> Result<Self, String> {
         let mut options = Self::from_env_with_default(false)?;
         let automatic = Self::automatic_mask(cards, lanes, rows, formats, options.tiles);
@@ -83,7 +90,7 @@ impl PrefillOptions {
             if formats.v2_experts {
                 options.mask_tail = true;
             } else if std::env::var_os(PREFILL_BUCKETS_ENV).is_none()
-                && Self::file_tail(cache, Self::prewarm_enabled(), Self::bypass_cache())
+                && Self::file_tail(cache, context, rows, Self::prewarm_enabled(), Self::bypass_cache())
             {
                 options.mask_tail = true;
                 options.resident_tail = rows;
