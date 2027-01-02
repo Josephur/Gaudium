@@ -48,7 +48,19 @@ struct Binding {
     selective: bool,
     retained_topology: Option<BaseTopology>,
     code: BTreeMap<String, Code>,
+    #[cfg(test)]
+    test_pins: BTreeMap<String, [u8; 48]>,
     trace: Trace,
+}
+
+impl Binding {
+    fn active_pin(&self, file: &str) -> Option<[u8; 48]> {
+        #[cfg(test)]
+        if let Some(&pin) = self.test_pins.get(file) {
+            return Some(pin);
+        }
+        self.code.get(file).map(|c| c.pin)
+    }
 }
 
 /// A cache entry whose kernel launches count once in the first sample of each arm.
@@ -60,15 +72,15 @@ pub(in crate::engine::nemochonk::cards::direct_stage) enum CacheKey {
 }
 
 #[derive(Default, Clone)]
-pub(super) struct Trace {
-    pub(super) nodes: usize,
+pub(in crate::engine::nemochonk::cards::direct_stage) struct Trace {
+    pub(in crate::engine::nemochonk::cards::direct_stage) nodes: usize,
     pub(super) catalog: BTreeMap<String, (usize, String)>,
     pub(super) hits: BTreeSet<String>,
-    pub(super) moved: usize,
-    pub(super) binds: usize,
-    pub(super) seen: BTreeMap<String, usize>,
-    pub(super) targets: BTreeMap<String, (usize, [u8; 48])>,
-    pub(super) graphs: usize,
+    pub(in crate::engine::nemochonk::cards::direct_stage) moved: usize,
+    pub(in crate::engine::nemochonk::cards::direct_stage) binds: usize,
+    pub(in crate::engine::nemochonk::cards::direct_stage) seen: BTreeMap<String, usize>,
+    pub(in crate::engine::nemochonk::cards::direct_stage) targets: BTreeMap<String, (usize, [u8; 48])>,
+    pub(in crate::engine::nemochonk::cards::direct_stage) graphs: usize,
     pub(super) selective: bool,
     encoded: Vec<u8>,
     credited: BTreeSet<CacheKey>,
@@ -104,7 +116,7 @@ impl Trace {
         }
     }
 
-    pub(super) fn signature(&self, tile: usize, depth: usize) -> String {
+    pub(in crate::engine::nemochonk::cards::direct_stage) fn signature(&self, tile: usize, depth: usize) -> String {
         let mut input = tile.to_le_bytes().to_vec();
         input.extend_from_slice(&depth.to_le_bytes());
         input.extend_from_slice(&self.encoded);
@@ -133,7 +145,7 @@ pub(super) fn capture() {
     ACTIVE.with_borrow_mut(|b| b.capture = true);
 }
 
-pub(super) fn finish_sample0() -> Trace {
+pub(in crate::engine::nemochonk::cards::direct_stage) fn finish_sample0() -> Trace {
     ACTIVE.with_borrow_mut(|b| {
         b.sample0 = false;
         let mut tr = b.trace.clone();
@@ -148,12 +160,32 @@ pub(super) fn finish_sample0() -> Trace {
     })
 }
 
+#[cfg(test)]
+pub(in crate::engine::nemochonk::cards::direct_stage) fn install_test_target(
+    file: &str,
+    pin: [u8; 48],
+    capture: bool,
+) {
+    ACTIVE.set(Binding {
+        capture,
+        sample0: true,
+        test_pins: BTreeMap::from([(file.to_owned(), pin)]),
+        ..Binding::default()
+    });
+}
+
 pub(in crate::engine::nemochonk::cards) fn active_kernel_pin(file: &str) -> Option<[u8; 48]> {
-    ACTIVE.with_borrow(|b| b.code.get(file).map(|c| c.pin))
+    ACTIVE.with_borrow(|b| b.active_pin(file))
 }
 
 pub(in crate::engine::nemochonk::cards) fn has_active_replacements() -> bool {
-    ACTIVE.with_borrow(|b| !b.code.is_empty())
+    ACTIVE.with_borrow(|b| {
+        #[cfg(test)]
+        if !b.test_pins.is_empty() {
+            return true;
+        }
+        !b.code.is_empty()
+    })
 }
 
 pub(in crate::engine::nemochonk::cards::direct_stage) fn record_kernels<T>(
@@ -165,6 +197,23 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn record_kernels<T>(
         .with_borrow_mut(|slot| std::mem::replace(slot, prev))
         .unwrap_or_default();
     (out, recorded)
+}
+
+/// Run one preparation attempt under per-attempt kernel recording, discarding recorded bindings
+/// and rolling back partial trace changes if the attempt fails.
+// TODO(proof #1217): a failed compilation attempt leaves both `RECORD_KERNELS` and `ACTIVE.trace` identical to their state before the attempt.
+pub(in crate::engine::nemochonk::cards::direct_stage) fn try_record_kernels<T, E>(
+    f: impl FnOnce() -> Result<T, E>,
+) -> Result<(T, BTreeMap<String, usize>), E> {
+    let saved_trace = ACTIVE.with_borrow(|b| b.trace.clone());
+    let (res, recorded) = record_kernels(f);
+    match res {
+        Ok(val) => Ok((val, recorded)),
+        Err(err) => {
+            ACTIVE.with_borrow_mut(|b| b.trace = saved_trace);
+            Err(err)
+        }
+    }
 }
 
 pub(in crate::engine::nemochonk::cards) fn note_reused_kernels<'a>(
@@ -190,7 +239,12 @@ pub(in crate::engine::nemochonk::cards) fn note_reused_kernels<'a>(
     if !recorded {
         ACTIVE.with_borrow_mut(|b| {
             if b.sample0 {
-                b.trace.credit(&local, b.capture, |file| b.code.get(file).map(|c| c.pin));
+                let b_ref = &*b;
+                let pin_map: BTreeMap<String, [u8; 48]> = local
+                    .keys()
+                    .filter_map(|f| b_ref.active_pin(f).map(|p| (f.clone(), p)))
+                    .collect();
+                b.trace.credit(&local, b.capture, |file| pin_map.get(file).copied());
             }
         });
     }
@@ -204,7 +258,30 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn note_cached_kernels(
 ) {
     ACTIVE.with_borrow_mut(|b| {
         if b.sample0 {
-            b.trace.credit_cached(key, kernels, b.capture, |file| b.code.get(file).map(|c| c.pin));
+            let b_ref = &*b;
+            let pin_map: BTreeMap<String, [u8; 48]> = kernels
+                .keys()
+                .filter_map(|f| b_ref.active_pin(f).map(|p| (f.clone(), p)))
+                .collect();
+            b.trace.credit_cached(key, kernels, b.capture, |file| pin_map.get(file).copied());
+        }
+    });
+}
+
+/// Credit one successful uncached program execution to sample zero. Distinct real uncached
+/// launches each contribute their winning attempt's bindings, while failed retries contribute
+/// nothing.
+pub(in crate::engine::nemochonk::cards::direct_stage) fn note_uncached_kernels(
+    kernels: &BTreeMap<String, usize>,
+) {
+    ACTIVE.with_borrow_mut(|b| {
+        if b.sample0 {
+            let b_ref = &*b;
+            let pin_map: BTreeMap<String, [u8; 48]> = kernels
+                .keys()
+                .filter_map(|f| b_ref.active_pin(f).map(|p| (f.clone(), p)))
+                .collect();
+            b.trace.credit(kernels, b.capture, |file| pin_map.get(file).copied());
         }
     });
 }
@@ -237,17 +314,18 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn bound_kernel(file: &str
         }
     });
     ACTIVE.with_borrow_mut(|b| {
-        let code = b.code.get(file);
+        let pin = b.active_pin(file);
+        let code = b.code.get(file).cloned();
         if !recorded && b.sample0 {
             if b.capture {
                 *b.trace.seen.entry(file.to_owned()).or_default() += 1;
             }
-            if let Some(code) = code {
-                b.trace.targets.entry(file.into()).or_insert((0, code.pin)).0 += 1;
+            if let Some(pin) = pin {
+                b.trace.targets.entry(file.into()).or_insert((0, pin)).0 += 1;
                 b.trace.binds += 1;
             }
         }
-        code.cloned()
+        code
     })
 }
 
@@ -773,6 +851,8 @@ impl Pool {
             retained_topology: if selective { self.base_topology.clone() } else { None },
             orders,
             code,
+            #[cfg(test)]
+            test_pins: BTreeMap::new(),
             trace: Trace::default(),
         });
         Ok(())
