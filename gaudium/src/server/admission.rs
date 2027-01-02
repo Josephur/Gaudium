@@ -205,7 +205,7 @@ pub(super) fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
 // TODO(proof #1217): a configured second drafter is one the load of its model reads.
 pub(super) fn check_second_drafter(cfg: &ServerConfig) -> Result<(), String> {
     for (id, own) in cfg.per_model.iter().filter(|(_, o)| o.draft_beside.is_some()) {
-        if own.direct_family != Some(ModelFamily::Gemma4) || own.draft_model.is_none() || own.parallel.unwrap_or(cfg.parallel) > 1 {
+        if own.direct_family != Some(ModelFamily::Gemma4) || !own.draft_model.as_deref().is_some_and(|d| d.as_os_str() != "off") || own.parallel.unwrap_or(cfg.parallel) > 1 {
             return Err(format!("--draft-beside {id}: only a Direct Gemma 4 model on one lane, with its first drafter in --draft-model, takes a second one"));
         }
     }
