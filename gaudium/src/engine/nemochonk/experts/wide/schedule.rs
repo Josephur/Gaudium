@@ -689,6 +689,17 @@ impl WideMoeSchedule {
         self.v2_compact.is_some()
     }
 
+    /// Read-only view of the compact V2 route-words spans and layout for drained diagnostics.
+    /// Returns `(source_span, active_window_if_staged, total_route_words, c_waves, w1_cols, w2_cols)`
+    /// where `source_span` points to `staged_routes` when multi-chunk route staging is active or
+    /// `routed_span` otherwise. Zero effect on normal execution.
+    pub(crate) fn v2_compact_route_info(&self) -> Option<(Span, Option<Span>, u32, u32, u32, u32)> {
+        let vc = self.v2_compact?;
+        let src = vc.staged_routes.unwrap_or(self.routed_span);
+        let active = vc.staged_routes.map(|_| self.routed_span);
+        Some((src, active, vc.total_route_words, vc.c_waves, vc.w1_cols, vc.w2_cols))
+    }
+
     /// The shared expert runs in a program without weight banks: neither with the only chunk nor
     /// beside paired ones.
     pub(crate) fn v2_posts_alone(&self) -> bool {
@@ -833,12 +844,48 @@ impl WideMoeSchedule {
         r_post_mixer: Span,
         r_out: Span,
     ) -> Result<PreparedDag, String> {
+        self.prepare_program_as(session, kernels, prog_idx, cfg, w, r_block_in, r_post_mixer, r_out, false)
+    }
+
+    /// Diagnostic-only preparation reusing the exact V2 schedule from `place`/`split` onward with
+    /// pre-uploaded `ids` and `rw_in` (skipping router GEMM and `NcRoute`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_forced_v2_program(
+        &self,
+        session: &mut DagSession,
+        kernels: &TableKernels<'_>,
+        prog_idx: usize,
+        cfg: &MoeBlockConfig,
+        w: &MoeWeightSpans,
+        r_block_in: Span,
+        r_post_mixer: Span,
+        r_out: Span,
+    ) -> Result<PreparedDag, String> {
+        if !self.is_v2() {
+            return Err("prepare_forced_v2_program requires a V2 schedule".into());
+        }
+        self.prepare_program_as(session, kernels, prog_idx, cfg, w, r_block_in, r_post_mixer, r_out, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_program_as(
+        &self,
+        session: &mut DagSession,
+        kernels: &TableKernels<'_>,
+        prog_idx: usize,
+        cfg: &MoeBlockConfig,
+        w: &MoeWeightSpans,
+        r_block_in: Span,
+        r_post_mixer: Span,
+        r_out: Span,
+        forced_routes: bool,
+    ) -> Result<PreparedDag, String> {
         let reuse = self.reuse_spans(prog_idx);
         if self.is_v2_edma_program(prog_idx) {
             session
                 .prepare(|b| {
                     let launcher = SessionLauncher { binder: b, kernels };
-                    self.emit_program(prog_idx, &launcher, cfg, w, r_block_in, r_post_mixer, r_out)
+                    self.emit_program_as(prog_idx, &launcher, cfg, w, r_block_in, r_post_mixer, r_out, forced_routes)
                         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
                 })
                 .map_err(|e| format!("prepare route-copy sub-program {prog_idx}: {e}"))
@@ -847,7 +894,7 @@ impl WideMoeSchedule {
                 .prepare_tiled_windows_reusing(reuse, |b| {
                     let launcher = SessionLauncher { binder: b, kernels };
                     let nodes = self
-                        .emit_program(prog_idx, &launcher, cfg, w, r_block_in, r_post_mixer, r_out)
+                        .emit_program_as(prog_idx, &launcher, cfg, w, r_block_in, r_post_mixer, r_out, forced_routes)
                         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                     b.with_tiled_reuse(nodes, reuse)
                         .map_err(|e| -> Box<dyn std::error::Error> { format!("plain with_tiled_reuse: {e:?}").into() })
@@ -859,7 +906,7 @@ impl WideMoeSchedule {
                 .prepare_tiled_mixed_pipeline_reusing(reuse, |b| {
                     let launcher = SessionLauncher { binder: b, kernels };
                     let nodes = self
-                        .emit_program(prog_idx, &launcher, cfg, w, r_block_in, r_post_mixer, r_out)
+                        .emit_program_as(prog_idx, &launcher, cfg, w, r_block_in, r_post_mixer, r_out, forced_routes)
                         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                     if v2_compact {
                         b.with_tiled_reuse(nodes, reuse)
