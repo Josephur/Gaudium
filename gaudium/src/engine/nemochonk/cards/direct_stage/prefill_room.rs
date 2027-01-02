@@ -106,6 +106,8 @@ pub(super) enum Keep {
     Always,
     /// They stay beside those of the full width, and never push one out.
     Beside,
+    /// Retain the most recent unmasked read width only while there is spare room.
+    LastShort,
     /// They go at once.
     Never,
 }
@@ -284,7 +286,11 @@ impl DirectStageBackend {
         } else if self.prefill_options.resident_tail != 0 && crate::decisions::pc_transient_read(
             u64::from(key.sub_rows), u64::from(self.max_wide_sub_rows()), u64::from(self.prefill_options.resident_tail),
         ) {
-            Ok(Keep::Never)
+            let short = crate::decisions::pc_short_read(
+                key.sub_rows.into(), self.max_wide_sub_rows().into(),
+                self.prefill_options.resident_tail.into(), GDP_CHUNK_TOKENS.into(),
+            );
+            Ok(if short { Keep::LastShort } else { Keep::Never })
         } else if !(tiles.pool_pin || tiles.share_lanes) {
             Ok(Keep::Always)
         } else {

@@ -680,6 +680,15 @@ impl DirectStageBackend {
                 return Err(direct_owner::load_failed(e, close_res));
             }
         };
+        // Allow one key per expert block for each resident width and the last short
+        // read. The session still checks free command pages and runs for every insert.
+        // TODO(proof #1217): this host entry limit never reduces existing capacity.
+        let wide_capacity = if prefill_buckets { 192usize } else { 64 };
+        let wide_capacity = if prefill_options.resident_tail != 0 {
+            wide_capacity.max(moe_cfgs.len().saturating_mul(3))
+        } else {
+            wide_capacity
+        };
         let mut backend = Self {
             spec,
             arena,
@@ -722,7 +731,7 @@ impl DirectStageBackend {
             prefill_cache: PreparedProgramCache::new(
                 if prefill_buckets { 24 } else { DEFAULT_PREFILL_CACHE_CAPACITY }.max(4 * lanes),
             ),
-            wide_moe_cache: PreparedProgramCache::new(if prefill_buckets { 192 } else { 64 }),
+            wide_moe_cache: PreparedProgramCache::new(wide_capacity),
             wide_moe_v2_kinds: BTreeMap::new(),
             v2_moe_selection: V2MoeStageSelection::default(),
             mtp_cache: PreparedProgramCache::new(if prefill_buckets { 48 } else { 0 }.max(mtp_capacity)),

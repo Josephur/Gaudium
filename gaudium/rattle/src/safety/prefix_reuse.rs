@@ -28,6 +28,7 @@ extern "C" {
     fn gr_reuse_may_restore(readable: bool, best: u64, offered: u64, at: u64) -> bool;
     fn gr_reuse_may_evict(pins: u64, busy: bool, target: bool) -> bool;
     fn gr_reuse_transient_read(rows: u64, full: u64, resident: u64) -> bool;
+    fn gr_reuse_short_read(rows: u64, full: u64, resident: u64, limit: u64) -> bool;
     fn gr_reuse_physical_width(real_rows: u64, capacity: u64, canonical: u64, resident: u64) -> u64;
 }
 
@@ -133,6 +134,12 @@ pub fn may_evict(pins: u64, busy: bool, target: bool) -> bool {
 #[inline]
 pub fn transient_read(rows: u64, full: u64, resident: u64) -> bool {
     unsafe { gr_reuse_transient_read(rows, full, resident) }
+}
+
+/// As `pc_short_read`.
+#[inline]
+pub fn short_read(rows: u64, full: u64, resident: u64, limit: u64) -> bool {
+    unsafe { gr_reuse_short_read(rows, full, resident, limit) }
 }
 
 /// As `pc_physical_width`.

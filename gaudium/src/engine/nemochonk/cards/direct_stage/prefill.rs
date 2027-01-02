@@ -104,6 +104,36 @@ fn rollback_optional_width<K: Ord + Clone, S, V>(
     gone.behind(Ok(()))
 }
 
+/// Retire older short reads before trying a different width. A pinned entry stays
+/// until its owner completes, even when that leaves no space for the new read.
+fn release_other_transient_reads<S, V>(
+    cache: &mut PreparedProgramCache<WideMoeCacheKey, V>,
+    keep_rows: u32,
+    full: u32,
+    resident_tail: u32,
+    flight: &SramFlightGuard,
+    session: &mut S,
+    release_one: impl FnMut(&mut S, V) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<usize, String> {
+    if resident_tail == 0 {
+        return Ok(0);
+    }
+    let stale: Vec<WideMoeCacheKey> = cache
+        .iter()
+        .map(|(k, _)| *k)
+        .filter(|k| {
+            k.expert_class == ExpertClass::Reading
+                && k.sub_rows != keep_rows
+                && crate::decisions::pc_short_read(
+                    k.sub_rows.into(), full.into(), resident_tail.into(), GDP_CHUNK_TOKENS.into(),
+                )
+        })
+        .collect();
+    let before = cache.stats().entries;
+    rollback_optional_width(cache, &stale, flight, session, release_one)?;
+    Ok(before - cache.stats().entries)
+}
+
 // TODO(proof #1217): leave the compile watermark and the decode reserve
 // untouched. Additional lanes also need space for packed and per-lane programs.
 fn room_for_full_only(free: usize, lanes: usize) -> bool {
@@ -1129,6 +1159,7 @@ impl DirectStageBackend {
             block_idx, sub_rows, expert_class, [r_block_in, r_post_mixer, r_out, work_base],
         );
         let mut keep = self.keep_wide(&key, one)?;
+        let full_wide_rows = self.max_wide_sub_rows();
         let beside = match keep {
             Keep::Beside => self.stage_prefill_pool_budget(sub_rows, sub_rows)?.one_moe + BESIDE_SPARE_PAGES,
             _ => 0,
@@ -1238,6 +1269,33 @@ impl DirectStageBackend {
                 keep = Keep::Never;
             }
         }
+        // Hits, writes and suspended groups were already classified as Always.
+        if keep == Keep::LastShort {
+            let released = release_other_transient_reads(
+                &mut self.wide_moe_cache,
+                sub_rows,
+                full_wide_rows,
+                self.prefill_options.resident_tail,
+                &live.sram_guard,
+                &mut live.session,
+                |s, old| release(s, old),
+            )?;
+            if released > 0 {
+                self.wide_moe_v2_kinds
+                    .retain(|k, _| self.wide_moe_cache.contains(k));
+                if let Some(cap) = self.served_route_capture.as_mut() {
+                    cap.retain_keys(|k| self.wide_moe_cache.contains(k));
+                }
+                #[cfg(feature = "rapid-stage")]
+                self.rapid_wide_moe_kernels
+                    .retain(|k, _| self.wide_moe_cache.contains(k));
+            }
+            if !secondary_room(&live.session, MIN_FREE_CMD_PAGES_FOR_COMPILE)
+                || self.wide_moe_cache.stats().entries >= self.wide_moe_cache.capacity()
+            {
+                keep = Keep::Never;
+            }
+        }
         // A secondary cache miss can discover a shortfall only after the
         // complete group is bound. Run it once without caching or rebuilding.
         // Keep::Beside never serves partial, yieldable groups.
@@ -1310,7 +1368,9 @@ impl DirectStageBackend {
                         compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released)
                     },
                 )?;
-                if keep == Keep::Beside && !secondary_room(&live.session, BESIDE_SPARE_PAGES) {
+                if (keep == Keep::Beside && !secondary_room(&live.session, BESIDE_SPARE_PAGES))
+                    || (keep == Keep::LastShort && !secondary_room(&live.session, MIN_FREE_CMD_PAGES_FOR_COMPILE))
+                {
                     return run_once(live, dags, v2_kind, t_p0, cap_info, self.routes.as_ref());
                 }
                 self.step_profile.prepare_us += t_p0.elapsed().as_secs_f64() * 1e6;
@@ -2232,4 +2292,33 @@ fn secondary_wide_moe_prewarm_enforces_post_admission_contiguous_reserve_and_rol
     )
     .expect_err("post-admission reserve failure with failed release must error");
     assert!(left_something(&dirty_err), "failed rollback must mark left_something: {dirty_err}");
+}
+
+#[test]
+fn new_short_read_releases_only_unpinned_short_reads_of_other_widths() {
+    use ExpertClass::{Reading, Writing};
+    let key = |sub_rows, expert_class| WideMoeCacheKey {
+        block_idx: 0, sub_rows, expert_class,
+        r_block_in_addr: 0x1000, r_post_mixer_addr: 0x2000, r_out_addr: 0x3000, scratch_addr: 0x4000,
+    };
+    let stay = [
+        key(1024, Reading), key(FILE_TAIL_ROWS, Reading), key(4, Writing),
+        key(15, Reading), key(13, Reading), key(32, Reading),
+    ];
+    let stale = key(16, Reading);
+    let mut cache = PreparedProgramCache::new(stay.len() + 1);
+    for k in stay.into_iter().chain([stale]) {
+        cache.insert_miss(k, k.sub_rows, |_| unreachable!());
+    }
+    assert_eq!(cache.pin(key(13, Reading)), 1);
+    let mut freed = Vec::new();
+    let count = release_other_transient_reads(
+        &mut cache, 15, 1024, FILE_TAIL_ROWS, &SramFlightGuard::new(), &mut freed,
+        |log, rows| { log.push(rows); Ok(()) },
+    ).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(freed, [16]);
+    assert!(stay.iter().all(|k| cache.contains(k)));
+    assert!(!cache.contains(&stale));
+    assert_eq!(cache.stats().evictions, 0);
 }

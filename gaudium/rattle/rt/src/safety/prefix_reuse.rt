@@ -234,6 +234,16 @@ pub(crate) fn transient_read(rows: u64, full: u64, resident: u64) -> bool
     resident != 0 && rows != full && rows != resident
 }
 
+/// `pc_short_read`: optional space only for a positive transient width up to the limit.
+pub(crate) fn short_read(rows: u64, full: u64, resident: u64, limit: u64) -> bool
+    ensures enabled { result ≡ true → resident ≢ 0 }
+    ensures small { result ≡ true → (0 < rows) × (rows ≤ limit) }
+    ensures neither_warm_width { result ≡ true → (rows ≢ full) × (rows ≢ resident) }
+    ensures every_short_width { resident ≢ 0 → rows ≢ full → rows ≢ resident → 0 < rows → rows ≤ limit → result ≡ true }
+{
+    rows != 0 && rows <= limit && transient_read(rows, full, resident)
+}
+
 /// `pc_physical_width`: physical prompt-tile width for `real_rows` live rows within `capacity`
 /// available physical rows. Takes the caller-chosen `resident` width when `real_rows > 0`,
 /// `resident > 0`, and `real_rows <= resident <= capacity`; otherwise falls back to `canonical`.
@@ -361,6 +371,11 @@ pub extern "C" fn gr_reuse_may_evict(pins: u64, busy: bool, target: bool) -> boo
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_reuse_transient_read(rows: u64, full: u64, resident: u64) -> bool {
     transient_read(rows, full, resident)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_short_read(rows: u64, full: u64, resident: u64, limit: u64) -> bool {
+    short_read(rows, full, resident, limit)
 }
 
 #[unsafe(no_mangle)]

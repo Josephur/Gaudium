@@ -117,6 +117,12 @@ fn transient_read_matches_rattle() {
                     || v::pc_transient_read(rows, full, resident),
                     || reuse::transient_read(rows, full, resident),
                 );
+                for limit in [0, 1, 16, u64::MAX] {
+                    alike(
+                        || v::pc_short_read(rows, full, resident, limit),
+                        || reuse::short_read(rows, full, resident, limit),
+                    );
+                }
             }
         }
     }
