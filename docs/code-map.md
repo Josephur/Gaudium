@@ -993,6 +993,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `helpers.rs`: What the parts of a writing program cost in nodes and scratch, and small steps they share
 - `layout.rs`: The control memory of a writing program, and how its scores are laid out and picked from
 - `mod.rs`: Whole-stage unified WRITING program builder for NemoChonk Direct-SCAL (`T = 1..=64`)
+- `observed.rs`: Keeps the requested residuals and sparse query alive until a prepared writing step finishes
 - `plan.rs`: Plans the writing program of a whole stage
 - `plan_head.rs`: The output head inside a writing program, and what the card picks from its scores
 - `plan_mixer.rs`: The mixer of one block inside a writing program

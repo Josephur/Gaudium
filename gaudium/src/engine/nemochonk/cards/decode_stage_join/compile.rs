@@ -285,7 +285,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_unified_stage_writing(
     let mut seen_files: BTreeSet<String> = BTreeSet::new();
     let mut total_nodes = 0usize;
 
-    let (ctrl_out, head_hfinal, head_logits, head_layout, head_pick, expert_words, head_count, compile_units) = {
+    let (ctrl_out, readers, head_hfinal, head_logits, head_layout, head_pick, expert_words, head_count, compile_units) = {
         let mut planned = plan_unified_stage_writing(
             &ProbeLauncher::new()?,
             spec,
@@ -322,6 +322,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_unified_stage_writing(
         }
         (
             planned.ctrl,
+            planned.readers,
             planned.head_hfinal,
             planned.head_logits,
             planned.head_layout,
@@ -373,7 +374,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_unified_stage_writing(
                     exact_join,
                     |_| Ok(()),
                 )?;
-                if plan.units.len() != compile_units.len() || plan.head_chunks.len() != head_count {
+                if plan.readers != readers || plan.units.len() != compile_units.len() || plan.head_chunks.len() != head_count {
                     return Err("writing program count changed after probing".to_string());
                 }
                 bound.insert(plan)
@@ -540,6 +541,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_unified_stage_writing(
 
     Ok(CachedUnifiedWritingProgram {
         ctrl: ctrl_out,
+        readers,
         dags,
         head_hfinal,
         head_logits,

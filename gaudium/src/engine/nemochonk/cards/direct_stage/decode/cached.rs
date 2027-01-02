@@ -404,6 +404,7 @@ impl DirectStageBackend {
         // Validate dynamic control words and pack into ONE single host->card transfer.
         let (
             ctrl_slab,
+            readers,
             ctrl_bytes,
             head_spans,
             head_layout,
@@ -428,6 +429,7 @@ impl DirectStageBackend {
             )?;
             (
                 prog.ctrl.slab,
+                prog.readers,
                 packed,
                 prog.head_hfinal.zip(prog.head_logits),
                 prog.head_layout,
@@ -488,6 +490,22 @@ impl DirectStageBackend {
         if let Some(words) = expert_words {
             let raw = self.download_bytes(words.span)?;
             words.check(&raw).map_err(|e| format!("stage {} T={rows}: {e}", self.arena.rank))?;
+        }
+
+        if self.observations.as_ref().is_some_and(|o| o.active(lane)) {
+            let outputs = readers.ok_or("missing prepared observation outputs")?;
+            let region = outputs.region.map(|s| self.download_bytes(s)).transpose()?.unwrap_or_default();
+            let border = outputs.border.map(|(_, s)| self.download_bytes(s)).transpose()?.unwrap_or_default();
+            let hidden = (self.spec.dim as usize).checked_mul(2).ok_or("hidden width overflow")?;
+            let stride = hidden.checked_mul(self.spec.wide_residual.num_residuals as usize).ok_or("residual width overflow")?;
+            let obs = self.observations.as_mut().ok_or("missing stage reader")?;
+            let (query, unit) = outputs.unpack(&region, &border, stride, hidden, |block, row| obs.retain(lane, block, row))?;
+            if let Some(unit) = unit {
+                if !obs.radar(lane, unit) {
+                    return Err("unexpected query for observation lane".into());
+                }
+                obs.query(lane, query);
+            }
         }
 
         // Advance per-GDP conv_slot & rollback snapshot identically to the on-card `gdp_preps` sequence.

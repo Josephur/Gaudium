@@ -45,6 +45,25 @@ fn tiles_with(
     ctx_bucket: u32,
     widths: &[u32],
 ) -> Vec<usize> {
+    binding_counts(formats_of, options, caches, ctx_bucket, widths, false)
+}
+
+#[test]
+fn step_readers_preserve_the_nodes_of_both_models_at_one_and_four_rows() {
+    let run = |observe| binding_counts(|_| StageFormats::BF16, PrefillOptions::default(), None, 32_768, &[], observe);
+    let count = run(false);
+    assert_eq!(count.len(), 10);
+    assert_eq!(count, run(true));
+}
+
+fn binding_counts(
+    formats_of: impl Fn(&NemoChonkSpec) -> StageFormats,
+    options: PrefillOptions,
+    caches: Option<(KvCacheFormat, IndexerCacheFormat)>,
+    ctx_bucket: u32,
+    widths: &[u32],
+    observe: bool,
+) -> Vec<usize> {
     let dir = std::env::var_os("GAUDIUM_KERNELS").map(std::path::PathBuf::from);
     let texts = dir.as_ref().map(|d| TableTexts::load(&DEFS, d).expect("load real kernels"));
     let n2_auth = host_table(&DEFS, texts.as_ref()).unwrap();
@@ -81,7 +100,7 @@ fn tiles_with(
         let gdp_geom = GdpGeometry::from_config(&spec.gdp, spec.norm_eps).unwrap();
         let dsa_geom = DsaGeometry::from_spec(&spec, &spec.dsa, state.kv_format, state.indexer_format).unwrap();
         for stage in &placement.stages {
-            let arena = StageArenaPlan::plan_with_formats(&spec, &placement, stage, state, tile_rows, 2, 4, &formats).unwrap();
+            let mut arena = StageArenaPlan::plan_with_formats(&spec, &placement, stage, state, tile_rows, 2, 4, &formats).unwrap();
             let backing = Arena::hbm(0x1001_6008_0000_0000, arena.total_hbm_bytes).unwrap().backing();
             // (as the stage does it: in the formats of the blocks' planned weights)
             for b in &arena.blocks {
@@ -94,6 +113,11 @@ fn tiles_with(
                 }
             }
             let StageMaps { dense_cfgs, moe_cfgs, gdp_map, sp_map } = StageMaps::of(&spec, &arena);
+            if observe {
+                arena.step_readers = Some(super::StepReaders {
+                    hidden: arena.block_start..arena.block_end, query: sp_map.keys().next().copied(),
+                });
+            }
             let lane = arena.lane_state.lane_span(arena.state_arena.bind(backing).unwrap(), 0).unwrap();
             let bound = arena.lane_state.bind_lane(lane).unwrap();
             let all = [backing, sram, n2_code, n3_code];
@@ -119,6 +143,11 @@ fn tiles_with(
                     &gdp_map, &sp_map, key, false, None, |_| Ok(()),
                 )
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(planned.readers.is_some(), observe);
+                if let Some(outputs) = planned.readers {
+                    assert_eq!(outputs.border.is_some(), !last);
+                    assert!(arena.scratch.bind(backing).unwrap().contains(outputs.region.unwrap()));
+                }
                 let mut nodes = 0;
                 for unit in &planned.units {
                     let StageDecodeUnit::Plain(group) = unit else { panic!("{what}: a wide unit") };

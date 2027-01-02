@@ -708,6 +708,26 @@ impl Observations {
         })
     }
 
+    pub(super) fn step_readers(&self) -> Option<crate::engine::nemochonk::cards::decode_stage_join::StepReaders> {
+        // File captures have their own selection and write protocol.
+        if self.capture.is_some() {
+            return None;
+        }
+        let share = self.share.as_ref()?;
+        let hidden = if share.observe {
+            share.local.clone()
+        } else if let Some(unit) = share.probe.filter(|u| share.local.contains(u)) {
+            unit..unit + 1
+        } else {
+            0..0
+        };
+        let query = self.nic.as_ref().and_then(|n| n.planes.radar);
+        if hidden.is_empty() && query.is_none() {
+            return None;
+        }
+        Some(crate::engine::nemochonk::cards::decode_stage_join::StepReaders { hidden, query })
+    }
+
     pub(super) fn active(&self, lane: usize) -> bool {
         self.lanes
             .get(lane)

@@ -598,6 +598,7 @@ impl DirectStageBackend {
                 }
             }
         } else { None };
+        arena.step_readers = observations.as_deref().and_then(insight::Observations::step_readers);
         let arena_base = arena_buf.span();
         let arena_addr = arena_buf.address();
         let border_banks_base = border_banks_buf.map(|b| b.span());

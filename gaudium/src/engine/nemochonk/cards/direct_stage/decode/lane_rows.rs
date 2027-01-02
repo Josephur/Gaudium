@@ -127,7 +127,8 @@ impl DirectStageBackend {
                 && !has_soft_override
                 && unified_rows_ok
                 && self.tap_writer.is_none()
-                && !self.observations.as_ref().is_some_and(|o| o.active(lane)),
+                && ((expert_class == ExpertClass::Writing && self.arena.step_readers.is_some())
+                    || !self.observations.as_ref().is_some_and(|o| o.active(lane))),
         )
     }
 

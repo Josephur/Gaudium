@@ -31,6 +31,8 @@ mod helpers;
 mod layout;
 pub mod packed;
 mod plan;
+mod observed;
+pub(super) use observed::StepReaders;
 mod plan_head;
 mod plan_mixer;
 mod residual;
