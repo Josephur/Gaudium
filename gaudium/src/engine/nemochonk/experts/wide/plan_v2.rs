@@ -698,16 +698,17 @@ pub(crate) fn v2_fp8_compact_col_tiles(
     Some([probe(d_lat, d_exp_live)?, probe(d_exp_live, d_lat)?])
 }
 
-/// Conservative SCAL command-page estimate for one V2 MoE block (`Dag::tiled_window_pages`).
+/// Planning estimate for one V2 MoE block. Live expert width, grouping and
+/// page rounding can make the compiled program larger (#1659). Use the session
+/// counters after binding to decide whether a secondary bundle can stay.
 ///
 /// Calibrated against host `Dag::tiled_window_pages`:
 /// - `slot_rows < 64` (`H = 32`, `M = 64`): `h_factor = 10` (`1.0x`).
 /// - `slot_rows >= 64` (`H = 64`, `M = 128`) without SDK `Rows::Short`: `h_factor = 19` (`1.9x`,
 ///   accounting for `2x64`-row `Rows::Standard` MME tiling).
 /// - `slot_rows >= 64` with SDK `Rows::Short` (`tile_count == 1` on both `w1` and `w2`):
-///   `h_factor = 5` (`0.5x` of `H=32`, safely above measured MME `11x` drop + fixed TPC pages).
-// TODO(proof #1217): estimate_v2_moe_block_pages >= 16 and strictly upper-bounds actual
-// Dag::tiled_window_pages for Nano-95B and Flash-422B under both short_rows_128=false and true.
+///   `h_factor = 5` (`0.5x` of `H=32`, a measured MME `11x` drop plus fixed TPC pages).
+// TODO(proof #1217): valid V2 dimensions and wave counts give a representable hint of at least 16 pages.
 pub fn estimate_v2_moe_block_pages(
     n_waves: u32,
     d_lat: u32,

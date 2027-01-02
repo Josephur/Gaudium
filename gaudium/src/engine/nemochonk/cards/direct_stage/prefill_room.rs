@@ -218,7 +218,12 @@ impl PoolBudget {
 
     /// The free pages with which one more expert block leaves the decode reserve alone.
     pub(super) fn block_floor(&self) -> usize {
-        self.one_moe + (POOL_PIN_DECODE_RESERVE_PAGES as usize).saturating_sub(self.decode_resident)
+        self.one_moe + self.decode_reserve()
+    }
+
+    /// Already-resident decode pages count toward the reserve.
+    pub(super) fn decode_reserve(&self) -> usize {
+        (POOL_PIN_DECODE_RESERVE_PAGES as usize).saturating_sub(self.decode_resident)
     }
 }
 
