@@ -353,11 +353,21 @@ impl<F: FnMut(&mut ResidentModel, bool) -> CardResult<()>> Resident for Adapter<
         rapid_family::check_pages(&mut Some(s.total_command_pages()), s.free_command_pages())
     }
     fn control_pages(&self) -> Option<usize> {
-        Some(self.model.session.free_command_pages() + self.mark.pages())
+        Some(rapid_family::free_command_pages(&self.model.session) + self.mark.pages())
+    }
+    fn command_pool_pages(&self) -> Option<(usize, usize)> {
+        Some((
+            self.model.session.free_command_pages(),
+            self.model.session.total_command_pages(),
+        ))
     }
     fn rebind(&mut self, prefix: usize, rows: usize) -> Result<(), rapid_family::RebindError> {
         // A timed decode round follows a prefix: a replay names the decode step by its one row.
         let decode = prefix != 0 || (rapid_family::replaying() && rows == 1);
+        self.lease
+            .before_program()
+            .map_err(|e| rapid_family::RebindError::Fatal(e.into()))?;
+        rapid_family::stage_active_kernels(&mut self.model.session)?;
         (self.rebuild)(&mut self.model, decode).map_err(rapid_family::prepare_error)?;
         self.mark.ready(&mut self.model.session, &self.state)
             .map_err(|e| rapid_family::prepare_error(crate::engine::direct_prefix::preparation_context(e, |e| format!("Muse marked position: {e}"))))

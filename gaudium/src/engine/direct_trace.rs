@@ -630,19 +630,28 @@ fn settle(step: &[&PreparedDag], reports: &[RunReport], drafts: usize) -> Result
 /// Runs the programs of a transfer or a readout, each drained before the next. Nothing counts their time.
 pub(crate) fn run_drained(s: &mut DagSession, programs: &[&PreparedDag]) -> Result<(), Error> {
     let reports = s.run_sequence(programs)?;
-    Ok(finished(programs.iter().map(|p| Whole::of(p)), &reports)?)
+    finished(programs.iter().map(|p| Whole::of(p)), &reports)?;
+    #[cfg(feature = "rapid-family")]
+    super::rapid_family::submitted_kernels(programs);
+    Ok(())
 }
 
 /// Runs one program of a step, for an engine that runs them one by one ([`take_reports`]).
 pub(crate) fn run_one(s: &mut DagSession, program: &PreparedDag) -> Result<(), Error> {
     let report = s.run_streamed(program)?.report;
-    settle(&[program], &[report], 0)
+    settle(&[program], &[report], 0)?;
+    #[cfg(feature = "rapid-family")]
+    super::rapid_family::submitted_kernels(&[program]);
+    Ok(())
 }
 
 /// Runs the programs of a prompt tile, one streamed behind the other ([`take_reports`]).
 pub(crate) fn run_tile(s: &mut DagSession, programs: &[&PreparedDag]) -> Result<(), Error> {
     let reports: Vec<_> = s.run_sequence_streamed(programs)?.runs.into_iter().map(|r| r.report).collect();
-    settle(programs, &reports, 0)
+    settle(programs, &reports, 0)?;
+    #[cfg(feature = "rapid-family")]
+    super::rapid_family::submitted_kernels(programs);
+    Ok(())
 }
 
 /// Run `seq` as the engine otherwise would (`streamed`: one streamed program, else a drained
@@ -678,6 +687,8 @@ pub(crate) fn run_reported(s: &mut DagSession, seq: &[&PreparedDag], streamed: b
 fn run_counted(s: &mut DagSession, seq: &[&PreparedDag], drafts: usize, streamed: bool, what: &str) -> Result<Vec<RunReport>, Error> {
     let reports = run_timed(s, seq, streamed, what)?;
     settle(seq, &reports, drafts)?;
+    #[cfg(feature = "rapid-family")]
+    super::rapid_family::submitted_kernels(seq);
     Ok(reports)
 }
 

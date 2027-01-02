@@ -63,8 +63,8 @@ Set GAUDIUM_DIRECT_PLANNER to a trusted Direct planner executable to check custo
             a.epilog="""Save the list, edit it, then pass it to run or next with --variants FILE.
 Every entry needs a unique id. The control is automatic.
 
-All models allow priority and captured orders. Only nano and flash allow time,
-kernel replacements and the prefill controls below. Priority keys are matrix, depth, fanout,
+All models allow priority, captured orders and TPC kernel replacements. Only nano
+and flash allow time and the prefill controls below. Priority keys are matrix, depth, fanout,
 bytes, position and locality. Higher scores go first among ready operations.
 Prefill also allows chain, tile (rows) and pipeline (tiles in flight).
 For example, with four cards and 4096 rows, try {"id":"pair","pipeline":2}.
@@ -95,7 +95,7 @@ Use order, kernel or changes to generate lists for code experiments."""
         if name == "next":
             a.set_defaults(wait=0, repeat=1)
             continue
-        a.add_argument("--model", type=str.lower, choices=plans.MODELS, help="Additional families support priority and orders only, single-card BF16. Checkpoint defaults to nano for 1..3 cards and flash for 4..8")
+        a.add_argument("--model", type=str.lower, choices=plans.MODELS, help="Additional families support priority, orders and TPC kernels on single-card BF16. Checkpoint defaults to nano for 1..3 cards and flash for 4..8")
         a.add_argument("--cards", type=int, choices=range(1,9),
                        help="workers in the same grant and placement, 1..8 (default 1, or 4 with --model flash). The queue may impose a lower limit")
         a.add_argument("--kv", choices=("bf16","fp8"), default="bf16", help="fixed KV format (default bf16)")
@@ -423,7 +423,18 @@ def main():
             native_cache=env_native_cache or defaults.get("native_cache"),
         )
         if args.cmd == "kernels":
-            print(subprocess.check_output([str(exe), "kernels"]).decode(),end="")
+            listing = {}
+            for line in subprocess.check_output([str(exe), "kernels"], text=True).splitlines():
+                if "\t" in line:
+                    obj_name, obj_pin = line.split("\t", 1)
+                    listing[obj_name] = obj_pin
+            scan_parent = default_cache.parent if default_cache.parent.is_dir() else None
+            scan = kernels.pin_scan(tree, rev, scan_parent)
+            for obj_name, pins in scan.get("obj_to_pins", {}).items():
+                if obj_name not in listing and len(pins) == 1:
+                    listing[obj_name] = pins[0]
+            for obj_name in sorted(listing):
+                print(f"{obj_name}\t{listing[obj_name]}")
         else:
             print(exe)
         return 0

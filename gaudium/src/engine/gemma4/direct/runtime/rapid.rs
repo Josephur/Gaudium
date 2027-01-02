@@ -241,7 +241,7 @@ impl Adapter<'_> {
         } else if let Some(old) = r.progs.take() {
             crate::engine::direct_prefix::release(&mut r.session, old.all())?;
         }
-        rapid_family::check_pages(&mut self.free, r.session.free_command_pages())?;
+        rapid_family::check_pages(&mut self.free, rapid_family::free_command_pages(&r.session))?;
         Ok(())
     }
     fn rebuild(&mut self) -> Result<(), rapid_family::RebindError> {
@@ -274,7 +274,7 @@ impl Adapter<'_> {
         if came.is_some_and(|n| n != self.spares.len()) {
             return Err(rapid_family::RebindError::Refused(format!("this build came to {} of the {} spare programs of the control's", came.unwrap_or(0), self.spares.len()).into()));
         }
-        let free = r.session.free_command_pages();
+        let free = rapid_family::free_command_pages(&r.session);
         match self.built.filter(|_| follow) {
             None => self.built = Some(free),
             Some(control) if control != free => {
@@ -353,9 +353,20 @@ impl rapid_family::Resident for Adapter<'_> {
         self.release().map_err(|e| e.to_string())
     }
     fn control_pages(&self) -> Option<usize> {
-        Some(self.r.session.free_command_pages() + self.mark.pages())
+        Some(rapid_family::free_command_pages(&self.r.session) + self.mark.pages())
+    }
+    fn command_pool_pages(&self) -> Option<(usize, usize)> {
+        Some((
+            self.r.session.free_command_pages(),
+            self.r.session.total_command_pages(),
+        ))
     }
     fn rebind(&mut self, _: usize, _: usize) -> Result<(), rapid_family::RebindError> {
+        self.owner
+            .lease
+            .before_program()
+            .map_err(|e| rapid_family::RebindError::Fatal(e.into()))?;
+        rapid_family::stage_active_kernels(&mut self.r.session)?;
         self.rebuild()?;
         // (out of the pages a load leaves free of spare programs for the copies of kept positions)
         self.mark.ready(&mut self.r.session, &self.state)

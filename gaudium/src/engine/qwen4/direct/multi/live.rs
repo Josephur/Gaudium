@@ -297,7 +297,7 @@ impl<'a> Pair<'a> {
         let mut set = Active::new();
         // (the library has the kernels of every form of the step, and each window takes command pages)
         let used = |name: &str| seq.ops.iter().any(|op| matches!(op, Work::Kernel(k, ..) if k.file == name));
-        stage_into(&mut set, s, code, lease, auth.iter().filter(|(name, _)| used(name)), &entries)?;
+        stage_into(&mut set, s, code, lease, auth, auth.iter().filter(|(name, _)| used(name)), &entries)?;
         let mut lanes: Vec<Self> = Vec::new();
         for (i, &b) in binds.iter().enumerate() {
             match Self::of_lane(s, lease, buf, p, &set, prefill_commit, parities, cores, storage, b, steer_at(i)) {
@@ -686,7 +686,7 @@ impl<W: Copy> Code<W> {
 /// Stages every kernel of `auth`, those that share an instruction window once.
 fn stage<'x>(s: &mut DagSession, code: &mut Code, lease: &Lease, auth: &'x Auth<'x>, entries: &'x BTreeMap<&'static str, (usize, Authenticated<'x>)>) -> Result<Active<'x>> {
     let mut set = Active::new();
-    stage_into(&mut set, s, code, lease, auth.iter(), entries)?;
+    stage_into(&mut set, s, code, lease, auth, auth.iter(), entries)?;
     Ok(set)
 }
 
@@ -696,9 +696,12 @@ fn stage_into<'x>(
     s: &mut DagSession,
     code: &mut Code,
     lease: &Lease,
+    auth: &'x Auth<'x>,
     kernels: impl Iterator<Item = (&'x &'static str, &'x Authenticated<'x>)>,
     entries: &'x BTreeMap<&'static str, (usize, Authenticated<'x>)>,
 ) -> Result<()> {
+    #[cfg(not(feature = "rapid-family"))]
+    let _ = auth;
     let mut slots = BTreeMap::new();
     for (&name, k) in kernels {
         lease.before_program()?;
@@ -714,6 +717,12 @@ fn stage_into<'x>(
         } else {
             (code.stage(s, k)?, k)
         };
+        #[cfg(feature = "rapid-family")]
+        set.insert(
+            name,
+            (handle, entry, auth.words.get(name).copied().flatten()),
+        );
+        #[cfg(not(feature = "rapid-family"))]
         set.insert(name, (handle, entry));
     }
     Ok(())

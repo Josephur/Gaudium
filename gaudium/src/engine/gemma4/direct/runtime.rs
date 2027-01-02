@@ -331,7 +331,7 @@ fn prepare(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&mut Pro
 fn prepare_named(s: &mut DagSession, e: &Emit<'_>, what: &str, f: impl FnOnce(&mut Prog, Bind<'_, '_>) -> Result<()>, labels: Option<&mut Vec<String>>) -> Result<PreparedDag> {
     let reuse = e.reuse();
     #[cfg(feature = "rapid-family")]
-    let mark = crate::engine::rapid_family::checkpoint();
+    let mark = crate::engine::rapid_family::begin_eager_prepare();
     let result = s.prepare_tiled_windows_reusing(&reuse, |b| {
         let mut p = Prog::default();
         f(&mut p, Bind::Card(b))?;

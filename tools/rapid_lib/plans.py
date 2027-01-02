@@ -614,7 +614,7 @@ def _rounds(args, model, served, replay, check):
             if generate is None and ((prefill and prefix) or (not prefill and (rows != 1 or not prefix))):
                 raise ValueError("use prefill from zero or a single decode row after a positive prefix")
             for item in items:
-                exact(item, ("id","priority","orders"))
+                exact(item, ("id", "priority", "orders", "kernel", "kernels"))
         records, objects = compile_batch(items, phase, rows, prefix, base, args.context, args.cards,
                                          served.get(phase), model in DIRECT, generate, check)
         control = control_line(served.get(phase), phase, rows, prefix, args.cards)

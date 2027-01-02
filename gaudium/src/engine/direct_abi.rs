@@ -492,6 +492,8 @@ pub(crate) struct Bound<'k> {
     pinned: Vec<(Authenticated<'k>, StagedKernel, IndexSpace)>,
     /// The objects of `pinned`, to name its launches in a trace.
     pub(crate) pinned_files: Vec<&'static str>,
+    #[cfg(feature = "rapid-family")]
+    pinned_defs: &'k [(Pinned, Option<U32Slice>)],
 }
 
 impl Texts {
@@ -520,6 +522,8 @@ impl Texts {
             return Ok(self.programs.len() - 1);
         }
         p.authenticate(self.object(p.file, path)?)?;
+        #[cfg(feature = "rapid-family")]
+        super::rapid_family::register_kernel(p.file, p.spec, None);
         let slot = self.programs.len();
         self.programs.push(p);
         self.slots.insert(key, slot);
@@ -564,6 +568,8 @@ impl Texts {
         }
         if !self.unread {
             p.authenticate(self.object(p.file, path)?, words)?;
+            #[cfg(feature = "rapid-family")]
+            super::rapid_family::register_kernel(p.file, p.spec, words);
         }
         self.pinned.push((p, words));
         Ok(self.pinned.len() - 1)
@@ -619,6 +625,8 @@ impl Texts {
             programs: &self.programs,
             pinned,
             pinned_files: self.pinned.iter().map(|(p, _)| p.file).collect(),
+            #[cfg(feature = "rapid-family")]
+            pinned_defs: &self.pinned,
         })
     }
 }
@@ -643,6 +651,27 @@ impl Bound<'_> {
     /// A call of a pinned launch (see [`Texts::load_pinned`]).
     pub(crate) fn launch_pinned(&self, b: &DagBinder<'_>, i: Slot, args: &[Tensor], scalars: &[u32]) -> Result<Launch> {
         let (k, h, space) = self.pinned.get(i).ok_or("missing pinned program")?;
+        #[cfg(feature = "rapid-family")]
+        {
+            let (p, words) = self.pinned_defs.get(i).ok_or("missing pinned program")?;
+            let launch = if let Some(code) = super::rapid_family::active_kernel(p.file) {
+                let spec = KernelSpec {
+                    text_sha384: code.pin,
+                    ..p.spec
+                };
+                let auth = admit_object(p.file, spec, &code.elf, *words)?;
+                let l = b.tpc_launch(code.handle, &auth, args, scalars, *space, Cache::Prefetch)?;
+                super::rapid_family::note_kernel_bind(p.file, code.pin, true);
+                l
+            } else {
+                let l = b.tpc_launch(*h, k, args, scalars, *space, Cache::Prefetch)?;
+                super::rapid_family::note_kernel_bind(p.file, p.spec.text_sha384, false);
+                l
+            };
+            super::rapid_family::record_tpc_launch(&launch, p.file, p.spec, *words, args, scalars, *space);
+            return Ok(launch);
+        }
+        #[cfg(not(feature = "rapid-family"))]
         Ok(b.tpc_launch(*h, k, args, scalars, *space, Cache::Prefetch)?)
     }
 
@@ -657,6 +686,52 @@ impl Bound<'_> {
             .programs
             .get(i)
             .ok_or_else(|| Error::from("missing program"))?;
+        #[cfg(feature = "rapid-family")]
+        {
+            let launch = if let Some(code) = super::rapid_family::active_kernel(p.file) {
+                let spec = KernelSpec {
+                    text_sha384: code.pin,
+                    ..p.spec
+                };
+                let auth = admit_object(p.file, spec, &code.elf, None)?;
+                let l = b
+                    .tpc_launch(
+                        code.handle,
+                        &auth,
+                        args,
+                        scalars,
+                        p.sig.space,
+                        Cache::Prefetch,
+                    )
+                    .map_err(|e| Error::from(format!("bind {}: {e}", p.file)))?;
+                super::rapid_family::note_kernel_bind(p.file, code.pin, true);
+                l
+            } else {
+                let l = b
+                    .tpc_launch(
+                        self.handles[i],
+                        &self.code[i],
+                        args,
+                        scalars,
+                        p.sig.space,
+                        Cache::Prefetch,
+                    )
+                    .map_err(|e| Error::from(format!("bind {}: {e}", p.file)))?;
+                super::rapid_family::note_kernel_bind(p.file, p.spec.text_sha384, false);
+                l
+            };
+            super::rapid_family::record_tpc_launch(
+                &launch,
+                p.file,
+                p.spec,
+                None,
+                args,
+                scalars,
+                p.sig.space,
+            );
+            return Ok(launch);
+        }
+        #[cfg(not(feature = "rapid-family"))]
         b.tpc_launch(
             self.handles[i],
             &self.code[i],
@@ -711,6 +786,8 @@ impl TableTexts {
                 return Err(format!("invalid kernel size of {}", def.file).into());
             }
             def.authenticate(&bytes)?;
+            #[cfg(feature = "rapid-family")]
+            super::rapid_family::register_kernel(def.file, def.spec(), None);
             files.push(bytes);
         }
         Ok(Self { defs, files })
@@ -798,6 +875,41 @@ impl TableKernels<'_> {
         space: IndexSpace,
     ) -> Result<Launch> {
         let file = self.defs[kernel].file;
+        #[cfg(feature = "rapid-family")]
+        {
+            let def = &self.defs[kernel];
+            let spec_orig = def.spec();
+            let launch = if let Some(code) = super::rapid_family::active_kernel(file) {
+                let spec = KernelSpec {
+                    text_sha384: code.pin,
+                    ..spec_orig
+                };
+                let auth = admit_object(file, spec, &code.elf, None)?;
+                let l = b
+                    .tpc_launch(code.handle, &auth, tensors, scalars, space, Cache::Prefetch)
+                    .map_err(|e| Error::from(format!("bind {file}: {e}")))?;
+                super::rapid_family::note_kernel_bind(file, code.pin, true);
+                l
+            } else {
+                let l = b
+                    .tpc_launch(
+                        self.handles[kernel],
+                        &self.code[kernel],
+                        tensors,
+                        scalars,
+                        space,
+                        Cache::Prefetch,
+                    )
+                    .map_err(|e| Error::from(format!("bind {file}: {e}")))?;
+                super::rapid_family::note_kernel_bind(file, def.pin, false);
+                l
+            };
+            super::rapid_family::record_tpc_launch(
+                &launch, file, spec_orig, None, tensors, scalars, space,
+            );
+            return Ok(launch);
+        }
+        #[cfg(not(feature = "rapid-family"))]
         b.tpc_launch(self.handles[kernel], &self.code[kernel], tensors, scalars, space, Cache::Prefetch)
             .map_err(|e| format!("bind {file}: {e}").into())
     }

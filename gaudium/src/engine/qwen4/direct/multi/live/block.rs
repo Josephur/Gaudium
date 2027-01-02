@@ -439,7 +439,7 @@ impl Session<'_, '_> {
         let used = |name: &str| section.ops.iter().any(|op| matches!(op, Work::Kernel(k, ..) if k.file == name));
         let before = self.s.free_command_pages();
         let mut make = || -> Result<_> {
-            stage_into(&mut set, self.s, &mut self.code, self.lease, auth.iter().filter(|(name, _)| used(name)), &entries)?;
+            stage_into(&mut set, self.s, &mut self.code, self.lease, &auth, auth.iter().filter(|(name, _)| used(name)), &entries)?;
             self.lease.before_program()?;
             prepare(self.s, &set, &section)
         };

@@ -320,12 +320,28 @@ impl Work {
         match self {
             Self::Matrix(op) => Ok(op.clone()),
             Self::Kernel(p, args, scalars) => {
-                let (handle, k) = set.get(p.file).ok_or("unstaged kernel")?;
-                Ok(Operation::Tpc(
-                    binder
+                #[cfg(feature = "rapid-family")]
+                {
+                    let (handle, k, words) = set.get(p.file).ok_or("unstaged kernel")?;
+                    let launch = binder
                         .tpc_launch(*handle, k, args, scalars, p.space, Cache::Prefetch)
-                        .map_err(|e| format!("{} activation: {e}", p.file))?,
-                ))
+                        .map_err(|e| format!("{} activation: {e}", p.file))?;
+                    if super::fp8::cast_lanes(p.file).is_none() {
+                        crate::engine::rapid_family::record_tpc_launch(
+                            &launch, p.file, p.spec, *words, args, scalars, p.space,
+                        );
+                    }
+                    return Ok(Operation::Tpc(launch));
+                }
+                #[cfg(not(feature = "rapid-family"))]
+                {
+                    let (handle, k) = set.get(p.file).ok_or("unstaged kernel")?;
+                    Ok(Operation::Tpc(
+                        binder
+                            .tpc_launch(*handle, k, args, scalars, p.space, Cache::Prefetch)
+                            .map_err(|e| format!("{} activation: {e}", p.file))?,
+                    ))
+                }
             }
             Self::Routed(train, _) => Ok(Operation::CompactMme(train.clone())),
         }
@@ -338,6 +354,8 @@ pub(super) struct Library(BTreeMap<&'static str, Image>);
 struct Auth<'a> {
     kernels: BTreeMap<&'static str, Authenticated<'a>>,
     texts: BTreeMap<&'static str, [u8; 48]>,
+    #[cfg(feature = "rapid-family")]
+    words: BTreeMap<&'static str, Option<g2cf_exec::tpc::U32Slice>>,
 }
 impl<'a> std::ops::Deref for Auth<'a> {
     type Target = BTreeMap<&'static str, Authenticated<'a>>;
@@ -350,6 +368,16 @@ impl std::ops::DerefMut for Auth<'_> {
         &mut self.kernels
     }
 }
+#[cfg(feature = "rapid-family")]
+type Active<'a> = BTreeMap<
+    &'static str,
+    (
+        StagedKernel,
+        &'a Authenticated<'a>,
+        Option<g2cf_exec::tpc::U32Slice>,
+    ),
+>;
+#[cfg(not(feature = "rapid-family"))]
 type Active<'a> = BTreeMap<&'static str, (StagedKernel, &'a Authenticated<'a>)>;
 impl Library {
     /// The kernels of a step, each launched on one grid.
@@ -392,8 +420,11 @@ impl Library {
     }
     fn authenticate(&self, width: rows::Rows) -> Result<Auth<'_>> {
         let mut out = BTreeMap::new();
+        #[cfg(feature = "rapid-family")]
+        let mut words_map = BTreeMap::new();
         for (&name, Image(p, bytes)) in &self.0 {
-            let k = if let Some(words) = direct_experts::published(name, width)? {
+            let published = direct_experts::published(name, width)?;
+            let k = if let Some(words) = published {
                 direct_abi::admit_object(name, p.spec, bytes, Some(words))?
             } else if let Some(lanes) = super::fp8::cast_lanes(name) {
                 let k = crate::engine::direct_fp8::cast_plan(lanes)
@@ -410,10 +441,20 @@ impl Library {
             if k.needs_h6() != k.small_vlm() {
                 return Err(format!("unexpected H6 use {name}").into());
             }
+            #[cfg(feature = "rapid-family")]
+            {
+                crate::engine::rapid_family::register_kernel(name, p.spec, published);
+                words_map.insert(name, published);
+            }
             out.insert(name, k);
         }
         let texts = self.0.iter().map(|(&name, image)| (name, image.0.spec.text_sha384)).collect();
-        Ok(Auth { kernels: out, texts })
+        Ok(Auth {
+            kernels: out,
+            texts,
+            #[cfg(feature = "rapid-family")]
+            words: words_map,
+        })
     }
 }
 
