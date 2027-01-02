@@ -620,6 +620,10 @@ pub fn run_alias_server(
     run_routed_server(cfg, [None, Some(DirectAliases { ids, h6, profile }), None, None, None, None], reader, schedule)
 }
 
+fn has_draft_dir(own: &super::super::ModelRunOptions) -> bool {
+    own.draft_model.as_deref().is_some_and(|d| d.as_os_str() != "off")
+}
+
 // Resolve where the tower runs before registration so metadata, memory planning,
 // tokenization and worker startup all see the same alias-specific settings.
 // `images` is where images go when the alias does not say: nowhere, or that device.
@@ -629,7 +633,7 @@ fn resolve_tower(
     alone: bool,
     allow_ple: bool,
 ) -> Result<(), String> {
-    if (!alone && own.draft_model.is_none())
+    if (!alone && !has_draft_dir(own))
         || own.own_mtp
         || (!allow_ple && own.ple_tier.is_some())
         || own.pooling.is_some()
@@ -683,7 +687,7 @@ fn resolve_lanes(
     if own.pooling.is_some() || own.embed_batch.is_some() {
         return Err("runs several lanes without embedding options".into());
     }
-    if own.draft_model.is_some() && (!matches!(family, Qwen35Dense | Qwen4Moe | MuseGlimmer) || seeded) {
+    if has_draft_dir(own) && (!matches!(family, Qwen35Dense | Qwen4Moe | MuseGlimmer) || seeded) {
         return Err("runs several lanes at K=0: only those of the Qwen3 family, Qwen4 and Muse Glimmer take a drafter, and no DFusion seed beside it".into());
     }
     let asked = own.vision_patches.is_some_and(|n| n > 0) || own.vision_device.is_some();
@@ -761,7 +765,7 @@ fn resolve_embedding(
     if parallel == 0 {
         return Err("needs at least one parallel slot (--parallel <id>=<n>)".into());
     }
-    if seeded || own.draft_model.is_some() || own.own_mtp || own.ple_tier.is_some() {
+    if seeded || has_draft_dir(own) || own.own_mtp || own.ple_tier.is_some() {
         return Err("embeds texts, so it takes no drafter, DFusion seed, MTP or PLE options".into());
     }
     if own.vision_patches != Some(0) && own.vision_device.is_none() {
@@ -783,7 +787,7 @@ fn resolve_plain(own: &mut super::super::ModelRunOptions, parallel: u64, seeded:
     if !(1..=64).contains(&parallel) {
         return Err("serves 1 to 64 lanes (--parallel <id>=<n>)".into());
     }
-    if seeded || own.draft_model.is_some() {
+    if seeded || has_draft_dir(own) {
         return Err("drafts with the checkpoint's own drafter alone (--draft-model <id>=mtp)".into());
     }
     if own.ple_tier.is_some() || own.pooling.is_some() || own.embed_batch.is_some() {
@@ -1442,7 +1446,7 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
             }
             if parallel == 1 {
                 let alone = runs_alone(family, selected);
-                if alone || own.draft_model.is_some() {
+                if alone || has_draft_dir(own) {
                     resolve_tower(own, images, alone, family == ModelFamily::Qwen4Moe)
                         .map_err(|e| format!("Direct alias {id} {e}"))?;
                 }
@@ -1854,7 +1858,8 @@ fn q4_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<(Qwe
         let (mut plan, _) = engine_config_of(cfg, id, dir, served_max_ctx(cfg, id, dir));
         own_format(&mut plan);
         validate_options(&plan).map_err(told)?;
-        let requested = super::super::fusion::selected(cfg, id) || own.is_some_and(|o| o.draft_model.is_some());
+        // TODO(proof #1217): explicit `--draft-model <id>=off` resolves identically to an omitted drafter on single-lane Direct Qwen4.
+        let requested = super::super::fusion::selected(cfg, id) || own.is_some_and(has_draft_dir);
         if requested != plan.spec.is_some() {
             return Err(format!("Direct alias {id} has inconsistent Direct verifier settings"));
         }
@@ -3371,6 +3376,155 @@ mod tests {
         );
         let err = run_routes(&mut mixed_trunc, Some(96 << 30)).err().unwrap();
         assert!(err.contains("broken-gguf"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn qwen4_single_lane_admits_off_omitted_and_dflash2_verifier() {
+        use super::super::super::{ModelRunOptions, ModelSpecEntry};
+        use crate::decisions::KvDtype;
+        use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-q4-draft-off-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let model_dir = dir.join("review");
+        let dflash_dir = dir.join("q4-dflash2");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::create_dir_all(&dflash_dir).unwrap();
+        crate::engine::qwen4::direct::fp8_request(&model_dir);
+        std::fs::write(
+            dflash_dir.join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":2048,"intermediate_size":6144,"num_hidden_layers":5,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"rms_norm_eps":1e-6,"vocab_size":248320,"rope_theta":10000000,"sliding_window":2048,"use_sliding_window":true,"is_causal":true,"dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,"mask_token_id":248077,"selector_rank":256,"selector_top_k":16,"target_layer_ids":[19,23,27,31,35]}}"#,
+        )
+        .unwrap();
+        crate::engine::qwen4::direct::draft_headers(&dflash_dir, None);
+        let h6 = dir.join("h6");
+        std::fs::write(&h6, b"h6").unwrap();
+
+        let make_cfg = |draft_model: Option<PathBuf>| -> ServerConfig {
+            let own = ModelRunOptions {
+                max_ctx: Some(4096),
+                parallel: Some(1),
+                precision: Some(WeightPrecision::Bf16),
+                kv_dtype: Some(KvDtype::KvBf16),
+                vision_patches: Some(0),
+                draft_model,
+                ..Default::default()
+            };
+            ServerConfig {
+                dfusion: None,
+                host: "127.0.0.1".into(),
+                port: 0,
+                models: vec![ModelSpecEntry { id: "review".into(), dir: model_dir.clone() }],
+                kernels_dir: dir.join("kernels"),
+                ui_dir: None,
+                max_ctx: 262_144,
+                cache_dir: None,
+                no_cache: true,
+                lazy: true,
+                mock_engine: None,
+                idle_park_secs: 0,
+                queue_config: None,
+                card_queue: None,
+                api_key: None,
+                a2ui: false,
+                a2ui_prompt: None,
+                ghost_drafts: false,
+                verbose: false,
+                debug_endpoints: false,
+                xray: false,
+                per_model: vec![("review".into(), own)],
+                draft_k: Vec::new(),
+                draft_tokens: None,
+                draft_step: crate::engine::step_opts::StepOpts::default(),
+                vision: false,
+                vision_max_patches: 0,
+                vision_max_tokens: 0,
+                vision_host: false,
+                vision_host_mb: 0,
+                audio_max_tokens: 0,
+                prefix_slots: 0,
+                prefix_cache_asked: false,
+                mcp_proxy: Default::default(),
+                pdf: Default::default(),
+                tls_cert: None,
+                tls_key: None,
+                tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+                hsts_max_age: 0,
+                http_head: Default::default(),
+                ple_tier: None,
+                cache_ram_bytes: Some(0),
+                parallel: 1,
+                max_choices: 1,
+                profile: Vec::new(),
+                response_store: Default::default(),
+                files: Default::default(),
+                batches: Default::default(),
+                turn_prefill: false,
+                vdec: Default::default(),
+                loop_guard: Default::default(),
+                embed_batch: 512,
+                pooling: None,
+                embeddings: false,
+                switch_hold_secs: 0,
+                exit_on_card_fault: None,
+            }
+        };
+
+        let ids = ["review".to_owned()];
+        let aliases = DirectAliases { ids: &ids, h6, profile: None };
+
+        // 1. Explicit `--draft-model review=off` admits a K=0 plan with Reports + token plan.
+        let mut cfg_off = make_cfg(Some("off".into()));
+        prepare(&mut cfg_off, [None, Some(&aliases), None, None, None, None]).unwrap();
+        let resolved = validate_q4_options(&cfg_off, Some(&aliases), Some("reports"), Some("token")).unwrap();
+        assert!(resolved.get("review").and_then(|o| *o).is_some());
+        let (plan_off, spec_off) = q4_config(&cfg_off, "review", &model_dir).unwrap();
+        assert!(plan_off.spec.is_none());
+        assert!(spec_off.moe_routed);
+        assert_eq!((plan_off.lanes, plan_off.max_ctx, plan_off.vision_max_patches), (1, 4096, 0));
+
+        // 2. Omitted `--draft-model` resolves the same K=0 plan.
+        let mut cfg_omitted = make_cfg(None);
+        prepare(&mut cfg_omitted, [None, Some(&aliases), None, None, None, None]).unwrap();
+        validate_q4_options(&cfg_omitted, Some(&aliases), Some("reports"), Some("token")).unwrap();
+        let (plan_omitted, spec_omitted) = q4_config(&cfg_omitted, "review", &model_dir).unwrap();
+        assert!(plan_omitted.spec.is_none());
+        assert!(spec_omitted.moe_routed);
+        assert_eq!(
+            (plan_off.lanes, plan_off.max_ctx, plan_off.precision, plan_off.kv_dtype, plan_off.vision_max_patches, plan_off.prefix_ram_reservation),
+            (plan_omitted.lanes, plan_omitted.max_ctx, plan_omitted.precision, plan_omitted.kv_dtype, plan_omitted.vision_max_patches, plan_omitted.prefix_ram_reservation),
+        );
+
+        // 3. An actual DFlash2 verifier resolves `SpecMethod::DFlash2`.
+        let mut cfg_verifier = make_cfg(Some(dflash_dir.clone()));
+        prepare(&mut cfg_verifier, [None, Some(&aliases), None, None, None, None]).unwrap();
+        validate_q4_options(&cfg_verifier, Some(&aliases), Some("reports"), Some("token")).unwrap();
+        let (plan_verifier, _) = q4_config(&cfg_verifier, "review", &model_dir).unwrap();
+        assert!(matches!(
+            plan_verifier.spec,
+            Some(SpecConfig { method: SpecMethod::DFlash2 { ref draft_model }, ref draft_k })
+                if draft_model == &dflash_dir && draft_k.is_empty()
+        ));
+
+        // 4. A non-DFlash2 drafter path (e.g. DSpine without `prepare`) is still rejected by `q4_config`.
+        let cfg_bad_drafter = make_cfg(Some(dir.join("q4-dspine")));
+        assert!(q4_config(&cfg_bad_drafter, "review", &model_dir).is_err());
+
+        // 5. `off` is also treated as no drafter across the other Direct alias helpers.
+        let mut off_own = ModelRunOptions { draft_model: Some("off".into()), ..Default::default() };
+        assert!(resolve_tower(&mut off_own, None, false, false).is_err());
+        resolve_lanes(&mut off_own, crate::model_spec::ModelFamily::Qwen4Moe, true, None, true).unwrap();
+        resolve_embedding(&mut off_own, 1, false, None).unwrap();
+        resolve_plain(&mut off_own, 1, false, None).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

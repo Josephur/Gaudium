@@ -6,9 +6,13 @@ mod live;
 mod live_wire;
 mod rank;
 use super::super::placement::{arena_budget, check_chain_scratch, plan_direct, CardStagePlan};
+use crate::engine::draft_shortlist::{draft_shortlist_config, DRAFT_SHORTLIST_FULL_FP8_ENV};
 use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::nemochonk::cards::prefill_cache::PrefillOptions;
-use crate::engine::nemochonk::cards::stage_loader::{MeasuredLoad, NamedParts, StageBalance, BF16_JOIN_ENV};
+use crate::engine::nemochonk::cards::stage_loader::{
+    MeasuredLoad, NamedParts, StageBalance, BF16_JOIN_ENV, DRAFTER_LAYERS_ENV, LBF16_DRAFTER,
+    MTP_MOE_V2_ENV,
+};
 use crate::engine::nemochonk::runtime::engine::{arena_tile_rows, resolve_prefill_tile_policy};
 use crate::engine::nemochonk::runtime::scheduler::SchedulerConfig;
 use crate::engine::nemochonk::spec::{IndexerCacheFormat, StatePlanOpts};
@@ -25,8 +29,11 @@ pub(in crate::engine::nemochonk::cards) use program::{
     active_kernel_pin, has_active_replacements, note_reused_kernels,
 };
 pub(super) use program::{
-    bound_kernel, note_cached_kernels, pinned_kernel, record_kernels, CacheKey,
+    bound_kernel, note_cached_kernels, note_uncached_kernels, pinned_kernel, record_kernels,
+    try_record_kernels, CacheKey,
 };
+#[cfg(test)]
+pub(super) use program::{finish_sample0, install_test_target};
 use program::{hex, Pool};
 use std::cell::RefCell;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -226,35 +233,14 @@ fn resolve_formats_from(
     env_join: Option<&str>,
 ) -> Result<RapidFormats, String> {
     let (formats, settings, index, bf16_join) = match requested {
-        Some(mut req) => {
-            let wants_fp8_mode = req
-                .settings
-                .fp8
-                .as_deref()
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                || req
-                    .settings
-                    .full_fp8
-                    .as_deref()
-                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                || matches!(
-                    req.precision,
-                    Some(
-                        WeightPrecision::HybridMoeFp8
-                            | WeightPrecision::Fp8
-                            | WeightPrecision::Fp8All
-                    )
-                );
-            // Rapid runs K=0 with no drafter: disable implicit FP8 draft-head allocation under FP8 presets.
-            if wants_fp8_mode && req.settings.draft_head.is_none() {
-                req.settings.draft_head = Some("0".into());
-            }
+        Some(req) => {
             let (formats, settings) = StageFormats::of_named(
                 spec, req.precision.unwrap_or(WeightPrecision::Auto), req.settings, &req.named,
             )?;
             (formats, settings, req.index, req.bf16_join)
         }
         None => {
+            validate_drafter_settings(&env_settings, spec)?;
             let (formats, settings) = StageFormats::of_load(
                 spec, WeightPrecision::Auto, with_measured_experts(env_settings, env_join == Some("1")),
             )?;
@@ -897,9 +883,54 @@ pub(super) fn check_kernels(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `settings` with the FP8 experts of the guide, unless one of them names the experts or joined BF16 experts were asked
-/// for (`join`). No other setting decides about the experts.
+/// Validates any drafter-only environment settings before stripping them from a `K=0` Rapid load
+/// (`include_mtp: false`), so malformed spellings still fail closed while valid drafter variables
+/// left in the shell never alter target formats or refuse trunk-only runs.
+fn validate_drafter_settings(settings: &FormatSettings, spec: &NemoChonkSpec) -> Result<(), String> {
+    if let Some(v) = settings.mtp_moe_v2.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if !(v == "0" || v == "1" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("true")) {
+            return Err(format!("{MTP_MOE_V2_ENV} is 0 or 1, not {v:?}"));
+        }
+    }
+    if let Some(v) = settings.drafter_layers.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if !(v.eq_ignore_ascii_case("bf16") || v.eq_ignore_ascii_case("fp8")) {
+            return Err(format!("{DRAFTER_LAYERS_ENV} is bf16 or fp8, not {v:?}"));
+        }
+    }
+    let full_fp8 = match settings.draft_full_fp8.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        None => None,
+        Some(v) => {
+            let lower = v.to_ascii_lowercase();
+            match lower.as_str() {
+                "0" | "1" | "false" | "true" | "off" | "on" | "no" | "yes" => Some(lower),
+                _ => {
+                    return Err(format!(
+                        "invalid {DRAFT_SHORTLIST_FULL_FP8_ENV}='{v}' (expected 0 or 1)"
+                    ));
+                }
+            }
+        }
+    };
+    if let Some(head) = settings.draft_head.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        draft_shortlist_config(spec.dim, spec.vocab_size as usize, Some(head), full_fp8.as_deref())?;
+    }
+    if let Some(v) = settings.lbf16_drafter.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        if v != "0" && v != "1" {
+            return Err(format!("{LBF16_DRAFTER} must be 0 or 1"));
+        }
+    }
+    Ok(())
+}
+
+/// `settings` without the five drafter-only variables (Rapid runs `K=0` with no drafter) and with
+/// the FP8 experts of the guide, unless one of `settings` names the target experts or joined BF16
+/// experts were asked for (`join`). No other setting decides about the experts.
 fn with_measured_experts(mut settings: FormatSettings, join: bool) -> FormatSettings {
+    settings.mtp_moe_v2 = None;
+    settings.drafter_layers = None;
+    settings.draft_head = None;
+    settings.draft_full_fp8 = None;
+    settings.lbf16_drafter = None;
     let named = settings.moe_v2.is_some() || settings.fp8.is_some() || settings.full_fp8.is_some();
     if !named && !join {
         settings.moe_v2 = Some("1".into());
@@ -1234,18 +1265,30 @@ mod tests {
         assert!(read.is_empty());
     }
 
-    /// Of all settings of a load, the three that name the experts decide about them. Each other one, on or off, is kept
-    /// and leaves the FP8 experts of the guide alone.
+    /// Of all settings of a load, the three that name the target experts decide about them, the five drafter-only
+    /// variables are dropped for Rapid's `K=0` trunk-only load, and every other target setting is kept and leaves the
+    /// FP8 experts of the guide alone.
     #[test]
     fn only_a_setting_that_names_the_experts_decides_about_them() {
         use super::{with_measured_experts, FormatSettings, StageFormats};
-        use crate::engine::nemochonk::cards::stage_loader::{FP8_MODE_ENV, FULL_FP8_ENV, MOE_V2_ENV};
+        use crate::engine::draft_shortlist::{DRAFT_SHORTLIST_ENV, DRAFT_SHORTLIST_FULL_FP8_ENV};
+        use crate::engine::nemochonk::cards::stage_loader::{
+            DRAFTER_LAYERS_ENV, FP8_MODE_ENV, FULL_FP8_ENV, LBF16_DRAFTER, MOE_V2_ENV,
+            MTP_MOE_V2_ENV,
+        };
         let spec = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
         let set = |name: &str, value: &str| FormatSettings::from_fields(FormatSettings::NAMES.map(|n| if n == name { value.to_owned() } else { String::new() }));
         let experts = |s: &FormatSettings| StageFormats::resolve(&spec, s.vars()).map(|f| f.v2_experts);
         let measured = with_measured_experts(FormatSettings::default(), false);
         assert_eq!((measured.clone(), experts(&measured)), (set(MOE_V2_ENV, "1"), Ok(true)));
         assert_eq!(with_measured_experts(FormatSettings::default(), true), FormatSettings::default(), "joined BF16 experts");
+        let drafter_only = [
+            MTP_MOE_V2_ENV,
+            DRAFTER_LAYERS_ENV,
+            DRAFT_SHORTLIST_ENV,
+            DRAFT_SHORTLIST_FULL_FP8_ENV,
+            LBF16_DRAFTER,
+        ];
         for name in FormatSettings::NAMES {
             for value in ["0", "1", "bf16", "fp8"] {
                 let own = set(name, value);
@@ -1254,7 +1297,8 @@ mod tests {
                     assert_eq!(with, own, "{name}={value} names the experts");
                     continue;
                 }
-                assert_eq!(with, FormatSettings { moe_v2: Some("1".into()), ..own }, "{name}={value}");
+                let want = if drafter_only.contains(&name) { set(MOE_V2_ENV, "1") } else { FormatSettings { moe_v2: Some("1".into()), ..own } };
+                assert_eq!(with, want, "{name}={value}");
                 // (a value that this setting does not take, or packed weights beside FP8 experts, is refused with a reason)
                 if let Ok(fp8) = experts(&with) {
                     assert!(fp8, "{name}={value}");
@@ -1291,8 +1335,148 @@ mod tests {
             let settings = FormatSettings { moe_v2: Some(expert.into()), draft_head: Some("0".into()), ..FormatSettings::default() };
             let load = resolve_formats_from(&spec, None, settings.clone(), None).unwrap();
             assert_eq!(load.formats.v2_experts, fp8);
-            assert_eq!(load.settings, settings);
+            assert_eq!(
+                load.settings,
+                FormatSettings { moe_v2: Some(expert.into()), ..FormatSettings::default() }
+            );
         }
+    }
+
+    #[test]
+    fn drafter_only_env_settings_are_validated_and_dropped_for_rapid_trunk() {
+        use super::{resolve_formats_from, FormatSettings, StageBalance};
+        use crate::engine::draft_shortlist::{DRAFT_SHORTLIST_ENV, DRAFT_SHORTLIST_FULL_FP8_ENV};
+        use crate::engine::nemochonk::cards::stage_loader::{
+            DRAFTER_LAYERS_ENV, LBF16_DRAFTER, MTP_MOE_V2_ENV,
+        };
+        use crate::engine::nemochonk::experts::weights::DensePrecision;
+        use crate::engine::nemochonk::spec::tests::{flash_spec_for_tests, nano_spec_for_tests};
+
+        let nano = nano_spec_for_tests();
+        let flash = flash_spec_for_tests();
+        let set = |name: &str, value: &str| {
+            FormatSettings::from_fields(
+                FormatSettings::NAMES.map(|n| if n == name { value.to_owned() } else { String::new() }),
+            )
+        };
+        let want_default = FormatSettings {
+            moe_v2: Some("1".into()),
+            ..FormatSettings::default()
+        };
+
+        for (name, values) in [
+            (MTP_MOE_V2_ENV, &["0", "1", "false", "true"][..]),
+            (DRAFTER_LAYERS_ENV, &["bf16", "fp8", "FP8"][..]),
+            (DRAFT_SHORTLIST_ENV, &["0", "off", "fp8", "full-fp8", "groups", "65536"][..]),
+            (DRAFT_SHORTLIST_FULL_FP8_ENV, &["0", "1", "false", "true", "off", "on"][..]),
+            (LBF16_DRAFTER, &["0", "1"][..]),
+        ] {
+            for &val in values {
+                let load_nano = resolve_formats_from(&nano, None, set(name, val), None)
+                    .unwrap_or_else(|e| panic!("{name}={val} on nano failed: {e}"));
+                assert!(load_nano.formats.v2_experts, "{name}={val}");
+                assert!(!load_nano.formats.mtp_v2_experts, "{name}={val}");
+                assert!(!load_nano.formats.lbf16_drafter, "{name}={val}");
+                assert_eq!(load_nano.formats.drafter_layers, DensePrecision::Bf16, "{name}={val}");
+                assert_eq!(load_nano.formats.draft_head.resident_fp8_vocab, 0, "{name}={val}");
+                assert_eq!(load_nano.settings, want_default, "{name}={val}");
+
+                let load_flash = resolve_formats_from(&flash, None, set(name, val), None)
+                    .unwrap_or_else(|e| panic!("{name}={val} on flash failed: {e}"));
+                assert!(
+                    load_flash.formats.flash_v2_hybrid_measured(&flash, false),
+                    "{name}={val} broke 4-card Flash wide-tile eligibility"
+                );
+            }
+        }
+
+        let all_drafter = FormatSettings {
+            mtp_moe_v2: Some("1".into()),
+            drafter_layers: Some("fp8".into()),
+            draft_head: Some("65536".into()),
+            draft_full_fp8: Some("1".into()),
+            lbf16_drafter: Some("1".into()),
+            ..FormatSettings::default()
+        };
+        let load = resolve_formats_from(&nano, None, all_drafter.clone(), None).unwrap();
+        assert!(load.formats.v2_experts);
+        assert_eq!(load.settings, want_default);
+
+        // Trunk-only checkpoints (no MTP blocks/weights) still resolve cleanly with active drafter env vars.
+        let mut trunk_only = nano.clone();
+        trunk_only.mtp = None;
+        trunk_only.mtp_weights = None;
+        assert!(resolve_formats_from(&trunk_only, None, all_drafter.clone(), None).unwrap().formats.v2_experts);
+
+        // Explicit BF16 / file experts (`MOE_V2=0`), automatic 1-card BF16 join, explicit `BF16_JOIN=1`,
+        // `LBF16_HEAD=1`, and `STAGE_BALANCE=reads` are unpolluted by active drafter env vars.
+        let bf16_with_drafter = FormatSettings {
+            moe_v2: Some("0".into()),
+            ..all_drafter.clone()
+        };
+        let bf16 = resolve_formats_from(&nano, None, bf16_with_drafter, None).unwrap();
+        assert!(!bf16.formats.v2_experts);
+        assert!(bf16.formats.runs_bf16());
+        assert!(bf16.formats.exact_weights());
+        assert_eq!(bf16.formats.auto_join(true, None, false), Ok(true));
+        assert_eq!(
+            bf16.settings,
+            FormatSettings { moe_v2: Some("0".into()), ..FormatSettings::default() }
+        );
+
+        let joined = resolve_formats_from(&nano, None, all_drafter.clone(), Some("1")).unwrap();
+        assert!(!joined.formats.v2_experts);
+        assert_eq!(joined.formats.bf16_join(Some("1"), false, None), Ok(true));
+        assert_eq!(joined.settings, FormatSettings::default());
+
+        let lbf16_head = resolve_formats_from(
+            &nano,
+            None,
+            FormatSettings {
+                moe_v2: Some("0".into()),
+                lbf16_head: Some("1".into()),
+                ..all_drafter.clone()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(lbf16_head.formats.lbf16_head && !lbf16_head.formats.lbf16_drafter);
+
+        let reads = resolve_formats_from(
+            &nano,
+            None,
+            FormatSettings {
+                moe_v2: Some("0".into()),
+                stage_balance: Some("reads".into()),
+                ..all_drafter
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(reads.formats.balance, StageBalance::Reads);
+        assert!(reads.formats.runs_bf16());
+
+        // Malformed drafter settings and unsupported target `LBF16_TRUNK=1` still fail closed.
+        for (name, bad) in [
+            (MTP_MOE_V2_ENV, "2"),
+            (DRAFTER_LAYERS_ENV, "int8"),
+            (DRAFT_SHORTLIST_ENV, "fp9"),
+            (DRAFT_SHORTLIST_ENV, "1024"),
+            (DRAFT_SHORTLIST_FULL_FP8_ENV, "maybe"),
+            (LBF16_DRAFTER, "2"),
+            (LBF16_DRAFTER, "yes"),
+        ] {
+            assert!(
+                resolve_formats_from(&nano, None, set(name, bad), None).is_err(),
+                "expected refusal for {name}={bad}"
+            );
+        }
+        let bad_trunk = FormatSettings {
+            moe_v2: Some("0".into()),
+            lbf16_trunk: Some("1".into()),
+            ..FormatSettings::default()
+        };
+        assert!(resolve_formats_from(&nano, None, bad_trunk, None).is_err());
     }
 
     #[test]

@@ -1302,7 +1302,10 @@ impl DirectStageBackend {
         let mut run_once = |live: &mut LiveCardSession, dags: Vec<PreparedDag>,
                             v2_kind: Option<V2MoeProgramKind>, t_p0: Instant,
                             cap_info: Option<Box<route_capture::CapturedV2SchedInfo>>,
-                            routes: Option<&Routes>| {
+                            routes: Option<&Routes>,
+                            #[cfg(feature = "rapid-stage")] rapid_recorded: &BTreeMap<String, usize>| {
+            #[cfg(feature = "rapid-stage")]
+            rapid::note_uncached_kernels(rapid_recorded);
             if let Some(kind) = v2_kind {
                 self.v2_moe_selection.of_mut(expert_class).note_compiled(kind, 1);
             }
@@ -1356,22 +1359,21 @@ impl DirectStageBackend {
                     &mut self.rapid_prefill_donors,
                     PrepareMode::of_prompt(self.prefill_options.tiles, false),
                     |session, _| {
-                        #[cfg(feature = "rapid-stage")]
-                        {
-                            let (res, kmap) = rapid::record_kernels(|| compile_dags(session, self.routes.as_mut()));
-                            if res.is_ok() {
-                                rapid_recorded = kmap;
-                            }
-                            return res.map_err(PrepareError::released);
-                        }
-                        #[cfg(not(feature = "rapid-stage"))]
-                        compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released)
+                        compile_wide_moe_attempt(
+                            #[cfg(feature = "rapid-stage")]
+                            &mut rapid_recorded,
+                            || compile_dags(session, self.routes.as_mut()),
+                        )
                     },
                 )?;
                 if (keep == Keep::Beside && !secondary_room(&live.session, BESIDE_SPARE_PAGES))
                     || (keep == Keep::LastShort && !secondary_room(&live.session, MIN_FREE_CMD_PAGES_FOR_COMPILE))
                 {
-                    return run_once(live, dags, v2_kind, t_p0, cap_info, self.routes.as_ref());
+                    return run_once(
+                        live, dags, v2_kind, t_p0, cap_info, self.routes.as_ref(),
+                        #[cfg(feature = "rapid-stage")]
+                        &rapid_recorded,
+                    );
                 }
                 self.step_profile.prepare_us += t_p0.elapsed().as_secs_f64() * 1e6;
                 let gone = Released::default();
@@ -1450,6 +1452,8 @@ impl DirectStageBackend {
         // Programs that do not stay: compile, run, release.
         // Only ever asked for as a whole: `one` needs the programs to stay.
         let t_p0 = Instant::now();
+        #[cfg(feature = "rapid-stage")]
+        let mut rapid_recorded = BTreeMap::new();
         let (dags, v2_kind, cap_info) = prepare_stage_program(
             live, self.arena.rank, "wide_moe_uncached", self.profile_enabled,
             &mut self.wide_moe_cache, &mut self.prefill_cache,
@@ -1457,9 +1461,19 @@ impl DirectStageBackend {
             #[cfg(feature = "rapid-stage")]
             &mut self.rapid_prefill_donors,
             PrepareMode::of_prompt(self.prefill_options.tiles, false),
-            |session, _| compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released),
+            |session, _| {
+                compile_wide_moe_attempt(
+                    #[cfg(feature = "rapid-stage")]
+                    &mut rapid_recorded,
+                    || compile_dags(session, self.routes.as_mut()),
+                )
+            },
         )?;
-        run_once(live, dags, v2_kind, t_p0, cap_info, self.routes.as_ref())
+        run_once(
+            live, dags, v2_kind, t_p0, cap_info, self.routes.as_ref(),
+            #[cfg(feature = "rapid-stage")]
+            &rapid_recorded,
+        )
     }
 
     /// Physical program width. All positions and transport lengths stay logical.
@@ -2054,6 +2068,21 @@ fn masked_prefill_file_experts_reuse_the_warm_width_inside_the_border() {
 }
 
 // TODO(proof #1217): a canonical bucket covers all real rows without crossing a border.
+// TODO(proof #1217): a failed wide-MoE preparation attempt discards its recorded Rapid kernel bindings and trace changes before retry.
+fn compile_wide_moe_attempt<T>(
+    #[cfg(feature = "rapid-stage")] rapid_recorded: &mut BTreeMap<String, usize>,
+    compile: impl FnOnce() -> Result<T, String>,
+) -> Result<T, PrepareError> {
+    #[cfg(feature = "rapid-stage")]
+    {
+        let (built, kmap) = rapid::try_record_kernels(compile).map_err(PrepareError::released)?;
+        *rapid_recorded = kmap;
+        return Ok(built);
+    }
+    #[cfg(not(feature = "rapid-stage"))]
+    compile().map_err(PrepareError::released)
+}
+
 pub(in crate::engine::nemochonk::cards) fn masked_width(rows: u32, capacity: u32) -> u32 {
     CANONICAL_WIDE_PREFILL_BUCKETS
         .iter()
@@ -2359,4 +2388,145 @@ fn new_short_read_releases_only_unpinned_short_reads_of_other_widths() {
     assert!(stay.iter().all(|k| cache.contains(k)));
     assert!(!cache.contains(&stale));
     assert_eq!(cache.stats().evictions, 0);
+}
+
+#[cfg(all(test, feature = "rapid-stage"))]
+#[test]
+fn rapid_uncached_wide_moe_retry_discards_failed_attempt_and_preserves_distinct_launches() {
+    use super::super::window_fit::try_single_or_flush_with_tables;
+    use crate::engine::multi_card::sram_guard::SramFlightGuard;
+    use g2cf_exec::arena::Arena;
+    use g2cf_exec::packets::dag::{EdmaTransfer, Node, Operation};
+    use g2cf_exec::packets::PacketError;
+    use g2cf_exec::tpc::Element;
+
+    struct SimSession {
+        guard: SramFlightGuard,
+        free_pages: usize,
+        reclaimable: usize,
+    }
+
+    let make_dag = || {
+        let a = Arena::hbm(0x1001_6000_8000_0000, 4096).unwrap().backing().subspan(0, 128).unwrap();
+        let b = Arena::hbm(0x1001_6000_8000_1000, 4096).unwrap().backing().subspan(0, 128).unwrap();
+        vec![Node {
+            op: Operation::Edma(EdmaTransfer::linear(a, b, 128, Element::Bf16).unwrap()),
+            after: vec![],
+        }]
+    };
+
+    let run_uncached_launch = |sim: &mut SimSession| -> usize {
+        let mut attempts = 0usize;
+        let mut rapid_recorded = BTreeMap::new();
+        let built = try_single_or_flush_with_tables(
+            sim,
+            |s| &s.guard,
+            |s| s.free_pages,
+            |_| (0, 0),
+            |s| {
+                attempts += 1;
+                compile_wide_moe_attempt(&mut rapid_recorded, || {
+                    // Group 0 binds replacement target + stock kernel and issues a DAG.
+                    let _ = rapid::bound_kernel("changed.o");
+                    let _ = rapid::bound_kernel("stock.o");
+                    let _ = rapid::issue(make_dag())?;
+                    if s.free_pages < 600 {
+                        // Group 1 binds replacement target, issues its DAG, then runs out of command pages.
+                        let _ = rapid::bound_kernel("changed.o");
+                        let _ = rapid::issue(make_dag())?;
+                        return Err(format!("WideMoe blk 0 T=1024 p=1/2: {}", PacketError::CommandSpace));
+                    }
+                    let _ = rapid::bound_kernel("changed.o");
+                    let _ = rapid::issue(make_dag())?;
+                    s.free_pages -= 600;
+                    Ok(2usize)
+                })
+            },
+            |s, _| {
+                if s.reclaimable == 0 {
+                    return Ok(false);
+                }
+                s.free_pages += s.reclaimable;
+                s.reclaimable = 0;
+                Ok(true)
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(built, 2);
+        rapid::note_uncached_kernels(&rapid_recorded);
+        attempts
+    };
+
+    let pin = [7u8; 48];
+
+    // 1. First-try success (ample command pages on attempt 1).
+    rapid::install_test_target("changed.o", pin, true);
+    let mut clean_sim = SimSession {
+        guard: SramFlightGuard::new(),
+        free_pages: 2048,
+        reclaimable: 0,
+    };
+    assert_eq!(run_uncached_launch(&mut clean_sim), 1);
+    let clean_trace = rapid::finish_sample0();
+    assert_eq!(clean_trace.binds, 2);
+    assert_eq!(clean_trace.targets, BTreeMap::from([("changed.o".to_owned(), (2, pin))]));
+    assert_eq!(
+        clean_trace.seen,
+        BTreeMap::from([("changed.o".to_owned(), 2), ("stock.o".to_owned(), 1)])
+    );
+    assert_eq!((clean_trace.graphs, clean_trace.nodes), (2, 2));
+
+    // 2. Forced retry after partial target bindings + partial `rapid::issue` on attempt 1.
+    rapid::install_test_target("changed.o", pin, true);
+    let mut retry_sim = SimSession {
+        guard: SramFlightGuard::new(),
+        free_pages: 300,
+        reclaimable: 800,
+    };
+    assert_eq!(run_uncached_launch(&mut retry_sim), 2);
+    let retry_trace = rapid::finish_sample0();
+    assert_eq!(retry_trace.binds, clean_trace.binds);
+    assert_eq!(retry_trace.targets, clean_trace.targets);
+    assert_eq!(retry_trace.seen, clean_trace.seen);
+    assert_eq!(
+        (retry_trace.graphs, retry_trace.nodes, retry_trace.moved),
+        (clean_trace.graphs, clean_trace.nodes, clean_trace.moved)
+    );
+    assert_eq!(
+        retry_trace.signature(1024, 32_768),
+        clean_trace.signature(1024, 32_768),
+        "forced retry must produce the exact sample-zero signature of a first-try success"
+    );
+
+    // 3. Distinct real uncached launches in sample zero are preserved (not deduplicated),
+    //    even when the first launch required a retry.
+    rapid::install_test_target("changed.o", pin, true);
+    let mut two_sim = SimSession {
+        guard: SramFlightGuard::new(),
+        free_pages: 300,
+        reclaimable: 1500,
+    };
+    assert_eq!(run_uncached_launch(&mut two_sim), 2);
+    assert_eq!(run_uncached_launch(&mut two_sim), 1);
+    let two_trace = rapid::finish_sample0();
+    assert_eq!(two_trace.binds, 4);
+    assert_eq!(two_trace.targets, BTreeMap::from([("changed.o".to_owned(), (4, pin))]));
+    assert_eq!(
+        two_trace.seen,
+        BTreeMap::from([("changed.o".to_owned(), 4), ("stock.o".to_owned(), 2)])
+    );
+    assert_eq!((two_trace.graphs, two_trace.nodes), (4, 4));
+    assert_ne!(
+        two_trace.signature(1024, 32_768),
+        clean_trace.signature(1024, 32_768),
+        "distinct real uncached launches must alter counts and signature"
+    );
+
+    // Warm samples after `finish_sample0()` do not add further sample-zero bindings.
+    assert_eq!(run_uncached_launch(&mut two_sim), 1);
+    let after_warm = rapid::finish_sample0();
+    assert_eq!(after_warm.binds, two_trace.binds);
+    assert_eq!(after_warm.targets, two_trace.targets);
+    assert_eq!(after_warm.seen, two_trace.seen);
 }

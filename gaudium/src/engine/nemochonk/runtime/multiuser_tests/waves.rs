@@ -243,25 +243,248 @@ fn wave_pack_default_and_single_rank_preserve_greedy_packing() {
 
 #[test]
 fn wave_pack_paces_batched_drafts_with_unsynchronized_arrivals() {
-    for lanes in [4, 8, 16] {
+    for (lanes, spread) in [
+        (4, LaneSpread::Off),
+        (8, LaneSpread::Off),
+        (16, LaneSpread::Off),
+        (8, LaneSpread::On),
+        (16, LaneSpread::On),
+    ] {
         let cfg = Setup {
             synchronize_first_decode: false,
-            spread: LaneSpread::Off,
+            spread,
             step_time: Duration::from_millis(2),
             draft_time: Duration::from_micros(200),
             ..setup(lanes, false, true)
         };
         let users = cohort(lanes);
         let out = compare_schedule(cfg, &users, false);
-        if lanes == 4 {
-            assert!(out.stats.paced_waits > 0, "{:?}", out.stats);
+        // The ungrouped clock runs at four lanes; cohorts pace only when spread is enabled.
+        if lanes == 4 || spread.is_on() {
+            assert!(out.stats.paced_waits > 0, "lanes={lanes} spread={spread:?} {:?}", out.stats);
         }
         assert!((1..=4).contains(&out.stats.peak_wave_depth));
         assert_eq!(out.replies.len(), lanes);
         eprintln!(
-            "B={lanes} asynchronous MTP peak_wave_depth={} peak_decode_lanes={} paced_waits={}",
+            "B={lanes} spread={spread:?} asynchronous MTP peak_wave_depth={} peak_decode_lanes={} paced_waits={}",
             out.stats.peak_wave_depth, out.stats.peak_decode_lanes, out.stats.paced_waits
         );
+    }
+}
+
+/// Only one lane (at B=4 ungrouped) or one pair (at B=8 grouped) receives nonempty drafts,
+/// while every other lane receives empty MTP replies (`Some(Vec::new())`). Neither pacing
+/// nor recorded `drafted_entry` may treat the anchor-only steps as drafted verifies, and
+/// empty replies must advance via anchor verification without re-issuing drafts.
+#[test]
+fn empty_mtp_replies_verify_anchors_without_pacing_waits_or_redrafting() {
+    for lanes in [4usize, 8] {
+        let mask = if lanes == 4 { !0b1u64 } else { !0b11u64 };
+        let s = Setup {
+            synchronize_first_decode: false,
+            spread: LaneSpread::On,
+            step_time: Duration::from_millis(2),
+            draft_time: Duration::from_micros(500),
+            ..setup(lanes, false, true)
+        };
+        let (mut cluster, seen) = cards::cards(s, 4);
+        *seen.empty_draft_lanes.lock().unwrap() = mask;
+        let mut cfg = SchedulerConfig::for_cluster(lanes, MAX_CTX, TILE_ROWS, 4)
+            .with_builtin_mtp(3, 0)
+            .with_adaptive_depth(false)
+            .with_lane_spread(true);
+        cfg.packed_step = true;
+        cfg.wave_pack = true;
+        cfg.batched_draft = true;
+        cfg.vocab_size = cards::VOCAB as usize;
+        let users = cohort(lanes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let jobs = users
+            .iter()
+            .enumerate()
+            .map(|(id, u)| {
+                let tx = tx.clone();
+                LaneJob {
+                    id: id as u64,
+                    prompt: u.prompt.clone(),
+                    params: GenParams {
+                        spec_k: Some(3),
+                        max_new: u.max_new as u64,
+                        stop_on_eos: false,
+                        cache_prompt: false,
+                        ..Default::default()
+                    },
+                    images: None,
+                    audio: None,
+                    cancel: Arc::default(),
+                    out: Box::new(move |ev| {
+                        if let LaneOut::Done(done) = ev {
+                            tx.send((id, done.report.unwrap())).unwrap();
+                        }
+                    }),
+                }
+            })
+            .collect();
+        let stats = serve_pipelined(&mut cluster, &mut NullDrafter, cfg, jobs).unwrap();
+        cluster.close_all().unwrap();
+        drop(tx);
+        let replies: std::collections::BTreeMap<_, _> = rx.into_iter().collect();
+        assert_eq!(replies.len(), lanes);
+        assert!(*seen.empty_drafts.lock().unwrap() > 0);
+        assert_eq!(stats.paced_waits, 0, "lanes={lanes} stats={stats:?}");
+        let neural = seen.neural.lock().unwrap();
+        for (id, u) in users.iter().enumerate() {
+            let rep = &replies[&id];
+            assert_eq!(rep.generated_tokens, cards::reply_alone(&u.prompt, u.max_new));
+            if (mask >> id) & 1 != 0 {
+                assert_eq!(rep.drafted, 0, "empty draft lane {id} must commit anchor-only");
+                let calls = neural.iter().filter(|(lane, ..)| *lane == id).count();
+                assert_eq!(calls, u.max_new - 2, "lane {id} must draft once per anchor step");
+            } else {
+                assert!(rep.drafted > 0, "drafted lane {id} must exercise MTP drafts");
+            }
+        }
+        let end = seen.at_close.lock().unwrap();
+        assert!(end.iter().all(|r| r == &end[0]));
+    }
+}
+
+/// Flash four-stage parity screen covering EOS-terminated replies (including first-token EOS and
+/// empty EOS-first MTP draft replies) alongside 1..3-token short replies and full-length peers.
+#[test]
+fn eos_and_short_replies_match_k0_in_flash_parity_screen() {
+    for lanes in [4usize, 8, 16] {
+        for spread in [LaneSpread::Off, LaneSpread::On] {
+            for sampled in [false, true] {
+                let prompts: Vec<Vec<i32>> = (0..lanes)
+                    .map(|id| {
+                        let len = [5, 19, 7, 33, 4, 16, 9, 25][id % 8];
+                        (0..len).map(|i| 2 + ((5 * id + 3 * i) % 60) as i32).collect()
+                    })
+                    .collect();
+                // Derive deterministic per-request max_new & EOS stops so the same cohort exercises:
+                // - max_new = 1 (ends on prefill tile, 0 decode steps),
+                // - max_new = 2 (1 anchor-only decode step with draft_capacity == 0),
+                // - max_new = 3 (short reply with draft_capacity == 1, mixed-depth MTP batching),
+                // - stop_on_eos on token 0 (prefill EOS), token 1 (first decode anchor -> EOS-first empty MTP reply),
+                //   and mid-reply EOS alongside full 24-token drafted peers.
+                let full_greedy: Vec<Vec<i32>> = prompts
+                    .iter()
+                    .map(|p| cards::reply_alone(p, 24))
+                    .collect();
+                let spec_for = |id: usize| -> (u64, bool, Vec<i32>) {
+                    match id % 8 {
+                        0 => (1, true, vec![full_greedy[id][0]]),
+                        1 => (2, false, Vec::new()),
+                        2 => (3, false, Vec::new()),
+                        3 => (24, true, vec![full_greedy[id][0]]),
+                        4 => (24, true, vec![full_greedy[id][1]]),
+                        5 => (24, true, vec![full_greedy[id][4]]),
+                        6 => (24, true, vec![full_greedy[id][9]]),
+                        _ => (24, false, Vec::new()),
+                    }
+                };
+                let run_arm = |k: u64| {
+                    let drafts = k > 0;
+                    let s = Setup {
+                        synchronize_first_decode: false,
+                        spread,
+                        packed: drafts,
+                        batched: drafts,
+                        wave_pack: drafts,
+                        sampled,
+                        step_time: Duration::from_micros(250),
+                        draft_time: Duration::from_micros(100),
+                        ..fast(lanes, drafts, spread, CACHE_FMT_FP8)
+                    };
+                    let (mut cluster, seen) = cards::cards(s, 4);
+                    let mut cfg = SchedulerConfig::for_cluster(lanes, MAX_CTX, TILE_ROWS, 4)
+                        .with_adaptive_depth(false)
+                        .with_lane_spread(spread.is_on());
+                    cfg.packed_step = drafts;
+                    cfg.wave_pack = drafts;
+                    cfg.batched_draft = drafts;
+                    cfg.vocab_size = cards::VOCAB as usize;
+                    if drafts {
+                        cfg = cfg.with_builtin_mtp(3, 0);
+                    }
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let jobs = prompts
+                        .iter()
+                        .enumerate()
+                        .map(|(id, prompt)| {
+                            let (max_new, stop_on_eos, extra_eos_ids) = spec_for(id);
+                            let tx = tx.clone();
+                            LaneJob {
+                                id: id as u64,
+                                prompt: prompt.clone(),
+                                params: GenParams {
+                                    max_new,
+                                    stop_on_eos,
+                                    extra_eos_ids,
+                                    seed: 9100 + id as u64,
+                                    temperature: if sampled { 0.8 } else { 0.0 },
+                                    spec_k: Some(k),
+                                    non_speculative: !drafts,
+                                    cache_prompt: false,
+                                    ..Default::default()
+                                },
+                                images: None,
+                                audio: None,
+                                cancel: Arc::default(),
+                                out: Box::new(move |ev| {
+                                    if let LaneOut::Done(done) = ev {
+                                        tx.send((id, done.report.unwrap())).unwrap();
+                                    }
+                                }),
+                            }
+                        })
+                        .collect();
+                    serve_pipelined(&mut cluster, &mut NullDrafter, cfg, jobs).unwrap();
+                    cluster.close_all().unwrap();
+                    drop(tx);
+                    let reports: std::collections::BTreeMap<_, _> = rx.into_iter().collect();
+                    assert_eq!(reports.len(), lanes);
+                    let end = seen.at_close.lock().unwrap();
+                    assert_eq!(end.len(), 4);
+                    assert!(
+                        end.iter().all(|r| r.len() == lanes && r == &end[0]),
+                        "lanes={lanes} spread={spread:?} sampled={sampled} k={k}"
+                    );
+                    drop(end);
+                    (reports, seen)
+                };
+                let (k0, _) = run_arm(0);
+                let (mtp, seen_mtp) = run_arm(3);
+                if lanes >= 8 && !sampled {
+                    assert!(
+                        *seen_mtp.empty_drafts.lock().unwrap() > 0,
+                        "expected EOS-first empty MTP draft reply at B={lanes}"
+                    );
+                }
+                for id in 0..lanes {
+                    let (want, got) = (&k0[&id], &mtp[&id]);
+                    assert_eq!(
+                        got.generated_tokens, want.generated_tokens,
+                        "user {id} B={lanes} spread={spread:?} sampled={sampled}"
+                    );
+                    assert_eq!(
+                        got.stopped_by_eos, want.stopped_by_eos,
+                        "user {id} EOS flag B={lanes} spread={spread:?} sampled={sampled}"
+                    );
+                    if !sampled {
+                        let (max_new, stop_on_eos, extra_eos_ids) = spec_for(id);
+                        let eos = if stop_on_eos { extra_eos_ids.as_slice() } else { &[] };
+                        let alone = cards::reply_alone_until(&prompts[id], max_new as usize, eos);
+                        assert_eq!(got.generated_tokens, alone, "user {id} alone B={lanes}");
+                        assert_eq!(
+                            got.stopped_by_eos,
+                            stop_on_eos && alone.last().is_some_and(|t| eos.contains(t))
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
