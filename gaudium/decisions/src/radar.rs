@@ -61,3 +61,22 @@ pub fn rd_kv_chunk(c: u64, per: u64) -> u64 {
 pub fn rd_row0(c: u64, per: u64, tokens: u64) -> u64 {
     ({ let __a = c; let __b = per; if __b == 0_u64 { __a } else { __a % __b } }).checked_mul(tokens).expect("a number past 64 bits")
 }
+
+/// Space for the retained residual planes followed by one optional query.
+/// The caller checks DMA alignment and supplies remaining fixed scratch.
+#[inline]
+pub fn rd_plane_extent(planes: u64, stride: u64, tail: u64, free: u64) -> Option<u64> {
+    let total = planes.checked_mul(stride)?.checked_add(tail)?;
+    (stride != 0 && total <= free).then_some(total)
+}
+
+#[test]
+fn the_planes_and_the_query_must_fit_together() {
+    assert_eq!(rd_plane_extent(3, 128, 256, 640), Some(640));
+    assert_eq!(rd_plane_extent(3, 128, 256, 639), None);
+    assert_eq!(rd_plane_extent(0, 128, 256, 256), Some(256));
+    assert_eq!(rd_plane_extent(0, 128, 0, 0), Some(0));
+    assert_eq!(rd_plane_extent(1, 0, 0, 1), None);
+    assert_eq!(rd_plane_extent(2, u64::MAX, 0, u64::MAX), None);
+    assert_eq!(rd_plane_extent(1, u64::MAX, 1, u64::MAX), None);
+}

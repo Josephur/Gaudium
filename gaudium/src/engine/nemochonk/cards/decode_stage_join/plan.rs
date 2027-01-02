@@ -73,7 +73,10 @@ pub(crate) fn plan_unified_stage_writing(
     let vocab = spec.vocab_size as u32;
     let norm_eps = spec.norm_eps as f32;
     let max_forget = spec.wide_residual.max_forget as f32;
-    let row_stream_bytes = u64::from(d) * u64::from(s) * 2;
+    let streams = d.checked_mul(s).ok_or("residual width overflow")?;
+    let row_stream_bytes = u64::from(streams) * 2;
+    let residual_bytes = row_stream_bytes.checked_mul(u64::from(sub_rows)).ok_or("residual size overflow")?;
+    let border_offset = row_stream_bytes.checked_mul(u64::from(key.border_row_offset)).ok_or("border offset overflow")?;
     let is_first_stage = arena.rank == 0;
     let is_last_stage = arena.rank + 1 == arena.world_size;
 
@@ -96,9 +99,9 @@ pub(crate) fn plan_unified_stage_writing(
 
     let mut fixed_sc = ScratchBump::new(scratch_base);
     let ctrl = UnifiedCtrlLayout::allocate(&mut fixed_sc, sub_rows, bound_lane.gdp.len(), conv_side)?;
-    let st_a = fixed_sc.take(d * s, sub_rows, 2)?;
-    let st_b = fixed_sc.take(d * s, sub_rows, 2)?;
-    let st_c = fixed_sc.take(d * s, sub_rows, 2)?;
+    let st_a = fixed_sc.take(streams, sub_rows, 2)?;
+    let st_b = fixed_sc.take(streams, sub_rows, 2)?;
+    let st_c = fixed_sc.take(streams, sub_rows, 2)?;
     let s_out_pos = fixed_sc.take(dsa_geom.topk, sub_rows, 4)?;
 
     // Resolve stage-uniform rotating V2 FP8-143 bank pair once across all embeddable V2 blocks.
@@ -182,15 +185,10 @@ pub(crate) fn plan_unified_stage_writing(
         HeadOutputs::default()
     };
 
-    let group_work_base = fixed_sc.remaining_span()?;
-
     let rx_sub = if !is_first_stage {
         Some(
             border_rx_base
-                .subspan(
-                    u64::from(key.border_row_offset) * row_stream_bytes,
-                    u64::from(sub_rows) * row_stream_bytes,
-                )
+                .subspan(border_offset, residual_bytes)
                 .map_err(|e| e.to_string())?,
         )
     } else {
@@ -199,16 +197,29 @@ pub(crate) fn plan_unified_stage_writing(
     let tx_sub = if !is_last_stage {
         Some(
             border_tx_base
-                .subspan(
-                    u64::from(key.border_row_offset) * row_stream_bytes,
-                    u64::from(sub_rows) * row_stream_bytes,
-                )
+                .subspan(border_offset, residual_bytes)
                 .map_err(|e| e.to_string())?,
         )
     } else {
         None
     };
 
+    // The capture and the logits live across group boundaries. Resetting g_sc
+    // must never reclaim an earlier residual or the radar's projected query.
+    let readers = if key.expert_class == ExpertClass::Writing && sub_rows <= arena.reader_rows {
+        arena.step_readers.as_ref().map(|read| {
+            if read.query.is_some_and(|q| !sparse_index_of_block.contains_key(&q)) {
+                return Err("writing reader requires a local sparse block".into());
+            }
+            let head_bytes = u64::from(crate::engine::nemochonk::sparse::DSA_HEAD_DIM) * 2;
+            let query_bytes = u64::from(dsa_geom.q_heads).checked_mul(head_bytes)
+                .and_then(|n| n.checked_mul(u64::from(sub_rows))).ok_or("sparse query size overflow")?;
+            read.reserve(&mut fixed_sc, arena.block_start..arena.block_end, tx_sub, residual_bytes, query_bytes)
+        }).transpose()?
+    } else {
+        None
+    };
+    let group_work_base = fixed_sc.remaining_span()?;
     let mut units: Vec<StageDecodeUnit> = Vec::new();
     let mut g_nodes: Vec<Node> = Vec::new();
     let mut g_reuse: Vec<Span> = Vec::new();
@@ -295,7 +306,10 @@ pub(crate) fn plan_unified_stage_writing(
         let has_ffn = !matches!(blk_plan.ffn, FfnWeightsPlan::None);
 
         let block_in = cur_streams;
-        let target_out = if is_last_blk && !is_last_stage {
+        let retained = readers.as_ref().map(|r| r.hidden(blk_plan.block_idx)).transpose()?.flatten();
+        let target_out = if let Some(span) = retained {
+            span
+        } else if is_last_blk && !is_last_stage {
             tx_sub.ok_or("non-last stage missing tx_sub")?
         } else {
             let candidate = if ping { st_a } else { st_b };
@@ -341,6 +355,7 @@ pub(crate) fn plan_unified_stage_writing(
             block_in,
             &block_in_tails,
             s_out_pos,
+            readers.as_ref().and_then(|r| r.query(blk_plan.block_idx)),
             &mut reads.mixer,
             &mut g_sc,
             &mut g_nodes,
@@ -560,6 +575,7 @@ pub(crate) fn plan_unified_stage_writing(
 
     Ok(PlannedUnifiedWriting {
         ctrl,
+        readers,
         units,
         head_chunks,
         head_hfinal,

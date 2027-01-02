@@ -43,6 +43,7 @@ pub(super) fn emit_block_mixer(
     block_in: Span,
     block_in_tails: &[usize],
     s_out_pos: Span,
+    retained_query: Option<Span>,
     pre_h_mixer: &mut Option<MixerInput>,
     g_sc: &mut ScratchBump,
     g_nodes: &mut Vec<Node>,
@@ -52,6 +53,9 @@ pub(super) fn emit_block_mixer(
 ) -> Result<MixerUpdate, String> {
     Ok(match &blk_plan.mixer {
         MixerWeightsPlan::Gdp(gp) => {
+            if retained_query.is_some() {
+                return Err("cannot read a sparse query from a recurrent block".into());
+            }
             let gw = gp.bind(
                 arena_base
                     .subspan(blk_plan.mixer_slice.offset, gp.total_bytes)
@@ -292,7 +296,10 @@ pub(super) fn emit_block_mixer(
 
             let h_q = dsa_geom.q_heads;
             let s_u = g_sc.take(d, sub_rows, 2)?;
-            let s_q = g_sc.take(h_q * DSA_HEAD_DIM, sub_rows, 2)?;
+            let s_q = match retained_query {
+                Some(query) => query,
+                None => g_sc.take(h_q * DSA_HEAD_DIM, sub_rows, 2)?,
+            };
             let s_ki = g_sc.take(DSA_HEAD_DIM, sub_rows, 2)?;
             let s_vi = g_sc.take(DSA_HEAD_DIM, sub_rows, 2)?;
             let s_ao = g_sc.take(h_q * DSA_HEAD_DIM, sub_rows, 2)?;

@@ -306,6 +306,13 @@ impl LaneTaps {
         })
     }
 
+    /// For successive accepted rows of one step, before reusing the reader plane.
+    pub(crate) fn before_buffered_row(&mut self) {
+        if let Some(observer) = self.observer.as_mut() {
+            observer.before_buffered_row();
+        }
+    }
+
     /// What the lane loop says. `of`: where the last program left its rows ([`LaneEvent::Wrote`]).
     pub(crate) fn told(&mut self, session: &mut DagSession, event: LaneEvent<'_>, of: StepPlanes) {
         if let Some(Err(why)) = self.observer.as_mut().map(|o| o.told(session, event, of)) {

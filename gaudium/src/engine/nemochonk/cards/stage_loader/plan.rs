@@ -975,6 +975,11 @@ pub struct StageArenaPlan {
     /// Work memory of writing steps, apart from the three spans above, so that a step can run
     /// between two programs of a prompt tile. `None` with one lane.
     pub step_mem: Option<StepWorkMemory>,
+    /// The width charged by placement, independent of the prefill border size.
+    pub(in crate::engine::nemochonk::cards) reader_rows: u32,
+    /// Outputs that must outlive the last block of a prepared writing program.
+    /// Chosen once before prewarming any entry in this stage's cache.
+    pub(in crate::engine::nemochonk::cards) step_readers: Option<super::super::decode_stage_join::StepReaders>,
     /// The BF16 scores of each lane's last writing step on rank `N - 1`: [`KEPT_SCORE_ROWS`] rows
     /// a lane. The host reads them where the lists of the best scores do not decide a token.
     pub kept_scores: Option<SpanSlice>,
@@ -1269,6 +1274,8 @@ impl StageArenaPlan {
             border_tx,
             scratch,
             step_mem,
+            reader_rows: stage.step_rows,
+            step_readers: None,
             kept_scores,
             weight_bytes,
             state_bytes,

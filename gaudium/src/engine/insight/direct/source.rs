@@ -490,6 +490,21 @@ impl OneLane {
         taps.beside(program)
     }
 
+    /// A buffered producer already ran the full step. Consecutive accepted
+    /// rows can reuse one plane with no device work in between. Settle the
+    /// preceding read before invalidating its ticket and overwriting the plane.
+    pub(crate) fn before_buffered_row(&mut self, consecutive: bool) -> Result<(), String> {
+        let Some(taps) = &mut self.0 else { return Ok(()) };
+        taps.active.settle_held()?;
+        if consecutive {
+            if let Some(observer) = taps.observer() {
+                observer.finish()?;
+            }
+        }
+        taps.rewrite();
+        Ok(())
+    }
+
     /// The step of `width` rows from position `pos` on is over, and its first `committed` rows stay: the
     /// readers take them before the next program writes over them.
     pub(crate) fn step(&mut self, session: &mut DagSession, pos: usize, width: u32, committed: usize) -> Result<(), String> {

@@ -499,6 +499,7 @@ pub(crate) fn kept_scores(
 /// Pure offline/live plan of a unified whole-stage WRITING program.
 pub(crate) struct PlannedUnifiedWriting {
     pub ctrl: UnifiedCtrlLayout,
+    pub(in crate::engine::nemochonk::cards) readers: Option<super::observed::ReaderOutputs>,
     pub units: Vec<StageDecodeUnit>,
     pub head_chunks: Vec<Vec<Node>>,
     pub head_hfinal: Option<Span>,
@@ -512,6 +513,7 @@ pub(crate) struct PlannedUnifiedWriting {
 /// Compiled reusable whole-stage WRITING program resident on a `DagSession`.
 pub(crate) struct CachedUnifiedWritingProgram {
     pub ctrl: UnifiedCtrlLayout,
+    pub(in crate::engine::nemochonk::cards) readers: Option<super::observed::ReaderOutputs>,
     pub dags: Vec<PreparedDag>,
     pub head_hfinal: Option<Span>,
     pub head_logits: Option<Span>,
