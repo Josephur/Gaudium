@@ -233,6 +233,12 @@ struct Nic {
     readers: Readers,
 }
 
+// Observe can interrupt a different lane between programs of one prompt tile.
+// TODO(proof #1217): a radar gather never overwrites the suspended tile's intermediates.
+pub(super) fn radar_scratch(arena: &StageArenaPlan) -> SpanSlice {
+    arena.step_mem.as_ref().map_or(arena.scratch, |step| step.scratch)
+}
+
 // TODO(proof #1217): key replicas follow [chunk, group, position, channel],
 // including a partial restore or accepted step straddling the next chunk.
 fn mirror_rows(
@@ -334,7 +340,7 @@ impl Nic {
             return Err("radar rows exceed cache".into());
         }
         let g = b.dsa_geom;
-        let mut sc = ScratchBump::new(b.arena.scratch.bind(b.arena_base()?)?);
+        let mut sc = ScratchBump::new(radar_scratch(&b.arena).bind(b.arena_base()?)?);
         let ids = sc.take(g.topk, 1, 4)?;
         let kg = sc.take(DSA_HEAD_DIM, g.topk, 2)?;
         let vg = sc.take(DSA_HEAD_DIM, g.topk, 2)?;
