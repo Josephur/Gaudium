@@ -182,7 +182,11 @@ fn sizes(p: &DirectPlan, kv: KvCacheFormat) -> Result<PlaneSizes, String> {
     let capacity = u32::try_from(p.max_ctx()).ok()
         .and_then(crate::engine::nemochonk::state::StateLayoutConfig::padded_rows)
         .ok_or("invalid reader context")?;
-    let live = key != 0 && crate::decisions::rd_live_key_bytes(
+    // Only the synchronous reader finishes every key read before lane reuse.
+    // LaneTaps invalidates stale results but can still be finishing a chunk
+    // when the next owner starts overwriting the cache. Keep its mirror.
+    // TODO(proof #1217): no asynchronous reader may borrow the writing cache.
+    let live = key != 0 && p.lanes() == 1 && crate::decisions::rd_live_key_bytes(
         kv == KvCacheFormat::Bf16, m.nkv, p.max_ctx(), u64::from(capacity), m.kv_chunk, KEY,
     ) == key;
     let mirror = if live { 0 } else { key };
@@ -1093,6 +1097,7 @@ mod tests {
                 ).unwrap();
                 let plain = sizes(&plan, KvCacheFormat::Bf16).unwrap();
                 let packed = sizes(&plan, KvCacheFormat::Fp8Group128F32Scale).unwrap();
+                let live = live && count == 1;
                 assert_eq!(plain.live, live);
                 assert!(!packed.live);
                 assert_eq!(plain.key, rows.next_multiple_of(nano.kv_chunk) * KEY);
@@ -1186,6 +1191,7 @@ mod tests {
                     .unwrap().backing();
                 let unit = plan.radar_unit().unwrap() as usize;
                 let size = sizes(&plan, KvCacheFormat::Bf16).unwrap();
+                assert_eq!(size.live, lanes == 1);
                 let mut bound = Vec::new();
                 for lane in 0..lanes as usize {
                     let span = Nic::live_span(&plan, &arena, backing, lane, unit, size.key).unwrap();
