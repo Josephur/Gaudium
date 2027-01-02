@@ -25,6 +25,29 @@ class Residency(unittest.TestCase):
         self.assertEqual(row["min_observed_free"], 40)
         self.assertEqual(row["expert_builds"][0]["pages"], 12)
 
+    def test_routed_read_only_needs_its_own_scope_and_executed_counters(self):
+        wide = LOAD.replace("v2_compact=true", "v2_compact=false, v2_compact_scope=auto_wide_read")
+        narrow = wide.replace("auto_wide_read", "auto_narrow_read, v2_narrow_h64=true")
+        both = narrow.replace("auto_narrow_read", "auto_wide_read")
+        for data in (wide.replace("T=1024", "T=4096"), narrow, both, both.replace("T=1024", "T=4096")):
+            row, = analyze(data.splitlines(), 1, "compact", require_pool=True)
+            self.assertFalse(row["problems"])
+            mixed = data.replace("executed_static_wide=0", "executed_static_wide=24")
+            row, = analyze(mixed.splitlines(), 1, "mixed")
+            self.assertFalse(row["problems"])
+            row, = analyze(mixed.splitlines(), 1, "compact")
+            self.assertTrue(row["problems"])
+
+    def test_refuse_inconsistent_automatic_read_logs(self):
+        auto = LOAD.replace("v2_compact=true", "v2_compact=false, v2_compact_scope=auto_narrow_read, v2_narrow_h64=true")
+        for src, dst in [("slot_rows=64", "slot_rows=32"), ("T=1024", "T=4096"), ("Reading", "Writing"),
+                         ("v2_compact_128=true", "v2_compact_128=false"), ("v2_narrow_h64=true", ""),
+                         ("auto_narrow_read", "auto_static"), ("v2_compact=false", "v2_compact=true"),
+                         ("routed=true", "routed=false"), ("executed_routed=80", "executed_routed=0")]:
+            with self.subTest(src=src):
+                row, = analyze(auto.replace(src, dst).splitlines(), 1, "compact")
+                self.assertTrue(row["problems"])
+
     def test_missing_capability_and_rebuilds_are_independent(self):
         data = LOAD.replace("true, v2_compact_128=true", "false, v2_compact_128=false")
         data = data.replace("executed_routed=80 executed_static_wide=0", "executed_routed=0 executed_static_wide=80")
