@@ -972,8 +972,13 @@ fn work(rx: threads::Receiver<Told>, model: &Model, mut link: DirectLink, mut to
     output.closed(link.close())
 }
 
+/// One outstanding reply at most. A timeout retires both ends so a late
+/// reply can never release a later wait.
+type CopyReply = (SyncSender<Result<(), String>>, std::sync::mpsc::Receiver<Result<(), String>>);
+
 pub(crate) struct LaneObserver<P = PreparedDag> {
     records: Records,
+    buffered_reply: Option<CopyReply>,
     copies: Copies<P>,
     gather: Option<LaneGather>,
     generation: u64,
@@ -1038,7 +1043,7 @@ impl LaneObserver {
             },
         );
         let records = Records::start(lanes, move |rx| work(rx, &model, link, told, output))?;
-        Ok(Self { records, copies, gather, generation: 0, took: None, wrote: vec![] })
+        Ok(Self { records, buffered_reply: None, copies, gather, generation: 0, took: None, wrote: vec![] })
     }
 
     /// What the lane loop says. `of`: where the last program left its rows ([`LaneEvent::Wrote`]).
@@ -1076,12 +1081,16 @@ impl<P> LaneObserver<P> {
     /// A full queue or timeout leaves the lease intact. The next sample
     /// reports busy if the reader is still using the buffer.
     pub(crate) fn before_buffered_row(&mut self) {
-        if self.copies.held != Some(true) || Arc::get_mut(&mut self.copies.lease).is_some() {
+        if Arc::get_mut(&mut self.copies.lease).is_some() {
             return;
         }
-        let (tx, rx) = sync_channel(1);
-        if self.records.tx.try_send(Told::Flush(tx)).is_ok() {
-            let _ = rx.recv_timeout(Duration::from_millis(1));
+        // A prior timeout can leave an older row leased even after an
+        // intervening busy step. Only Copies::copied can authorize a write.
+        let (tx, rx) = self.buffered_reply.get_or_insert_with(|| sync_channel(1));
+        if self.records.tx.try_send(Told::Flush(tx.clone())).is_ok()
+            && rx.recv_timeout(Duration::from_millis(4)).is_err()
+        {
+            self.buffered_reply = None;
         }
     }
 
@@ -1402,7 +1411,7 @@ mod tests {
             lease: Arc::new(()),
             held: None,
         };
-        (LaneObserver { records: Records::start(lanes, worker).unwrap(), copies, gather: None, generation: 0, took: None, wrote: vec![] }, rx)
+        (LaneObserver { records: Records::start(lanes, worker).unwrap(), buffered_reply: None, copies, gather: None, generation: 0, took: None, wrote: vec![] }, rx)
     }
 
     /// A program of the model or of its drafter ran. Its count, a digit of its own, tells it in a sum.
@@ -1526,6 +1535,33 @@ mod tests {
     }
 
     #[test]
+    fn a_late_completion_cannot_acknowledge_the_next_buffered_row() {
+        let (mut o, recorded) = listener(2);
+        // Replace the worker with a receiver we drive here. It cannot answer
+        // before the timed wait ends.
+        let (tx, rx) = threads::sync_channel(2);
+        let original = std::mem::replace(&mut o.records.tx, tx);
+        o.before_buffered_row();
+        assert!(o.buffered_reply.is_none());
+        let held = Arc::clone(&o.copies.lease);
+        for last in [Some(true), Some(false)] {
+            o.copies.held = last;
+            o.before_buffered_row();
+            let Told::Flush(done) = rx.recv_timeout(Duration::from_millis(100)).unwrap() else {
+                panic!("expected copy wait");
+            };
+            assert!(done.send(Ok(())).is_err());
+            assert!(o.buffered_reply.is_none());
+            assert!(Arc::get_mut(&mut o.copies.lease).is_none());
+        }
+        drop(held);
+        o.before_buffered_row();
+        o.records.tx = original;
+        drop(o);
+        assert!(recorded.recv().unwrap().is_empty());
+    }
+
+    #[test]
     fn unwatched_steps_skip_copies_and_mid_reply_toggle_recovers_cleanly() {
         let (tx, rx) = sync_channel(1);
         let (step_tx, step_rx) = sync_channel(16);
@@ -1558,6 +1594,7 @@ mod tests {
         };
         let mut o = LaneObserver {
             records: Records::start(1, worker).unwrap(),
+            buffered_reply: None,
             copies,
             gather: None,
             generation: 0,

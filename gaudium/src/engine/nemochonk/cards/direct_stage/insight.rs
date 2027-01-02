@@ -413,9 +413,8 @@ impl Nic {
             match &mut self.readers {
                 Readers::Single(t) => t.before_buffered_row(i != 0)?,
                 Readers::Many(t) => {
-                    if i != 0 {
-                        t.before_buffered_row();
-                    }
+                    // Two lanes can commit back to back without a compute step.
+                    t.before_buffered_row();
                     t.told(s, LaneEvent::Runs, OWN);
                 }
             }
