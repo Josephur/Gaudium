@@ -22,8 +22,9 @@ pub(crate) struct PrefillOptions {
     /// ([`StreamSplit`](crate::engine::nemochonk::sparse::StreamSplit)).
     pub split_scan: bool,
     pub mask_tail: bool,
-    /// Use the prepared full width instead of compiling a series of shorter expert programs.
-    pub resident_tail: bool,
+    /// Smallest prepared width used for checkpoint-expert tails above 32 rows.
+    /// Zero retains the canonical mask policy.
+    pub resident_tail: u32,
     pub wave_order: WaveOrder,
     /// [`PrefillDagOrder::Time`] reorders every program, not only the attention waves.
     pub dag_order: PrefillDagOrder,
@@ -60,7 +61,7 @@ impl PrefillOptions {
                 options.mask_tail = true;
             } else if std::env::var_os(PREFILL_BUCKETS_ENV).is_none() && Self::prewarm_enabled() {
                 options.mask_tail = true;
-                options.resident_tail = true;
+                options.resident_tail = rows;
             }
         }
         Ok(options)
@@ -110,7 +111,7 @@ impl PrefillOptions {
         let dag_order = PrefillDagOrder::parse(get(DAG_ORDER_ENV).as_deref())?
             .with_schedule(Schedule::parse(get(SCHED_ENV).as_deref().map(OsStr::new))?);
         let mask_tail = parse_mask_tail(get(MASK_TAIL_ENV).as_deref(), automatic)?;
-        Ok(Self { split_scan, mask_tail, resident_tail: false, wave_order, dag_order, head_pingpong, tiles: TileOptions::parse_in(&get, area)? })
+        Ok(Self { split_scan, mask_tail, resident_tail: 0, wave_order, dag_order, head_pingpong, tiles: TileOptions::parse_in(&get, area)? })
     }
 
     /// Leave an explicit prefill policy alone when only the writing schedule was automatic.

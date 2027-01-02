@@ -721,6 +721,18 @@ impl DirectStageBackend {
 
         let mut tail_short = 0usize;
         let mut tail_wide = 0usize;
+        // A second width is optional. Require its complete expert set to
+        // survive the existing command-page and run-table checks.
+        if self.prefill_options.resident_tail != 0 && wide_moe_warmed {
+            if let Some(&bucket) = buckets.last() {
+                let (count, experts, _) = self.prewarm_wide_prefill_width(FILE_TAIL_ROWS, &[bucket], false)?;
+                tail_wide += count;
+                compiled_count += count;
+                if count > 0 && experts {
+                    self.prefill_options.resident_tail = FILE_TAIL_ROWS;
+                }
+            }
+        }
         if self.prefill_buckets && !self.prefill_options.mask_tail {
             tail_short = self.prewarm_short_reading_buckets(max_len)?;
             compiled_count += tail_short;
@@ -1873,11 +1885,19 @@ impl DirectStageBackend {
     }
 }
 
-// The 64, 128, 256 and 512 row expert programs compete with the hot
-// 1,024-row program for command pages. Keep the cheap 32-row case.
-fn tail_width(rows: u32, capacity: u32, resident: bool) -> u32 {
+// Use at most one extra warm expert program for common irregular
+// suffixes. The full width is still resident if the smaller one did not fit.
+const FILE_TAIL_ROWS: u32 = 128;
+
+fn tail_width(rows: u32, capacity: u32, resident: u32) -> u32 {
     let canonical = masked_width(rows, capacity);
-    let full = if resident && rows > 32 { PREFILL_MIXER_CHUNK_ROWS } else { 0 };
+    let full = if resident == 0 || rows <= 32 {
+        0
+    } else if rows <= resident {
+        resident
+    } else {
+        PREFILL_MIXER_CHUNK_ROWS
+    };
     crate::decisions::pc_physical_width(
         u64::from(rows),
         u64::from(capacity),
@@ -1889,17 +1909,24 @@ fn tail_width(rows: u32, capacity: u32, resident: bool) -> u32 {
 #[test]
 fn masked_prefill_file_experts_reuse_the_warm_width_inside_the_border() {
     for rows in 1..=1024 {
-        assert_eq!(tail_width(rows, 1024, false), masked_width(rows, 1024));
-        assert_eq!(tail_width(rows, 1024, true), match rows {
+        assert_eq!(tail_width(rows, 1024, 0), masked_width(rows, 1024));
+        assert_eq!(tail_width(rows, 1024, 1024), match rows {
             1..=16 => rows,
             17..=32 => 32,
             _ => 1024,
         });
-        assert_eq!(tail_width(rows, rows, true), rows);
-        assert_eq!(tail_width(rows, 1023, true), masked_width(rows, 1023));
+        assert_eq!(tail_width(rows, 1024, FILE_TAIL_ROWS), match rows {
+            1..=16 => rows,
+            17..=32 => 32,
+            33..=FILE_TAIL_ROWS => FILE_TAIL_ROWS,
+            _ => 1024,
+        });
+        assert_eq!(tail_width(rows, rows, FILE_TAIL_ROWS), rows);
+        assert_eq!(tail_width(rows, rows, 1024), rows);
+        assert_eq!(tail_width(rows, 1023, 1024), masked_width(rows, 1023));
     }
-    assert_eq!(tail_width(0, 1024, true), 0);
-    assert_eq!(tail_width(1025, 4096, true), 1025);
+    assert_eq!(tail_width(0, 1024, FILE_TAIL_ROWS), 0);
+    assert_eq!(tail_width(1025, 4096, FILE_TAIL_ROWS), 1025);
 }
 
 // TODO(proof #1217): a canonical bucket covers all real rows without crossing a border.

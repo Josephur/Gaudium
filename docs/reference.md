@@ -2266,7 +2266,7 @@ Generate options:
                         use it for 1,024 rows or automatic wider tiles that keep 1,024 rows
                         resident. BF16 with checkpoint experts and unpacked weights uses
                         it for prewarmed 1,024-row tiles with PREFILL_BUCKETS unset, reusing
-                        the full width above 32 rows. Otherwise off. Explicit 1 keeps the
+                        128 rows when resident or 1,024 above 32. Explicit 1 keeps the
                         canonical padded widths. Use 0 to disable padding. When
                         enabled it overrides PREFILL_BUCKETS and reads up to 16 rows as steps),
                         GAUDIUM_NEMO_PREFILL_BUCKETS=0|1 to split non-1,024 prompt tails into

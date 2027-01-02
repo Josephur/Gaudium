@@ -136,7 +136,7 @@ fn prefill_options_validate_explicit_mask_and_other_settings() {
     let defaults = PrefillOptions {
         split_scan: false,
         mask_tail: false,
-        resident_tail: false,
+        resident_tail: 0,
         wave_order: WaveOrder::Listed,
         dag_order: PrefillDagOrder::Listed,
         head_pingpong: false,
