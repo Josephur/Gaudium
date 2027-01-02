@@ -497,26 +497,31 @@ impl DirectStageBackend {
             && tiles.wide_commands() == crate::engine::direct_owner::CommandArea::WIDE
             && arena.border_rows == crate::engine::nemochonk::experts::wide::MAX_WIDE_MOE_ROWS
             && tiles.slot_rows(arena.border_rows) == 64;
+        let narrow_layout = arena.auto_narrow && arena.world_size == 4 && formats.v2_experts
+            && tiles.slot_rows(1024) == 32
+            && tiles.wide_commands() == crate::engine::direct_owner::CommandArea::WIDE;
         let v2_dispatch = crate::engine::nemochonk::experts::wide::V2Dispatch::resolve(
-            compact_request, auto_read, wide_layout, arena.border_rows,
+            compact_request, auto_read, wide_layout, narrow_layout, arena.border_rows,
             tiles.slot_rows(arena.border_rows), raw_mme_pair_caps,
         );
+        let narrow_h64 = v2_dispatch.narrow_read.is_some();
         let compact_scope = match compact_request {
             Some(true) => "on",
             Some(false) => "off",
             None if auto_read && wide_layout => "auto_wide_read",
+            None if auto_read && narrow_layout => "auto_narrow_read",
             None => "auto_static",
         };
         let has_v2_compact_sram_b = crate::decisions::v2_moe_pair_supports_compact(
             v2_dispatch.ordinary[0], v2_dispatch.ordinary[1],
             crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
         );
-        let has_v2_compact_rows_128 = crate::decisions::v2_moe_pair_supports_compact(
+        let has_v2_compact_rows_128 = narrow_h64 || crate::decisions::v2_moe_pair_supports_compact(
             v2_dispatch.full_read[0], v2_dispatch.full_read[1], 64,
         );
         let reason = |height| {
-            if compact_request.is_none() && (!auto_read || !wide_layout || height != 64) {
-                return "static_outside_wide_read";
+            if compact_request.is_none() && (!auto_read || !(wide_layout || narrow_layout) || height != 64) {
+                return "static_outside_eligible_read";
             }
             crate::engine::nemochonk::experts::wide::v2_compact_route_reason(
                 has_compact_mme, compact_request != Some(false), raw_mme_pair_caps, height,
@@ -525,7 +530,7 @@ impl DirectStageBackend {
         let v2_compact_route_32 = reason(crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H);
         let v2_compact_route_64 = reason(64);
         write_stage_stderr_line(&format!(
-            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_compact={has_v2_compact_sram_b}, v2_compact_128={has_v2_compact_rows_128}, mme_caps=[{:#x},{:#x}], v2_compact_route={v2_compact_route_32}, v2_compact_route_128={v2_compact_route_64}, v2_compact_scope={compact_scope}, v2_compact_min_rows={V2_COMPACT_MIN_ROWS}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes}, cmd_shared_bytes={}, cmd_pages_free={})\n",
+            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_compact={has_v2_compact_sram_b}, v2_compact_128={has_v2_compact_rows_128}, mme_caps=[{:#x},{:#x}], v2_compact_route={v2_compact_route_32}, v2_compact_route_128={v2_compact_route_64}, v2_compact_scope={compact_scope}, v2_narrow_h64={narrow_h64}, v2_compact_min_rows={V2_COMPACT_MIN_ROWS}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes}, cmd_shared_bytes={}, cmd_pages_free={})\n",
             arena.rank,
             if has_compact_mme { "compact-mme-reports" } else { "stock-sram" },
             raw_mme_pair_caps[0],

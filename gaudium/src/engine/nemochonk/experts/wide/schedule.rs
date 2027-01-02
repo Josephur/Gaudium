@@ -405,11 +405,19 @@ impl WideMoeSchedule {
         if rows == 0 || rows > max_rows {
             return Err(format!("WideMoeSchedule(V2) requires rows in 1..={max_rows}, got {rows}"));
         }
+        let layout = Self::v2_layout(cfg, rows, opts, v2, overlap, eff_slot_h)?;
+        Self::from_v2_layout(cfg, scratch, routes, pair_caps, rows, opts, v2, exec_class, layout)
+    }
+
+    fn v2_layout(
+        cfg: &MoeBlockConfig, rows: u32, opts: WideMoeOptions, v2: V2Fp8WeightSpans,
+        overlap: bool, eff_slot_h: u32,
+    ) -> Result<V2ScratchLayout, String> {
         let bank_budget = match opts.storage {
             BankStorage::SramBDoubleBuffer { sram_arena } => (sram_arena.bytes() / 2).min(V2_SRAM_BANK_MAX_BYTES),
             BankStorage::HbmDoubleBuffer => V2_SRAM_BANK_MAX_BYTES,
         };
-        let v2_sc = V2ScratchLayout::plan_as(
+        V2ScratchLayout::plan_as(
             cfg,
             rows,
             opts.storage.wants_sram(),
@@ -417,7 +425,57 @@ impl WideMoeSchedule {
             bank_budget,
             overlap,
             eff_slot_h,
-        )?;
+        )
+    }
+
+    /// Try the shorter routed program inside the scratch already charged to the static tile.
+    /// A failed optional layout or route reservation must never select static H64 or routed H32.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_narrow_read(
+        cfg: &MoeBlockConfig, scratch: Span, routes: Option<&mut Routes>, caps: [u32; 2],
+        rows: u32, opts: WideMoeOptions, v2: V2Fp8WeightSpans, slot_h: u32,
+    ) -> Result<Self, String> {
+        let original = || Self::for_reading_with_caps_and_slot_h(
+            cfg, scratch, None, [0; 2], rows, opts, WideMoeBackend::V2Fp8(v2), slot_h,
+        );
+        if rows != 1024 || slot_h != DEFAULT_PREFILL_SLOT_H || routes.is_none()
+            || !crate::decisions::v2_moe_pair_supports_compact(caps[0], caps[1], 64)
+            || v2_overlap()?
+        {
+            return original();
+        }
+        let Ok(layout) = Self::v2_layout(cfg, rows, opts, v2, false, 64) else {
+            return original();
+        };
+        let plan = layout.plan;
+        if plan.paired || !plan.bank_in_sram || plan.slot_rows != 64 || layout.total_bytes > scratch.bytes() {
+            return original();
+        }
+        let Ok(trial) = Self::from_v2_layout(
+            cfg, scratch, routes, caps, rows, opts, v2, MoeExecClass::Reading, layout,
+        ) else { return original() };
+        let Some(compact) = trial.v2_compact else { return original() };
+        // Staged windows execute individually. Other programs may chain the W1
+        // results of every chunk, so charge all of those results together.
+        let need = if compact.staged_routes.is_some() {
+            layout.total_bytes
+        } else {
+            let Ok(bytes) = layout.chain_bytes() else { return original() };
+            bytes
+        };
+        if crate::decisions::v2_moe_narrow_fits(rows, slot_h, plan.slot_rows, need, scratch.bytes()) {
+            Ok(trial)
+        } else {
+            original()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_v2_layout(
+        cfg: &MoeBlockConfig, scratch: Span, routes: Option<&mut Routes>, pair_caps: [u32; 2],
+        rows: u32, opts: WideMoeOptions, v2: V2Fp8WeightSpans, exec_class: MoeExecClass,
+        v2_sc: V2ScratchLayout,
+    ) -> Result<Self, String> {
         if scratch.bytes() < v2_sc.total_bytes {
             return Err(format!(
                 "WideMoeSchedule(V2) scratch {} B < required {} B (T={rows})",

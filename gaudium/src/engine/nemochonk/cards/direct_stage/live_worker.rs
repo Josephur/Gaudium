@@ -64,6 +64,11 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
     let rapid_reserve = r_u64(&mut sock)?;
     let verify_transport = r_u64(&mut sock)? != 0;
     let flash_single_wide = r_u64(&mut sock)? != 0;
+    let auto_narrow = match r_u64(&mut sock)? {
+        0 => false,
+        1 => true,
+        value => return Err(format!("invalid narrow expert policy {value}")),
+    };
     // The settings the parent resolved the load's formats from: this worker resolves the same from
     // them, whatever its own environment holds.
     let mut fields: [String; FormatSettings::NAMES.len()] = Default::default();
@@ -252,6 +257,8 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
             super::rapid::check_worker(&open, &arena)?;
             arena
         };
+        let mut arena = arena;
+        arena.auto_narrow = auto_narrow;
         let (backend, shared, report) = DirectStageBackend::open_stage(
             spec,
             arena,
@@ -349,6 +356,8 @@ pub struct LiveClusterLaunch {
     /// Explicit parent admission decision for the measured four-card single-lane Flash wide route
     /// (`#1245`), propagated identically to coordinator placement and every stage worker.
     pub flash_single_wide: bool,
+    /// The parent checked the original settings before lane normalization.
+    pub auto_narrow: bool,
 }
 
 /// Validates requested multi-card transport BEFORE opening any card or spawning workers
@@ -669,6 +678,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
                     w_u64(&mut sock, rapid_reserve)?;
                     w_u64(&mut sock, u64::from(launch.verify_transport))?;
                     w_u64(&mut sock, u64::from(launch.flash_single_wide))?;
+                    w_u64(&mut sock, u64::from(launch.auto_narrow))?;
                     for field in launch.settings.fields() {
                         w_str(&mut sock, field)?;
                     }

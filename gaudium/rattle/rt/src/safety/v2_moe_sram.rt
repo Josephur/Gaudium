@@ -400,3 +400,25 @@ pub extern "C" fn gr_v2_moe_auto_wide_read(
 ) -> u8 {
     auto_wide_read(eligible, rows, slot_rows, caps0, caps1)
 }
+
+/// The caller supplies the height of an actually routed program, and the
+/// total live allocation required by the selected staged or chained lowering.
+pub(crate) fn narrow_fits(
+    rows: u64, planned: u64, routed: u64, need: u64, available: u64,
+) -> u8
+    ensures shape { result ≡ 1 → (rows ≡ 1024) × (planned ≡ 32) × (routed ≡ 64) }
+    ensures within_reservation { result ≡ 1 → (0 < need) × (need ≤ available) }
+    ensures exact {
+        rows ≡ 1024 → planned ≡ 32 → routed ≡ 64 → 0 < need → need ≤ available → result ≡ 1
+    }
+    ensures flag { result ≤ 1 }
+{
+    yes(rows == 1024 && planned == 32 && routed == 64 && need > 0 && need <= available)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_moe_narrow_fits(
+    rows: u64, planned: u64, routed: u64, need: u64, available: u64,
+) -> u8 {
+    narrow_fits(rows, planned, routed, need, available)
+}

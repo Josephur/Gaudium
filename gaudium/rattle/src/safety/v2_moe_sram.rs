@@ -8,6 +8,9 @@ pub fn secondary_fits(free: u64, pages: u64, total: u64, extent: u64, runs: u64)
 }
 
 extern "C" {
+    fn gr_v2_moe_narrow_fits(
+        rows: u64, planned: u64, routed: u64, need: u64, available: u64,
+    ) -> u8;
     fn gr_v2_moe_auto_wide_read(
         eligible: u64, rows: u64, slot_rows: u64, caps0: u64, caps1: u64,
     ) -> u8;
@@ -171,6 +174,16 @@ pub fn auto_wide_read(eligible: bool, rows: u32, slot_rows: u32, caps0: u32, cap
     unsafe {
         gr_v2_moe_auto_wide_read(
             u64::from(eligible), u64::from(rows), u64::from(slot_rows), u64::from(caps0), u64::from(caps1),
+        ) == 1
+    }
+}
+
+/// Whether the narrow routed read fits the existing static allocation.
+#[inline]
+pub fn narrow_fits(rows: u32, planned: u32, routed: u32, need: u64, available: u64) -> bool {
+    unsafe {
+        gr_v2_moe_narrow_fits(
+            u64::from(rows), u64::from(planned), u64::from(routed), need, available,
         ) == 1
     }
 }

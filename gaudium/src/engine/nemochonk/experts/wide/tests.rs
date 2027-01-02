@@ -2569,6 +2569,56 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
 }
 
 #[test]
+fn automatic_narrow_reads_reuse_the_h32_reservation_or_restore_its_static_program() {
+    let flash = flash_spec_for_tests();
+    let block = flash.blocks.iter().find(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_)))).unwrap();
+    let cfg = MoeBlockConfig::from_block_with_precision(&flash, block, DensePrecision::Bf16).unwrap();
+    let sram_arena = Arena::sram(SRAM_SIZE).unwrap().backing().subspan(0, 46 << 20).unwrap();
+    let opts = WideMoeOptions {
+        storage: BankStorage::SramBDoubleBuffer { sram_arena }, scales_normal: [true; 2],
+    };
+    let reserve = super::chain::chained_scratch(&cfg, 1024, 32).unwrap();
+    let mut arena = Arena::hbm(0x1001_6020_0000_0000, 32 << 30).unwrap();
+    let scratch = arena.persistent(reserve, CACHE_LINE).unwrap();
+    let route_buffer = Arena::hbm(0x1001_60f0_0000_0000, ROUTE_ARENA).unwrap().backing();
+    let mut routes = Routes::new(route_buffer);
+    let caps = [0x7fff; 2];
+    let check = |live, routes: Option<&mut Routes>, caps| {
+        let mut weights = Arena::hbm(0x1001_6030_0000_0000, 32 << 30).unwrap();
+        let v2 = v2_weights(&mut weights, &cfg, live, false);
+        WideMoeSchedule::for_narrow_read(&cfg, scratch, routes, caps, 1024, opts, v2, 32).unwrap()
+    };
+    let mut staged = 0;
+    let mut chained = 0;
+    for live in (256..=7168).step_by(256) {
+        let schedule = check(live, Some(&mut routes), caps);
+        let (plan, layout, _) = schedule.v2.unwrap();
+        assert!(layout.total_bytes <= reserve);
+        if live <= 512 {
+            assert_eq!((plan.slot_rows, schedule.has_v2_compact()), (32, false));
+        } else {
+            assert_eq!((plan.slot_rows, schedule.has_v2_compact()), (64, true), "live={live}");
+            if schedule.v2_compact.unwrap().staged_routes.is_some() {
+                staged += 1;
+            } else {
+                assert!(layout.chain_bytes().unwrap() <= reserve);
+                chained += 1;
+            }
+        }
+    }
+    assert!(staged > 0 && chained > 0);
+    let mut tiny = Routes::new(route_buffer.subspan(0, CACHE_LINE).unwrap());
+    for schedule in [
+        check(7168, Some(&mut tiny), caps),
+        check(7168, None, caps),
+        check(7168, Some(&mut routes), [0x3fff, 0x7fff]),
+        check(7168, Some(&mut routes), [0x7fff, 0x27ff]),
+    ] {
+        assert_eq!((schedule.v2.unwrap().0.slot_rows, schedule.has_v2_compact()), (32, false));
+    }
+}
+
+#[test]
 fn v2_compact_ragged_sweep_preserves_route_arena_and_falls_back_when_full() {
     use crate::engine::direct_experts::routes::RouteUser;
 
