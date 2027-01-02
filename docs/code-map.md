@@ -552,6 +552,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `rotation.rs`: Prompt blocks in rotation: every card holds the whole model and reads whole blocks of the prompt, card after card, all at the same time
 - `seat.rs`: Which card an engine of one card runs on, and one such engine per card of an alias
 - `sram_guard.rs`: Shared model-agnostic on-die SRAM flight-overlap guard (`1..=8` cards, all Direct families)
+- `step_trace.rs`: Bounded host timestamps for joining one lane's synchronous decode steps across processes
 - `telemetry.rs`: The live numbers of a model on several cards
 - `users.rs`: Users spread over the cards of one alias
 - `worker_sockets.rs`: Short, private Unix listener paths for the workers that connect by name
@@ -1940,8 +1941,10 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `max_context.py`: Ask a served model the longest prompt its context takes, without drafts and with them, and judge the replies
 - `mixer_costs.py`: Prices the mixers of long NemoChonk prompts from `GAUDIUM_NEMO_MIXER_TIMING` logs
 - `needle.py`: Run a reproducible Qwen4 needle grid, or replay its chat fixtures
+- `nemo_residency.py`: Reconcile a Direct NemoChonk load's command pages, table space and executed expert paths
 - `q4_direct_pair.py`: Check completed Qwen4 Direct-SCAL logs in ABBA or ABBA BAAB order
 - `q4_direct_profile.py`: Check and summarize consecutive Qwen4 K=0 decode rows from --profile-steps
+- `step_timeline.py`: Join one lane's unmarked stage calls by step on the host monotonic clock
 
 ### `tools/gate/`
 

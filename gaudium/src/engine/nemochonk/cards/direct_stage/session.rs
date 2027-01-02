@@ -557,6 +557,9 @@ pub(super) struct SequenceTiming {
     pub(super) marks: bool,
     pub(super) v2: bool,
     pub(super) last_return: Option<Instant>,
+    pub(super) trace: Option<crate::engine::multi_card::step_trace::Trace>,
+    pub(super) bucket: u32,
+    pub(super) prepared: bool,
 }
 
 // Preserve existing exact-format window numbering. V2 also counts packed
@@ -582,6 +585,19 @@ impl SequenceTiming {
     // TODO(proof #1217): a selected sequence executes once, in order, inside the ordinary SRAM guard. Never replay after a partial capture.
     fn submit(&mut self, s: &mut DagSession, name: &str, dags: &[&PreparedDag], streamed: bool) -> Result<(), String> {
         use crate::engine::direct_trace::{capture, mark_step, Split};
+        if let Some(t) = &mut self.trace {
+            // A worker runs one command at a time. Join the enclosed interval with that command.
+            if name.starts_with("cached_decode_") || name.starts_with("cached_mtp_") {
+                let decode = name.starts_with("cached_decode_");
+                let bucket = if decode { self.bucket } else { 0 };
+                let event = if !decode { "draft" } else if self.prepared { "decode_miss" } else { "decode_hit" };
+                t.note(event, 0, u64::from(bucket), dags.len() as u64);
+                submit(s, dags, streamed)?;
+                t.note("return", 0, 0, 0);
+                return Ok(());
+            }
+            return submit(s, dags, streamed);
+        }
         let start = Instant::now();
         let gap = self.last_return.take().map(|prev| start.duration_since(prev));
         let marked = self.marks && mark_step().is_some();

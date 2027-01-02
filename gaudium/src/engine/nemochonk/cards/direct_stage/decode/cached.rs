@@ -224,17 +224,17 @@ impl DirectStageBackend {
         })
     }
 
-    /// Prepares the program of `key` unless it is there already.
+    /// Returns true if this call had to prepare `key`, false on a cache hit.
     pub(in crate::engine::nemochonk::cards::direct_stage) fn ensure_decode_program(
         &mut self,
         key: DecodeProgramKey,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if self.decode_cache.keep(&key) {
             #[cfg(feature = "rapid-stage")]
             if let Some(km) = self.rapid_decode_kernels.get(&key) {
                 rapid::note_cached_kernels(rapid::CacheKey::Decode(key), km);
             }
-            return Ok(());
+            return Ok(false);
         }
         let base = self.arena_base()?;
         let bound_lane = self.bound_lane(key.lane)?;
@@ -345,7 +345,7 @@ impl DirectStageBackend {
                 self.decode_cache.stats().entries,
             ));
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn exec_cached_decode_rows(
@@ -397,7 +397,7 @@ impl DirectStageBackend {
         let is_first_stage = self.arena.rank == 0;
         let is_last_stage = self.arena.rank + 1 == self.arena.world_size;
 
-        self.ensure_decode_program(key)?;
+        let prepared = self.ensure_decode_program(key)?;
         let _ = self.decode_cache.pin(key);
         *pinned_decode = Some(key);
 
@@ -471,6 +471,10 @@ impl DirectStageBackend {
             } else {
                 Vec::new()
             };
+            if let Some(t) = &mut live.timing {
+                t.bucket = ctx_bucket;
+                t.prepared = prepared;
+            }
             live.run_sequence_guarded(
                 &format!("cached_decode_s{}_T{rows}", self.arena.rank),
                 &sram_ranges,

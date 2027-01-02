@@ -40,7 +40,7 @@ fn left_out(key: &str) -> Option<&'static str> {
         "GAUDIUM_SHARED_TABLES" => "worker table handles assigned by the parent",
         k if k.ends_with("_ELF") => "graph compiler overrides, Direct authenticates pinned objects",
         "GAUDIUM_NEMO_ASYNC_BORDERS" | "GAUDIUM_NEMO_NO_DECODE_CACHE" | "GAUDIUM_NEMO_PREPARE_AHEAD"
-        | "GAUDIUM_NEMO_PREWARM" | "GAUDIUM_NEMO_PROFILE" => "separate NemoChonk stage launcher",
+        | "GAUDIUM_NEMO_PREWARM" | "GAUDIUM_NEMO_PROFILE" | "GAUDIUM_NEMO_STEP_TIMELINE" => "separate NemoChonk stage launcher",
         "GAUDIUM_NEMO_WIDE_COMMANDS" => "parent chooses the command area, its NemoChonk stage workers start on that profile",
         "GAUDIUM_CIRCUIT_BREAKER_TEST_NAN" => "retired",
         "GAUDIUM_NEMO_MIXER_TIMING" => "NemoChonk stage workers inherit it, no other worker reads it",
