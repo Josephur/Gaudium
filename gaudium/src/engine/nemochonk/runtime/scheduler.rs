@@ -1717,6 +1717,7 @@ pub(crate) fn serve_lane_feed_with_vision(
         drop(done_tx);
 
         // Scheduler event loop state.
+        let mut trace = crate::engine::multi_card::step_trace::Trace::open("scheduler", 0, cfg.max_lanes == 1);
         let mut next_seq = 1u64;
         let mut in_flight_total = 0usize;
         let mut tiles_in_flight = 0usize;
@@ -3003,6 +3004,9 @@ pub(crate) fn serve_lane_feed_with_vision(
 
                     let seq = next_seq;
                     next_seq += 1;
+                    if let Some(t) = &mut trace {
+                        t.note("dispatch", seq, start_pos, 1 + drafts.len() as u64);
+                    }
                     let item = Microbatch::Decode {
                         step_seq: seq,
                         lane: lane_idx,
@@ -3207,6 +3211,9 @@ pub(crate) fn serve_lane_feed_with_vision(
                             }
                         }
                         if entry.stage_count == n_stages {
+                            if let Some(t) = &mut trace {
+                                t.note("complete", step_seq, 0, 0);
+                            }
                             let done = pending_compute.remove(&step_seq).unwrap();
                             if wave_pack {
                                 let Microbatch::Decode { lane, .. } = &done.item else {
