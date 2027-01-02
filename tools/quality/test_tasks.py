@@ -97,6 +97,30 @@ class Graders(unittest.TestCase):
         self.assertFalse(tasks.passed(*want, f"<tool_call>{call}</tool_call>"))
         self.assertFalse(tasks.passed(*want, tags + tags))
 
+    def test_a_tekken_reply_is_graded_behind_its_reasoning(self):
+        form = object.__new__(tasks.tekken.Tekken)
+        form.ids = {"</s>": 2, "[THINK]": 34, "[/THINK]": 35}
+        self.assertEqual(form.answer([34, 7000, 35, 8000, 2]), [8000])
+        self.assertEqual(form.answer([8000, 2]), [8000])
+        self.assertEqual(form.answer([34, 7000, 8000]), [])
+        self.assertEqual(form.answer([34, 7000, 35, 34, 8000]), [])
+
+    def test_a_tekken_tool_call(self):
+        want = ("tool", ("convert", {"amount": 20, "source": "EUR"}))
+        call = '[TOOL_CALLS]convert[ARGS]{"amount": 20, "source": "EUR"}'
+        self.assertTrue(tasks.passed(*want, call))
+        for bad in (call + call, call[:-1], '[TOOL_CALLS]convert[ARGS]["amount"]', "[TOOL_CALLS]convert", call.replace("EUR", "USD")):
+            self.assertFalse(tasks.passed(*want, bad), bad)
+
+    def test_a_tekken_request_lists_its_tools_as_the_engine_does(self):
+        form = object.__new__(tasks.tekken.Tekken)
+        names = ("<s>", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[INST]", "[/INST]")
+        form.ids, form.efforts = {n: n for n in names}, ["low"]
+        head, text, tail = form.turn(lambda t: [t], "hi", [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}])
+        self.assertEqual("".join(head + text + tail),
+                         '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "", "parameters": {"type": "object"}}}]'
+                         '[/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]hi[/INST]')
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1962,6 +1962,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `quality.py`: Quality suite: how far a precision variant (FP8 weights, FP8 K/V cache) moves from the BF16 reference (docs/quality.md)
 - `rows.py`: Compares the logits rows two loads gave at the same forced positions
 - `tasks.py`: About 120 short tasks with one right answer each, to compare weight formats by what the model gets done
+- `tekken.py`: The chat form of a Mistral Tekken checkpoint (NemoChonk) for the quality tools, as token ids
 
 ### `tools/quality/sixlet/`
 

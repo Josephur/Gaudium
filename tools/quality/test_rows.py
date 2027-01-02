@@ -19,6 +19,8 @@ class Rows(unittest.TestCase):
         a = bits([[0, 1, 2, 3], [4, 0, 0, 0]])
         s = rows.summary(rows.compare(a, a, [3, 1]), 0.25)
         self.assertEqual((s["same_top"], s["differ"], s["kl_mean"], s["ppl_ratio"]), (1.0, 0, 0.0, 1.0))
+        self.assertIsNone(s["kl_stderr"])
+        self.assertIn("0.0000 (one stretch)", rows.table({"all": s}))
 
     def test_divergence_ties_and_nll_match_the_formula(self):
         a, b = [[2, 1.75, 0, 0], [8, 0, 0, 0], [1, 0, 0, 0]], [[1.75, 2, 0, 0], [0, 8, 0, 0], [1, 0, 0, 0]]
