@@ -846,7 +846,7 @@ impl DirectStageBackend {
             ExpertClass::Writing => crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
         };
         let sram_base = live.sram_base;
-        let pair_caps = self.v2_dispatch.for_tile(expert_class == ExpertClass::Reading, sub_rows);
+        let dispatch = self.v2_dispatch;
         let moe_sram = self.arena.moe_sram;
         let packed = self
             .arena
@@ -871,7 +871,7 @@ impl DirectStageBackend {
                     &m_cfg,
                     work_base,
                     routes.take(),
-                    pair_caps,
+                    dispatch,
                     slot_h,
                     sub_rows,
                     Some(sram_base),
@@ -1081,7 +1081,7 @@ impl DirectStageBackend {
             ExpertClass::Reading => self.prefill_options.tiles.slot_rows(sub_rows),
             ExpertClass::Writing => crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
         };
-        let pair_caps = self.v2_dispatch.for_tile(expert_class == ExpertClass::Reading, sub_rows);
+        let dispatch = self.v2_dispatch;
         let want_capture_sched = self.served_route_capture.as_ref()
             .is_some_and(|cap| cap.needs_schedule(block_idx, expert_class, sub_rows));
         let compile_dags = |session: &mut DagSession,
@@ -1092,7 +1092,7 @@ impl DirectStageBackend {
                 &m_cfg,
                 work_base,
                 routes,
-                pair_caps,
+                dispatch,
                 slot_h,
                 sub_rows,
                 Some(sram),

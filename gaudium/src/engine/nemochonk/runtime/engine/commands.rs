@@ -231,6 +231,24 @@ fn flash_single_wide_eligible_with(
     single_lane_measured(cfg, spec, cards, formats, mtp, kv, indexer, get)
 }
 
+/// The workers receive normalized lane settings. Check the original request here,
+/// before a worker's mandatory H32 tile setting can hide a user override.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn flash_narrow_read_eligible(
+    cfg: &Qwen3Config, spec: &NemoChonkSpec, cards: usize, observe: bool, mtp: bool,
+    kv: KvCacheFormat, indexer: Option<IndexerCacheFormat>, formats: &StageFormats,
+    wide: bool, single_wide: bool, get: impl Fn(&str) -> Option<String>,
+) -> bool {
+    cards == 4 && wide && !observe && kv == KvCacheFormat::Bf16
+        && get(crate::engine::direct_owner::NEMO_WIDE).is_none()
+        && get(PREFILL_SLOT_H_ENV).is_none()
+        && if cfg.lanes == 1 {
+            single_wide
+        } else {
+            lanes_measured(cfg, spec, cards, formats, mtp, indexer, get)
+        }
+}
+
 /// Admission and launch try the same areas: the larger one where it was measured and fits, else the common one.
 // TODO(proof #1217): no common-area fallback retains the wide command reservation.
 #[allow(clippy::too_many_arguments)]
@@ -408,6 +426,31 @@ mod tests {
             }
             fcfg.max_ctx += 1;
             assert!(!lanes_measured(&fcfg, &flash, 4, &flash_pair, true, None, |_| None), "lanes={lanes} over limit");
+        }
+    }
+
+    #[test]
+    fn automatic_narrow_read_checks_the_parent_before_worker_tile_overrides() {
+        let flash = flash_spec_for_tests();
+        let settings = FormatSettings::default().with_draft_head(Some(DraftHead::Fp8), flash.vocab_size).unwrap();
+        let formats = StageFormats::of_load(&flash, WeightPrecision::HybridMoeFp8, settings).unwrap().0;
+        let check = |lanes, wide, single, mtp, observe, setting: Option<(&str, &str)>| {
+            flash_narrow_read_eligible(
+                &config(lanes), &flash, 4, observe, mtp, KvCacheFormat::Bf16, None, &formats,
+                wide, single, |k| setting.filter(|(key, _)| *key == k).map(|(_, v)| v.to_string()),
+            )
+        };
+        assert!(check(1, true, true, true, false, None));
+        assert!(!check(1, true, false, true, false, None));
+        for lanes in [2, 3, 4, 16] {
+            assert!(check(lanes, true, false, true, false, None));
+            assert!(!check(lanes, true, false, false, false, None));
+            assert!(!check(lanes, true, false, true, true, None));
+            assert!(!check(lanes, false, false, true, false, None));
+            for height in ["", "32", "64"] {
+                assert!(!check(lanes, true, false, true, false, Some((PREFILL_SLOT_H_ENV, height))));
+            }
+            assert!(!check(lanes, true, false, true, false, Some((crate::engine::direct_owner::NEMO_WIDE, "0"))));
         }
     }
 

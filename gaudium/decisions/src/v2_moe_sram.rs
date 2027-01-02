@@ -211,3 +211,24 @@ fn automatic_wide_reads_need_the_measured_geometry_and_both_controllers() {
         assert!(!v2_moe_auto_wide_read(true, 4096, 64, caps ^ (1 << bit), caps));
     }
 }
+
+/// A 1K H32 tile can reuse its reservation for a routed H64 read only if the
+/// complete staged or chained schedule fits the original scratch.
+#[inline]
+pub const fn v2_moe_narrow_fits(
+    rows: u32, planned: u32, routed: u32, need: u64, available: u64,
+) -> bool {
+    rows == 1024 && planned == 32 && routed == 64 && need > 0 && need <= available
+}
+
+#[test]
+fn narrow_read_checks_the_original_capacity_at_the_boundary() {
+    for need in [1, 2_151_267_840, u64::MAX] {
+        assert!(v2_moe_narrow_fits(1024, 32, 64, need, need));
+        assert!(!v2_moe_narrow_fits(1024, 32, 64, need, need - 1));
+    }
+    for (n, a, b) in [(512, 32, 64), (1024, 64, 64), (1024, 32, 32), (4096, 32, 64)] {
+        assert!(!v2_moe_narrow_fits(n, a, b, 1, u64::MAX));
+    }
+    assert!(!v2_moe_narrow_fits(1024, 32, 64, 0, u64::MAX));
+}

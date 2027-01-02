@@ -1741,6 +1741,11 @@ pub(crate) fn open_live_for_alias(
                 wide_profile: wide_copy.as_ref().map(|copy| copy.root().to_path_buf()),
                 preserve_sram_b,
                 flash_single_wide,
+                auto_narrow: commands::flash_narrow_read_eligible(
+                    cfg, &nc_spec, cards, observe, use_builtin_mtp, kv_format, indexer_format, &formats,
+                    wide_copy.is_some(), flash_single_wide,
+                    |k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()),
+                ),
             },
             &nc_spec,
             Some(&ask),

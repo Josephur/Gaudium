@@ -5,7 +5,7 @@ use crate::engine::nemochonk::cards::direct_stage::{BankLauncher, KernelBank};
 use crate::engine::nemochonk::experts::moe::MoeBlockConfig;
 use crate::engine::nemochonk::experts::weights::{MoeWeightSpans, V2Fp8WeightSpans};
 use crate::engine::nemochonk::experts::wide::{
-    BankStorage, WideMoeBackend, WideMoeOptions, WideMoeSchedule,
+    BankStorage, V2Dispatch, WideMoeBackend, WideMoeOptions, WideMoeSchedule,
 };
 use g2cf_exec::arena::Span;
 use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
@@ -52,7 +52,7 @@ pub(in crate::engine::nemochonk::cards) fn open_wide_moe_schedule(
         cfg,
         scratch,
         routes,
-        [u32::MAX, u32::MAX],
+        V2Dispatch::resolve(Some(true), false, false, false, rows, slot_h, [u32::MAX; 2]),
         slot_h,
         rows,
         sram_arena,
@@ -71,7 +71,7 @@ pub(in crate::engine::nemochonk::cards) fn open_wide_moe_schedule_with_caps(
     cfg: &MoeBlockConfig,
     scratch: Span,
     routes: Option<&mut Routes>,
-    mme_pair_caps: [u32; 2],
+    dispatch: V2Dispatch,
     slot_h: u32,
     rows: u32,
     sram_arena: Option<Span>,
@@ -92,8 +92,14 @@ pub(in crate::engine::nemochonk::cards) fn open_wide_moe_schedule_with_caps(
         None => (BankStorage::HbmDoubleBuffer, WideMoeBackend::Bf16Fallback(None)),
     };
     let opts = WideMoeOptions { storage, scales_normal };
-    let schedule = match class {
-        ExpertClass::Reading => WideMoeSchedule::for_reading_with_caps_and_slot_h(
+    let mme_pair_caps = dispatch.for_tile(class == ExpertClass::Reading, rows);
+    let schedule = match (class, dispatch.narrow_read, backend) {
+        (ExpertClass::Reading, Some(caps), WideMoeBackend::V2Fp8(v2))
+            if rows == 1024 && slot_h == 32 =>
+        {
+            WideMoeSchedule::for_narrow_read(cfg, scratch, routes, caps, rows, opts, v2, slot_h)
+        }
+        (ExpertClass::Reading, _, _) => WideMoeSchedule::for_reading_with_caps_and_slot_h(
             cfg,
             scratch,
             routes,
@@ -104,7 +110,7 @@ pub(in crate::engine::nemochonk::cards) fn open_wide_moe_schedule_with_caps(
             slot_h,
         )?
         .chain_reading(),
-        ExpertClass::Writing => {
+        (ExpertClass::Writing, _, _) => {
             let routes = if matches!(backend, WideMoeBackend::V2Fp8(_))
                 && !crate::decisions::v2_moe_pair_supports_compact(
                     mme_pair_caps[0],

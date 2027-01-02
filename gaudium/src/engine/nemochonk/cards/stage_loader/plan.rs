@@ -991,6 +991,8 @@ pub struct StageArenaPlan {
     /// Whether the parent admitted the measured four-card single-lane Flash wide route (`#1245`),
     /// passed explicitly to each worker so stages agree on 4,096-row chaining without heuristics.
     pub(crate) flash_single_wide: bool,
+    /// Allow a routed 1K read in the already allocated H32 scratch, after checking each block.
+    pub(crate) auto_narrow: bool,
     /// Session-fixed transient FFN placement. Does not change any HBM offsets.
     pub(crate) moe_sram: bool,
     pub(crate) moe_extra: Option<Span>,
@@ -1278,6 +1280,7 @@ impl StageArenaPlan {
             total_hbm_bytes,
             formats: *formats,
             flash_single_wide: false,
+            auto_narrow: false,
             moe_sram: false,
             moe_extra: None,
         })

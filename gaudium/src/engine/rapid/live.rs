@@ -1233,6 +1233,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         wide_profile: None,
         preserve_sram_b: false,
         flash_single_wide: false,
+        auto_narrow: false,
     };
     let clock = Instant::now();
     let root_canon = s.root.canonicalize().map_err(|e| e.to_string())?;

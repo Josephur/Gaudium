@@ -556,22 +556,45 @@ pub(crate) fn v2_compact_mme_from_env() -> Result<Option<bool>, String> {
 pub(crate) struct V2Dispatch {
     pub ordinary: [u32; 2],
     pub full_read: [u32; 2],
+    pub narrow_read: Option<[u32; 2]>,
 }
 
 impl V2Dispatch {
     pub(crate) fn resolve(
-        request: Option<bool>, auto_read: bool, eligible: bool,
+        request: Option<bool>, auto_read: bool, eligible: bool, narrow: bool,
         rows: u32, slot_rows: u32, caps: [u32; 2],
     ) -> Self {
         let ordinary = if request == Some(true) { caps } else { [0, 0] };
         let automatic = crate::decisions::v2_moe_auto_wide_read(
             request.is_none() && auto_read && eligible, rows, slot_rows, caps[0], caps[1],
         );
-        Self { ordinary, full_read: if automatic { caps } else { ordinary } }
+        let narrow_read = (request.is_none() && auto_read && narrow
+            && crate::decisions::v2_moe_pair_supports_compact(caps[0], caps[1], 64)).then_some(caps);
+        Self { ordinary, full_read: if automatic { caps } else { ordinary }, narrow_read }
     }
 
     pub(crate) fn for_tile(self, reading: bool, rows: u32) -> [u32; 2] {
         if reading && rows == super::MAX_WIDE_MOE_ROWS { self.full_read } else { self.ordinary }
+    }
+}
+
+#[test]
+fn automatic_narrow_dispatch_requires_an_unset_request_and_two_h64_controllers() {
+    let resolve = |raw, eligible, caps| V2Dispatch::resolve(
+        compact_request(raw).unwrap(), true, false, eligible, 1024, 32, caps,
+    );
+    let caps = [0x7fff; 2];
+    assert_eq!(V2Dispatch::resolve(None, false, false, true, 1024, 32, caps).narrow_read, None);
+    let selected = resolve(None, true, caps);
+    assert_eq!(selected.narrow_read, Some(caps));
+    assert_eq!(selected.ordinary, [0; 2]);
+    assert_eq!(selected.full_read, [0; 2]);
+    for raw in [Some("0"), Some("1"), Some("")] {
+        assert_eq!(resolve(raw, true, caps).narrow_read, None);
+    }
+    assert_eq!(resolve(None, false, caps).narrow_read, None);
+    for flags in [[0x3fff, 0x7fff], [0x7fff, 0x27ff]] {
+        assert_eq!(resolve(None, true, flags).narrow_read, None);
     }
 }
 
@@ -581,11 +604,11 @@ fn automatic_dispatch_only_changes_the_full_reading_tile() {
     let caps = [0x7fff, 0x7fff];
     let off = [0, 0];
     let select = |raw, eligible, flags| {
-        V2Dispatch::resolve(compact_request(raw).unwrap(), true, eligible, full, 64, flags)
+        V2Dispatch::resolve(compact_request(raw).unwrap(), true, eligible, false, full, 64, flags)
     };
     // A caller-specified DAG order disables automatic routing even on a qualified layout.
-    assert_eq!(V2Dispatch::resolve(None, false, true, full, 64, caps).for_tile(true, full), off);
-    assert_eq!(V2Dispatch::resolve(Some(true), false, true, full, 64, caps).for_tile(true, full), caps);
+    assert_eq!(V2Dispatch::resolve(None, false, true, false, full, 64, caps).for_tile(true, full), off);
+    assert_eq!(V2Dispatch::resolve(Some(true), false, true, false, full, 64, caps).for_tile(true, full), caps);
     let auto = select(None, true, caps);
     assert_eq!(auto.for_tile(true, full), caps);
     for n in [1, 4, 32, 256, 512, 1024, 2048, full - 1, full + 1] {
@@ -596,7 +619,7 @@ fn automatic_dispatch_only_changes_the_full_reading_tile() {
     assert_eq!(select(None, false, caps).for_tile(true, full), off);
     assert_eq!(select(None, true, [caps[0], 0x3fff]).for_tile(true, full), off);
     assert_eq!(select(None, true, [0x27ff, caps[1]]).for_tile(true, full), off);
-    assert_eq!(V2Dispatch::resolve(None, true, true, full, 32, caps).for_tile(true, full), off);
+    assert_eq!(V2Dispatch::resolve(None, true, true, false, full, 32, caps).for_tile(true, full), off);
     for raw in ["0", "", "   "] {
         assert_eq!(select(Some(raw), true, caps).for_tile(true, full), off);
     }

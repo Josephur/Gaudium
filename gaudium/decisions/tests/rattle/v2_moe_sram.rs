@@ -172,3 +172,19 @@ fn automatic_wide_read_matches_rattle_including_each_independent_missing_bit() {
         }
     }
 }
+
+#[test]
+fn narrow_reads_charge_staged_or_chained_bytes_against_the_original_reservation() {
+    for n in [0, 512, 1023, 1024, 1025, 4096, u32::MAX] {
+        for (a, b) in [(0, 0), (32, 32), (32, 64), (64, 32), (64, 64)] {
+            for need in [0u64, 1, 65_536, 2_516_582_400, u64::MAX] {
+                for cap in [0, need.saturating_sub(1), need, need.saturating_add(1), u64::MAX] {
+                    alike(
+                        || v::v2_moe_narrow_fits(n, a, b, need, cap),
+                        || rt::narrow_fits(n, a, b, need, cap),
+                    );
+                }
+            }
+        }
+    }
+}

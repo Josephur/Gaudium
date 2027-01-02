@@ -235,6 +235,7 @@ pub fn run_pipeline_check(args: &[String]) -> Result<(), String> {
         wide_profile: None,
         preserve_sram_b: false,
         flash_single_wide: false,
+        auto_narrow: false,
     })?;
     let world_size = cluster.world_size();
     let sched = || SchedulerConfig {
