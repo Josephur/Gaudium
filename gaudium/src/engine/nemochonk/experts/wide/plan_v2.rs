@@ -560,11 +560,12 @@ pub(crate) struct V2Dispatch {
 
 impl V2Dispatch {
     pub(crate) fn resolve(
-        request: Option<bool>, eligible: bool, rows: u32, slot_rows: u32, caps: [u32; 2],
+        request: Option<bool>, auto_read: bool, eligible: bool,
+        rows: u32, slot_rows: u32, caps: [u32; 2],
     ) -> Self {
         let ordinary = if request == Some(true) { caps } else { [0, 0] };
         let automatic = crate::decisions::v2_moe_auto_wide_read(
-            request.is_none() && eligible, rows, slot_rows, caps[0], caps[1],
+            request.is_none() && auto_read && eligible, rows, slot_rows, caps[0], caps[1],
         );
         Self { ordinary, full_read: if automatic { caps } else { ordinary } }
     }
@@ -580,8 +581,11 @@ fn automatic_dispatch_only_changes_the_full_reading_tile() {
     let caps = [0x7fff, 0x7fff];
     let off = [0, 0];
     let select = |raw, eligible, flags| {
-        V2Dispatch::resolve(compact_request(raw).unwrap(), eligible, full, 64, flags)
+        V2Dispatch::resolve(compact_request(raw).unwrap(), true, eligible, full, 64, flags)
     };
+    // A caller-specified DAG order disables automatic routing even on a qualified layout.
+    assert_eq!(V2Dispatch::resolve(None, false, true, full, 64, caps).for_tile(true, full), off);
+    assert_eq!(V2Dispatch::resolve(Some(true), false, true, full, 64, caps).for_tile(true, full), caps);
     let auto = select(None, true, caps);
     assert_eq!(auto.for_tile(true, full), caps);
     for n in [1, 4, 32, 256, 512, 1024, 2048, full - 1, full + 1] {
@@ -592,7 +596,7 @@ fn automatic_dispatch_only_changes_the_full_reading_tile() {
     assert_eq!(select(None, false, caps).for_tile(true, full), off);
     assert_eq!(select(None, true, [caps[0], 0x3fff]).for_tile(true, full), off);
     assert_eq!(select(None, true, [0x27ff, caps[1]]).for_tile(true, full), off);
-    assert_eq!(V2Dispatch::resolve(None, true, full, 32, caps).for_tile(true, full), off);
+    assert_eq!(V2Dispatch::resolve(None, true, true, full, 32, caps).for_tile(true, full), off);
     for raw in ["0", "", "   "] {
         assert_eq!(select(Some(raw), true, caps).for_tile(true, full), off);
     }

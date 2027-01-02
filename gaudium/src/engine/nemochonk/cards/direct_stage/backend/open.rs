@@ -473,18 +473,21 @@ impl DirectStageBackend {
         // KV, user overrides, context and command area for this load. Check the
         // resolved tile again after any fallback, then require both verified ARCs.
         let tiles = prefill_options.tiles;
+        // An explicit schedule owns expert order even when the caller also requested chaining.
+        let auto_read = automatic && tap_cfg.is_none() && prefill_chain;
         let wide_layout = arena.flash_single_wide && arena.world_size == 4 && arena.lanes == 1
-            && formats.v2_experts && prefill_chain && tiles.two_resident()
+            && formats.v2_experts && tiles.two_resident()
             && tiles.wide_commands() == crate::engine::direct_owner::CommandArea::WIDE
             && arena.border_rows == crate::engine::nemochonk::experts::wide::MAX_WIDE_MOE_ROWS
             && tiles.slot_rows(arena.border_rows) == 64;
         let v2_dispatch = crate::engine::nemochonk::experts::wide::V2Dispatch::resolve(
-            compact_request, wide_layout, arena.border_rows, tiles.slot_rows(arena.border_rows), raw_mme_pair_caps,
+            compact_request, auto_read, wide_layout, arena.border_rows,
+            tiles.slot_rows(arena.border_rows), raw_mme_pair_caps,
         );
         let compact_scope = match compact_request {
             Some(true) => "on",
             Some(false) => "off",
-            None if wide_layout => "auto_wide_read",
+            None if auto_read && wide_layout => "auto_wide_read",
             None => "auto_static",
         };
         let has_v2_compact_sram_b = crate::decisions::v2_moe_pair_supports_compact(
@@ -495,7 +498,7 @@ impl DirectStageBackend {
             v2_dispatch.full_read[0], v2_dispatch.full_read[1], 64,
         );
         let reason = |height| {
-            if compact_request.is_none() && (!wide_layout || height != 64) {
+            if compact_request.is_none() && (!auto_read || !wide_layout || height != 64) {
                 return "static_outside_wide_read";
             }
             crate::engine::nemochonk::experts::wide::v2_compact_route_reason(
