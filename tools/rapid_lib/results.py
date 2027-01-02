@@ -6,6 +6,7 @@ import math
 import re
 from pathlib import Path
 from statistics import median
+import struct
 
 DIGEST = re.compile("[0-9a-f]{96}")
 # A candidate the runner rejected and then proved harmless with an exact control.
@@ -965,6 +966,8 @@ def display_replay(result, b):
                 f"{own['places']:,} places ({after}; no quality figure).")
     print(f"  {against or 'Control: the engine.'} It read {read:,.0f} tokens/s"
           + (f" and generated at {step:.3f} ms per token." if step is not None else ".") + said)
+    if b.get("against_record"):
+        display_record_pair(b["against_record"], indent="  ")
     took = f" The round took {b['elapsed_us']/1e6:.0f} s." if b.get("elapsed_us") else ""
     again = "the windows" if plan["window"] else f"the first {plan['repeats'][0][1]} block(s)"
     if b.get("twin_replay"):
@@ -1228,6 +1231,7 @@ def display(result):
     if result.get("interim"):
         return
     rejected=[f"round {b['index']} ({b['verdict']})" for b in result["rounds"] if b["verdict"] in REJECTED]
+    drifted=[f"round {c['round']} ({c['verdict']})" for c in result.get("against", ()) if not c["exact"]]
     if result.get("partial"):
         print("Partial session. Exit 1.")
     elif not result["rounds"]:
@@ -1236,6 +1240,510 @@ def display(result):
         print("Incomplete screen in " + ", ".join(rejected) + ". Exit 1. Keep valid comparisons for diagnosis only.")
         if any("replay" in b for b in result["rounds"]):
             print(replay_summary(result))
+    elif drifted:
+        print("Control differed from reference record in " + ", ".join(drifted) + ". Exit 1.")
+        if any("replay" in b for b in result["rounds"]):
+            print(replay_summary(result))
     else:
         print(next_step(result))
     print("What this result can and cannot show: tools/rapid scope")
+
+
+RECORD_MAGIC = b"RAPIDREC"
+RECORD_HEADER_BYTES = 28
+MAX_RECORD_BYTES = 64 << 20
+MAX_RECORD_NEAR = 256
+
+
+def _safe_exp(x):
+    if x < -745.0:
+        return 0.0
+    return math.exp(min(x, 709.0))
+
+
+def read_record(source):
+    """Parse and validate a RAPIDREC v1 control replay record (bytes or file path)."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        raw = bytes(source)
+    else:
+        path = Path(source)
+        if not path.is_file():
+            raise ValueError(f"replay record not found: {path}")
+        if path.stat().st_size > MAX_RECORD_BYTES:
+            raise ValueError("Rapid replay record exceeds 64 MiB")
+        raw = path.read_bytes()
+    if len(raw) > MAX_RECORD_BYTES:
+        raise ValueError("Rapid replay record exceeds 64 MiB")
+    if len(raw) < RECORD_HEADER_BYTES or raw[:8] != RECORD_MAGIC:
+        raise ValueError("not a Rapid replay record (missing RAPIDREC header)")
+    version, blocks, generate, near, count = struct.unpack_from("<5I", raw, 8)
+    if version != 1:
+        raise ValueError(f"unsupported Rapid replay record version {version}")
+    from . import plans
+    max_blocks = (1 << 20) // plans.BLOCK
+    if not (1 <= blocks <= max_blocks) or not (0 <= generate <= 512) or not (1 <= near <= MAX_RECORD_NEAR):
+        raise ValueError("Rapid replay record header out of bounds")
+    if blocks * (1 + generate) != count:
+        raise ValueError("Rapid replay record row count does not match blocks * (1 + generate)")
+    expected = RECORD_HEADER_BYTES + count * (20 + 8 * near)
+    if len(raw) != expected:
+        raise ValueError(f"Rapid replay record size mismatch: expected {expected} bytes, got {len(raw)}")
+
+    off = RECORD_HEADER_BYTES
+    picks = list(struct.unpack_from(f"<{count}i", raw, off))
+    off += 4 * count
+    marks = list(struct.unpack_from(f"<{count}Q", raw, off))
+    off += 8 * count
+    digest = hashlib.sha384(raw[RECORD_HEADER_BYTES:off]).hexdigest()
+    lses = struct.unpack_from(f"<{count}f", raw, off)
+    off += 4 * count
+    raw_losses = struct.unpack_from(f"<{count}f", raw, off)
+    off += 4 * count
+
+    losses = []
+    for v in raw_losses:
+        if math.isnan(v):
+            losses.append(None)
+        elif math.isfinite(v):
+            losses.append(float(v))
+        else:
+            raise ValueError("invalid infinite loss in Rapid replay record")
+
+    rows = []
+    finite = True
+    for r in range(count):
+        row_finite = math.isfinite(lses[r])
+        padded = False
+        seen = set()
+        prev_score = None
+        top = []
+        base_off = off + r * near * 8
+        for j in range(near):
+            tid, score = struct.unpack_from("<If", raw, base_off + j * 8)
+            if tid == 0xFFFFFFFF:
+                if not math.isnan(score):
+                    raise ValueError("corrupt padding entry in Rapid replay record")
+                padded = True
+                continue
+            if padded:
+                raise ValueError("entry after padding in Rapid replay record")
+            if tid in seen:
+                raise ValueError("duplicate token id in Rapid replay record top list")
+            seen.add(tid)
+            if not math.isfinite(score):
+                row_finite = False
+            elif row_finite:
+                if prev_score is not None and score > prev_score:
+                    raise ValueError("unsorted top scores in Rapid replay record")
+                prev_score = score
+            top.append((tid, float(score)))
+        if row_finite and (not top or picks[r] < 0):
+            raise ValueError("empty top list or negative token choice on finite Rapid replay row")
+        finite = finite and row_finite
+        rows.append(dict(lse=float(lses[r]), top=top, loss=losses[r] if row_finite else None))
+
+    return dict(blocks=blocks, generate=generate, near=near, count=count,
+                picks=picks, marks=marks, rows=rows, finite=finite, digest=digest)
+
+
+def record_row_divergence(base_row, base_near, other_row, other_near):
+    """Non-negative Bregman KL lower bound <= D_KL(base || other) in nats from two recorded top-K rows."""
+    base_map = dict(base_row["top"])
+    other_map = dict(other_row["top"])
+    base_exhaustive = len(base_row["top"]) < base_near
+    other_exhaustive = len(other_row["top"]) < other_near
+    q_tail_log = (other_row["top"][-1][1] - other_row["lse"]) if (not other_exhaustive and other_row["top"]) else None
+    p_tail_log = (base_row["top"][-1][1] - base_row["lse"]) if (not base_exhaustive and base_row["top"]) else None
+
+    def bregman(p, lp, q, lq):
+        return max(0.0, p * (lp - lq) - p + q)
+
+    total = 0.0
+    for tid, s_p in base_row["top"]:
+        lp = s_p - base_row["lse"]
+        p = _safe_exp(lp)
+        if tid in other_map:
+            lq = other_map[tid] - other_row["lse"]
+            total += bregman(p, lp, _safe_exp(lq), lq)
+        else:
+            if q_tail_log is None:
+                raise ValueError("compared record has a narrower vocabulary than the reference record")
+            if lp > q_tail_log:
+                total += bregman(p, lp, _safe_exp(q_tail_log), q_tail_log)
+
+    for tid, s_q in other_row["top"]:
+        if tid in base_map:
+            continue
+        if p_tail_log is None:
+            raise ValueError("replay records have different vocabulary sizes")
+        lq = s_q - other_row["lse"]
+        if lq > p_tail_log:
+            total += bregman(_safe_exp(p_tail_log), p_tail_log, _safe_exp(lq), lq)
+
+    return max(0.0, total)
+
+
+def _ladder_ends(blocks):
+    from . import plans
+    ends = [rows // plans.BLOCK for rows in plans.LADDER if rows // plans.BLOCK < blocks]
+    ends.append(blocks)
+    return ends
+
+
+def compare_records(base, other, *, base_meta=None, other_meta=None):
+    """Compare `other` against `base` across every checked position of a replay."""
+    from . import plans
+    if (base["blocks"], base["generate"]) != (other["blocks"], other["generate"]) or base["count"] != other["count"]:
+        raise ValueError(
+            f"incompatible replay records: reference has {base['blocks']} blocks with generate={base['generate']}, "
+            f"compared has {other['blocks']} blocks with generate={other['generate']}"
+        )
+    if base_meta and other_meta:
+        da, db = base_meta.get("input_digest"), other_meta.get("input_digest")
+        if da and db and da != db:
+            raise ValueError(
+                f"sessions ran on different token streams (reference {da[:16]}..., compared {db[:16]}...)"
+            )
+    if not base["finite"]:
+        raise ValueError("reference replay record contains nonfinite scores")
+
+    blocks, generate, checked = base["blocks"], base["generate"], base["count"]
+    wide = plans.BLOCK - generate
+    positions = blocks * plans.BLOCK
+    read_tokens = blocks * wide
+    generated = blocks * generate
+
+    if not other["finite"]:
+        return dict(
+            status="nonfinite", verdict="REPLAY DIVERGED", exact=False,
+            blocks=blocks, block=plans.BLOCK, positions=positions, read=read_tokens,
+            generated=generated, generate=generate, checked=checked,
+            wrong=0, first=None, fed_wrong=0, first_fed=None,
+            differ=0, first_differ=None, apart=0.0, furthest=0.0,
+            places=0, loss=0.0, control_loss=0.0, perplexity_ratio=None,
+            reference_digest=base["digest"], candidate_digest=other["digest"],
+            depths=[], reference=base_meta, candidate=other_meta,
+        )
+
+    per = 1 + generate
+    wrong = fed_wrong = differ = places = 0
+    first = first_fed = first_differ = None
+    apart = furthest = base_loss = other_loss = 0.0
+
+    ends = _ladder_ends(blocks)
+    seg_first = 0
+    seg_wrong = seg_differ = 0
+    seg_apart = seg_furthest = 0.0
+    depths = []
+
+    for block in range(blocks):
+        for k in range(per):
+            idx = block * per + k
+            pos = block * plans.BLOCK + wide + k
+            if base["picks"][idx] != other["picks"][idx]:
+                wrong += 1
+                seg_wrong += 1
+                mismatch = dict(position=pos, block=block, check=k,
+                                control=base["picks"][idx], got=other["picks"][idx])
+                if first is None:
+                    first = mismatch
+                if k < generate:
+                    fed_wrong += 1
+                    if first_fed is None:
+                        first_fed = mismatch
+            if base["marks"][idx] != other["marks"][idx]:
+                differ += 1
+                seg_differ += 1
+                if first_differ is None:
+                    first_differ = dict(position=pos, block=block, check=k)
+                far = record_row_divergence(base["rows"][idx], base["near"],
+                                            other["rows"][idx], other["near"])
+                apart += far
+                seg_apart += far
+                furthest = max(furthest, far)
+                seg_furthest = max(seg_furthest, far)
+            bl, ol = base["rows"][idx]["loss"], other["rows"][idx]["loss"]
+            if bl is not None and ol is not None:
+                places += 1
+                base_loss += bl
+                other_loss += ol
+        if (block + 1) in ends:
+            depths.append(dict(
+                first=seg_first, end=block + 1,
+                checked=(block + 1 - seg_first) * per,
+                wrong=seg_wrong, differ=seg_differ,
+                apart=seg_apart, furthest=seg_furthest,
+            ))
+            seg_first = block + 1
+            seg_wrong = seg_differ = 0
+            seg_apart = seg_furthest = 0.0
+
+    if wrong != 0:
+        status, verdict = "wrong-tokens", "REPLAY DIVERGED"
+    elif differ != 0:
+        status, verdict = "same-tokens", "REPLAY SAME TOKENS"
+    else:
+        status, verdict = "ok", "REPLAY EXACT"
+
+    ppl_ratio = math.exp((other_loss - base_loss) / places) if places else None
+    return dict(
+        status=status, verdict=verdict, exact=(status == "ok"),
+        blocks=blocks, block=plans.BLOCK, positions=positions, read=read_tokens,
+        generated=generated, generate=generate, checked=checked,
+        wrong=wrong, first=first, fed_wrong=fed_wrong, first_fed=first_fed,
+        differ=differ, first_differ=first_differ, apart=apart, furthest=furthest,
+        places=places, loss=other_loss, control_loss=base_loss, perplexity_ratio=ppl_ratio,
+        reference_digest=base["digest"], candidate_digest=other["digest"],
+        depths=depths, reference=base_meta, candidate=other_meta,
+    )
+
+
+def _record_meta(parsed, path, round_index, control_replay):
+    meta = dict(path=str(path), round=round_index)
+    if parsed is None:
+        return meta
+    if "input" in parsed:
+        meta["input_digest"] = parsed["input"]["digest"]
+        meta["input_tokens"] = parsed["input"]["tokens"]
+        meta["context"] = parsed["input"]["context"]
+    for key in ("tag", "engine", "model", "cards", "formats", "resolved", "queue_verified", "partial"):
+        if key in parsed:
+            meta[key] = parsed[key]
+    if "model" not in meta and parsed.get("settings", {}).get("model"):
+        meta["model"] = parsed["settings"]["model"]
+    if control_replay:
+        read_tok_s, step_ms = replay_speed(control_replay)
+        meta["read_tok_s"] = read_tok_s
+        meta["step_ms"] = step_ms
+    return meta
+
+
+def _round_control_replay(parsed, round_index):
+    if parsed is None:
+        return None
+    for b in parsed.get("rounds", ()):
+        if b["index"] == round_index and "replay" in b and b.get("arms"):
+            return b["arms"][0].get("replay")
+    skipped = parsed.get("skipped") or {}
+    if skipped.get("round") == round_index and skipped.get("control"):
+        return skipped["control"]
+    return None
+
+
+def _parse_adjacent_log(log_path):
+    if not log_path or not log_path.is_file():
+        return None
+    plan = log_path.parent.parent / "bundle"
+    parsed = parse(log_path.read_text(), expected=plan if plan.is_dir() else None, partial=True)
+    if log_path.parent.name == "out":
+        attach_receipt(parsed, log_path.parent.parent)
+    return parsed
+
+
+def load_session_records(target, *, round_index=None, locate=None):
+    """Load `[(round_no, record, meta), ...]` from a session ID, session folder, runner.log, or .record file."""
+    raw_target = str(target)
+    path = Path(raw_target)
+    if not path.exists() and locate is not None and re.fullmatch(r"rapid-[0-9]{12}-[0-9a-f]{6}", raw_target):
+        path = Path(locate(raw_target))
+    if not path.exists():
+        raise ValueError(f"replay record or session not found: {raw_target}")
+
+    if path.is_file() and (path.suffix == ".record" or path.read_bytes()[:8] == RECORD_MAGIC):
+        m = re.fullmatch(r"replay-([0-9]{3})\.record", path.name)
+        rno = int(m[1]) if m else 1
+        if round_index is not None and m and rno != round_index:
+            raise ValueError(f"requested --round {round_index}, but file is {path.name}")
+        rec = read_record(path)
+        log_candidates = [path.parent / "runner.log", path.parent.parent / "out/runner.log", path.parent.parent / "runner.log"]
+        log_path = next((c for c in log_candidates if c.is_file()), None)
+        parsed = _parse_adjacent_log(log_path) if m else None
+        ctrl = _round_control_replay(parsed, rno)
+        if ctrl and ctrl["digest"] != rec["digest"]:
+            raise ValueError(f"{path} digest does not match round {rno} control in {log_path}")
+        return [(round_index or rno, rec, _record_meta(parsed, path, round_index or rno, ctrl))]
+
+    if path.is_dir():
+        if (path / "meta.json").exists() and not (path / "out/runner.log").exists() and not any(path.glob("**/replay-*.record")):
+            hint = (f"Run collect {path.name} to fetch what the server has" if (path / "queue.log").exists()
+                    else "A preflight has no measurements")
+            raise ValueError(f"no replay record in {path}. {hint}")
+        log_path = path / "out/runner.log" if (path / "out/runner.log").is_file() else path / "runner.log"
+        search_dirs = [path / "out", path / "bundle", path]
+    else:
+        log_path = path
+        search_dirs = [path.parent, path.parent.parent / "out", path.parent.parent / "bundle"]
+
+    parsed = _parse_adjacent_log(log_path)
+    found = {}
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("replay-[0-9][0-9][0-9].record")):
+            rno = int(f.stem.split("-")[1])
+            if rno not in found:
+                found[rno] = f
+
+    if not found:
+        raise ValueError(f"no replay-NNN.record files found in {path}")
+    if round_index is not None:
+        if round_index not in found:
+            avail = ", ".join(map(str, sorted(found)))
+            raise ValueError(f"round {round_index} has no replay record in {path} (available: {avail})")
+        selected = [round_index]
+    else:
+        selected = sorted(found)
+
+    entries = []
+    for rno in selected:
+        f = found[rno]
+        rec = read_record(f)
+        ctrl = _round_control_replay(parsed, rno)
+        if parsed is not None:
+            if ctrl is None:
+                raise ValueError(f"{f} has no matching replay control for round {rno} in {log_path}")
+            if ctrl["digest"] != rec["digest"]:
+                raise ValueError(f"{f} digest does not match round {rno} control in {log_path}")
+        entries.append((rno, rec, _record_meta(parsed, f, rno, ctrl)))
+    return entries
+
+
+def _pair_record_entries(ref_entries, cand_entries, *, round_index=None):
+    if round_index is not None:
+        return [(round_index, ref_entries[0], cand_entries[0])]
+    if len(ref_entries) == 1 and len(cand_entries) == 1:
+        return [(cand_entries[0][0], ref_entries[0], cand_entries[0])]
+    ref_by_round = {r: (r, rec, meta) for r, rec, meta in ref_entries}
+    cand_by_round = {r: (r, rec, meta) for r, rec, meta in cand_entries}
+    if set(ref_by_round) != set(cand_by_round):
+        raise ValueError(
+            f"reference has replay round(s) {sorted(ref_by_round)}, compared has {sorted(cand_by_round)}; "
+            "pass --round N to select one"
+        )
+    return [(r, ref_by_round[r], cand_by_round[r]) for r in sorted(cand_by_round)]
+
+
+def compare_targets(reference, candidate, *, round_index=None, locate=None):
+    """Compare two sessions or replay-NNN.record files across one or more replay rounds."""
+    ref_entries = load_session_records(reference, round_index=round_index, locate=locate)
+    cand_entries = load_session_records(candidate, round_index=round_index, locate=locate)
+    pairs = _pair_record_entries(ref_entries, cand_entries, round_index=round_index)
+    rounds = []
+    for rno, (ref_r, ref_rec, ref_meta), (cand_r, cand_rec, cand_meta) in pairs:
+        cmp = compare_records(ref_rec, cand_rec, base_meta=ref_meta, other_meta=cand_meta)
+        cmp["round"] = rno
+        cmp["reference_round"] = ref_r
+        rounds.append(cmp)
+    ok = bool(rounds) and all(c["exact"] for c in rounds)
+    return dict(ok=ok, exact=ok, rounds=rounds)
+
+
+def attach_against(result, log_path, against_target, *, locate=None):
+    """Attach cross-build reference record comparisons onto each replay round of `result`."""
+    replay_batches = [b for b in result.get("rounds", ()) if "replay" in b]
+    if not replay_batches:
+        raise ValueError("--against requires at least one completed replay round in the session")
+    cand_entries = load_session_records(log_path, locate=locate)
+    cand_by_round = {r: (r, rec, meta) for r, rec, meta in cand_entries}
+    ref_entries = load_session_records(against_target, locate=locate)
+
+    selected_cand = []
+    for b in replay_batches:
+        if b["index"] not in cand_by_round:
+            raise ValueError(f"missing replay-{b['index']:03d}.record for round {b['index']} in {log_path.parent}")
+        selected_cand.append(cand_by_round[b["index"]])
+
+    if len(ref_entries) == 1 and len(selected_cand) == 1:
+        pairs = [(selected_cand[0][0], ref_entries[0], selected_cand[0])]
+    else:
+        pairs = _pair_record_entries(ref_entries, selected_cand)
+
+    by_round = {b["index"]: b for b in replay_batches}
+    comparisons = []
+    for rno, (ref_r, ref_rec, ref_meta), (_, cand_rec, cand_meta) in pairs:
+        cmp = compare_records(ref_rec, cand_rec, base_meta=ref_meta, other_meta=cand_meta)
+        cmp["round"] = rno
+        cmp["reference_round"] = ref_r
+        by_round[rno]["against_record"] = cmp
+        comparisons.append(cmp)
+    result["against"] = comparisons
+    result["ok"] = bool(result["ok"] and all(c["exact"] for c in comparisons))
+
+
+def _describe_record_side(meta):
+    if not meta:
+        return "record"
+    parts = []
+    if meta.get("tag"):
+        parts.append(meta["tag"])
+    elif meta.get("path"):
+        parts.append(Path(meta["path"]).name)
+    if meta.get("engine"):
+        parts.append(f"engine {meta['engine'][:12]}")
+    if meta.get("model"):
+        cards = meta.get("cards")
+        parts.append(f"{meta['model']}" + (f" ({cards} card{'s' if cards != 1 else ''})" if cards else ""))
+    if meta.get("formats"):
+        fmt = ", ".join(f"{k}={v}" for k, v in meta["formats"].items() if v not in ("0", "") and k != "served")
+        if fmt:
+            parts.append(fmt)
+    return ", ".join(parts) or meta.get("path", "record")
+
+
+def display_record_pair(cmp, *, indent=""):
+    """Format one cross-build control record comparison in plain text."""
+    ref_desc = _describe_record_side(cmp.get("reference"))
+    if cmp["status"] == "ok":
+        print(f"{indent}Against reference ({ref_desc}): EXACT at all {cmp['checked']:,} checked positions "
+              f"({cmp['positions']:,} positions, {cmp['blocks']:,} blocks, {cmp['generate']} generated/block).")
+        return
+    if cmp["status"] == "nonfinite":
+        print(f"{indent}Against reference ({ref_desc}): NONFINITE scores in compared record.")
+        return
+    if cmp["status"] == "same-tokens":
+        print(f"{indent}Against reference ({ref_desc}): SAME TOKENS, scores not bit-equal.  " + closeness(cmp))
+    else:
+        miss = cmp["first"]
+        print(f"{indent}Against reference ({ref_desc}): DIVERGED at position {miss['position']:,} "
+              f"(block {miss['block']}, check {miss['check']}): reference chose token {miss['control']}, "
+              f"compared chose {miss['got']}.  " + closeness(cmp))
+    if cmp["fed_wrong"]:
+        fed = cmp["first_fed"]
+        print(f"{indent}  Generated token trajectory diverged at position {fed['position']:,} "
+              f"({cmp['fed_wrong']:,} fed step(s) differed); each control feeds its own choices within generated tails.")
+    elif cmp["generate"]:
+        print(f"{indent}  Both controls fed identical tokens across all {cmp['generated']:,} generated steps.")
+    if cmp["differ"] and len(cmp.get("depths", ())) > 1:
+        plan = dict(block=cmp["block"])
+        segs = []
+        for d in cmp["depths"]:
+            segs.append(f"{stretch(d, plan)}: {d['differ']}/{d['checked']} scores differ"
+                        + (f", {d['wrong']} wrong" if d["wrong"] else ""))
+        print(f"{indent}  Drift by depth   " + "   ".join(segs))
+
+
+def display_comparison(report):
+    """Human-readable output for `tools/rapid compare`."""
+    for cmp in report["rounds"]:
+        ref_meta = cmp.get("reference") or {}
+        cand_meta = cmp.get("candidate") or {}
+        print(f"Round {cmp['round']}  control record comparison  {cmp['verdict']}")
+        for label, meta in (("Reference", ref_meta), ("Compared ", cand_meta)):
+            speed = ""
+            if meta.get("read_tok_s") is not None:
+                speed = f"  ({meta['read_tok_s']:,.0f} tok/s read"
+                if meta.get("step_ms") is not None:
+                    speed += f", {meta['step_ms']:.3f} ms/token"
+                speed += ", single fill, indicative)"
+            print(f"  {label}: {_describe_record_side(meta)}{speed}")
+        if ref_meta.get("input_digest") and cand_meta.get("input_digest"):
+            print(f"  Verified matching token stream ({ref_meta['input_tokens']:,} tokens, sha384 {ref_meta['input_digest'][:16]}...).")
+        else:
+            print("  Raw record comparison (no runner.log input-stream digest proof on one or both sides).")
+        display_record_pair(cmp, indent="  ")
+        print(f"  {REPLAY_LIMITS}")
+    if report["ok"]:
+        print("Records are bit-exact across all checked positions.")
+    else:
+        print("Records differ. Exit 1. A replay record comparison is a closeness screen, not a quality verdict; "
+              "use tools/quality/quality.py and AGENTS.md §5 ladder runs for new arithmetic.")

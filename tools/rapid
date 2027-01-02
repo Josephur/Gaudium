@@ -177,7 +177,13 @@ Use order, kernel or changes to generate lists for code experiments."""
     a = cmds.add_parser("report", help="check and rank a completed session by ID or path")
     a.add_argument("log", help="session ID, directory or runner.log. An adjacent bundle is checked automatically")
     a.add_argument("--plan", help="check the order and workload against the sent plan directory")
+    a.add_argument("--against", metavar="RECORD", help="compare replay control record(s) against another session ID, directory, or replay-NNN.record")
     a.add_argument("--json", action="store_true", help="machine-readable timings and evidence. moved counts planner changes after the native schedule")
+    a = cmds.add_parser("compare", help="compare control replay records (replay-NNN.record) across engine builds or sessions")
+    a.add_argument("reference", help="reference session ID, directory, runner.log, or replay-NNN.record")
+    a.add_argument("candidate", help="compared session ID, directory, runner.log, or replay-NNN.record")
+    a.add_argument("--round", type=int, dest="round_index", help="replay round number when comparing multi-round sessions (e.g. 1)")
+    a.add_argument("--json", action="store_true", help="print machine-readable comparison report")
     a = cmds.add_parser("finish", help="release your waiting session after the current batch")
     a.add_argument("session", help="exact id from run --wait")
     a = cmds.add_parser("attach", help="follow a queued or running session again after losing its terminal")
@@ -342,10 +348,22 @@ def main():
     if args.cmd == "order":
         orders.build(args)
         return 0
+    locate_session = lambda sid: site(argparse.Namespace(cmd="locate", session=sid), None)["folder"]
+    if args.cmd == "compare":
+        if args.round_index is not None:
+            plans.bounded("round", args.round_index, 1, 16)
+        comparison = results.compare_targets(
+            args.reference, args.candidate, round_index=args.round_index, locate=locate_session
+        )
+        if args.json:
+            print(json.dumps(comparison, indent=2))
+        else:
+            results.display_comparison(comparison)
+        return 0 if comparison["ok"] else 1
     if args.cmd == "report":
         log = Path(args.log)
         if not log.exists() and re.fullmatch(r"rapid-[0-9]{12}-[0-9a-f]{6}",args.log):
-            log = Path(site(argparse.Namespace(cmd="locate", session=args.log),None)["folder"])
+            log = Path(locate_session(args.log))
         if log.is_dir():
             if (log / "meta.json").exists() and not (log / "out/runner.log").exists():
                 hint = (f"Run collect {log.name} to fetch what the server has" if (log / "queue.log").exists()
@@ -357,6 +375,8 @@ def main():
         result = results.parse(log.read_text(), expected=plan if args.plan or plan.is_dir() else None, partial=True)
         if log.parent.name == "out":
             results.attach_receipt(result,log.parent.parent)
+        if args.against:
+            results.attach_against(result, log, args.against, locate=locate_session)
         if args.json:
             print(json.dumps(result, indent=2))
         else:

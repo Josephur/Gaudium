@@ -4055,6 +4055,221 @@ sys.stdin.readline()
         # Conflicting positional and --id is refused.
         self.assertIn("conflicting", run("live", "try", sock_path, "a", "--id", "b", success=False))
 
+    def _pack_rapidrec(self, blocks, generate, score_rows, text_ids=None, near=32):
+        """Build exact RAPIDREC v1 bytes matching Rust group::record_bytes."""
+        import math
+        count = blocks * (1 + generate)
+        self.assertEqual(len(score_rows), count)
+        if text_ids is None:
+            text_ids = [1 if (i % (1 + generate) == generate and i + 1 < count) else None for i in range(count)]
+
+        def fold64(scores):
+            h = 0x9E3779B97F4A7C15
+            for v in scores:
+                bits = struct.unpack("<I", struct.pack("<f", float(v)))[0]
+                x = ((h ^ bits) * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
+                h = ((x << 23) | (x >> (64 - 23))) & 0xFFFFFFFFFFFFFFFF
+            return h
+
+        picks, marks, lses, losses, tops = [], [], [], [], []
+        for scores, tid in zip(score_rows, text_ids, strict=True):
+            f32s = [struct.unpack("<f", struct.pack("<f", float(x)))[0] for x in scores]
+            finite = bool(f32s) and all(math.isfinite(x) for x in f32s)
+            best_idx = max(range(len(f32s)), key=lambda idx: f32s[idx]) if finite else 0
+            picks.append(best_idx)
+            marks.append(fold64(f32s))
+            if finite:
+                m = max(f32s)
+                row_lse = m + math.log(sum(math.exp(x - m) for x in f32s))
+                row_loss = (row_lse - f32s[tid]) if tid is not None else float("nan")
+            else:
+                row_lse = float("nan")
+                row_loss = float("nan")
+            lses.append(row_lse)
+            losses.append(row_loss)
+            ranked = sorted(enumerate(f32s), key=lambda kv: (-kv[1], kv[0]))[:near] if finite else [(0, float("nan"))]
+            padded = ranked + [(0xFFFFFFFF, float("nan"))] * (near - len(ranked))
+            tops.append(padded)
+
+        out = bytearray(b"RAPIDREC")
+        out += struct.pack("<5I", 1, blocks, generate, near, count)
+        out += struct.pack(f"<{count}i", *picks)
+        out += struct.pack(f"<{count}Q", *marks)
+        out += struct.pack(f"<{count}f", *lses)
+        out += struct.pack(f"<{count}f", *losses)
+        for row_top in tops:
+            for tok_id, sc in row_top:
+                out += struct.pack("<If", tok_id, sc)
+        return bytes(out)
+
+    def test_cross_build_record_comparison_and_report_against(self):
+        import math
+        blocks, generate, vocab = 3, 2, 96
+        count = blocks * (1 + generate)
+        base_rows = [
+            [8.0 if v == r + 4 else -0.04 * v + 0.02 * r for v in range(vocab)]
+            for r in range(count)
+        ]
+        raw_base = self._pack_rapidrec(blocks, generate, base_rows)
+        rec_base = results.read_record(raw_base)
+        self.assertEqual((rec_base["blocks"], rec_base["generate"], rec_base["count"]), (blocks, generate, count))
+
+        # 1. Corrupt RAPIDREC payloads are rejected cleanly.
+        with self.assertRaisesRegex(ValueError, "RAPIDREC"):
+            results.read_record(b"BADMAGIC" + raw_base[8:])
+        bad_ver = bytearray(raw_base)
+        struct.pack_into("<I", bad_ver, 8, 2)
+        with self.assertRaisesRegex(ValueError, "version"):
+            results.read_record(bad_ver)
+        with self.assertRaisesRegex(ValueError, "size mismatch"):
+            results.read_record(raw_base[:-1])
+        bad_loss = bytearray(raw_base)
+        struct.pack_into("<f", bad_loss, 28 + 16 * count, float("inf"))
+        with self.assertRaisesRegex(ValueError, "infinite loss"):
+            results.read_record(bad_loss)
+        bad_dup = bytearray(raw_base)
+        top_off = 28 + 20 * count
+        first_id = struct.unpack_from("<I", bad_dup, top_off)[0]
+        struct.pack_into("<I", bad_dup, top_off + 8, first_id)
+        with self.assertRaisesRegex(ValueError, "duplicate token id"):
+            results.read_record(bad_dup)
+        bad_sort = bytearray(raw_base)
+        struct.pack_into("<f", bad_sort, top_off + 4, -5.0)
+        struct.pack_into("<f", bad_sort, top_off + 12, 5.0)
+        with self.assertRaisesRegex(ValueError, "unsorted"):
+            results.read_record(bad_sort)
+
+        # Small vocabulary (< near) padding validation.
+        raw_small = self._pack_rapidrec(1, 0, [[2.0, 1.0, 0.0, -1.0]])
+        rec_small = results.read_record(raw_small)
+        self.assertEqual(len(rec_small["rows"][0]["top"]), 4)
+        bad_pad = bytearray(raw_small)
+        struct.pack_into("<If", bad_pad, 28 + 20 + 5 * 8, 7, 0.0)
+        with self.assertRaisesRegex(ValueError, "after padding"):
+            results.read_record(bad_pad)
+
+        # 2. Exact, same-tokens, unfed divergence, fed divergence, and Bregman KL lower-bound check.
+        same_rows = [list(r) for r in base_rows]
+        for v in range(25, vocab):
+            same_rows[1][v] -= 0.35
+            same_rows[5][v] += 0.25
+        raw_same = self._pack_rapidrec(blocks, generate, same_rows)
+
+        unfed_rows = [list(r) for r in base_rows]
+        unfed_rows[2][80] = 14.0  # check k == generate == 2 (not fed into decode step)
+        raw_unfed = self._pack_rapidrec(blocks, generate, unfed_rows)
+
+        fed_rows = [list(r) for r in base_rows]
+        fed_rows[4][85] = 16.0  # block 1, check k == 1 < generate (fed into decode step)
+        raw_fed = self._pack_rapidrec(blocks, generate, fed_rows)
+
+        def full_kl(p_sc, q_sc):
+            mp, mq = max(p_sc), max(q_sc)
+            zp = mp + math.log(sum(math.exp(x - mp) for x in p_sc))
+            zq = mq + math.log(sum(math.exp(x - mq) for x in q_sc))
+            return sum(math.exp(sp - zp) * ((sp - zp) - (sq - zq)) for sp, sq in zip(p_sc, q_sc, strict=True))
+
+        for cand_rows, raw_cand in ((same_rows, raw_same), (unfed_rows, raw_unfed), (fed_rows, raw_fed)):
+            rec_cand = results.read_record(raw_cand)
+            for i in range(count):
+                bound = results.record_row_divergence(
+                    rec_base["rows"][i], rec_base["near"], rec_cand["rows"][i], rec_cand["near"]
+                )
+                truth = full_kl(base_rows[i], cand_rows[i])
+                self.assertGreaterEqual(bound, 0.0)
+                self.assertLessEqual(bound, truth + 1e-5)
+
+        # 3. Direct .record CLI comparisons (`tools/rapid compare`).
+        f_base = self.temp / "build-a.record"
+        f_same = self.temp / "build-same.record"
+        f_unfed = self.temp / "build-unfed.record"
+        f_fed = self.temp / "build-fed.record"
+        f_base.write_bytes(raw_base)
+        f_same.write_bytes(raw_same)
+        f_unfed.write_bytes(raw_unfed)
+        f_fed.write_bytes(raw_fed)
+
+        out_exact = run("compare", f_base, f_base)
+        self.assertIn("REPLAY EXACT", out_exact)
+        self.assertIn("Records are bit-exact", out_exact)
+        j_exact = json.loads(run("compare", f_base, f_base, "--json"))
+        self.assertTrue(j_exact["ok"] and j_exact["exact"])
+        self.assertEqual(j_exact["rounds"][0]["status"], "ok")
+
+        proc_same = subprocess.run([sys.executable, TOOLS / "rapid", "compare", str(f_base), str(f_same)],
+                                   text=True, capture_output=True)
+        self.assertEqual(proc_same.returncode, 1)
+        self.assertIn("REPLAY SAME TOKENS", proc_same.stdout)
+        self.assertIn("Perplexity ratio", proc_same.stdout)
+        self.assertIn("Both controls fed identical tokens", proc_same.stdout)
+
+        proc_unfed = subprocess.run([sys.executable, TOOLS / "rapid", "compare", str(f_base), str(f_unfed), "--json"],
+                                    text=True, capture_output=True)
+        self.assertEqual(proc_unfed.returncode, 1)
+        j_unfed = json.loads(proc_unfed.stdout)
+        self.assertEqual((j_unfed["rounds"][0]["status"], j_unfed["rounds"][0]["wrong"], j_unfed["rounds"][0]["fed_wrong"]),
+                         ("wrong-tokens", 1, 0))
+
+        proc_fed = subprocess.run([sys.executable, TOOLS / "rapid", "compare", str(f_base), str(f_fed)],
+                                  text=True, capture_output=True)
+        self.assertEqual(proc_fed.returncode, 1)
+        self.assertIn("REPLAY DIVERGED", proc_fed.stdout)
+        self.assertIn("Generated token trajectory diverged", proc_fed.stdout)
+        self.assertIn("Drift by depth", proc_fed.stdout)
+
+        # 4. Full session folder comparisons & `report --against` with cryptographic digest cross-checks.
+        bundle = self.temp / "rec-bundle"
+        run("plan", "prefill", "--model", "gemma4", "--replay", "12288", "--generate", "2", "--count", "1", "--out", bundle)
+        arms = [
+            ("control", "ok", [(0, 3)], None),
+            ("vector-first", "ok", [(0, 3)], None),
+            ("control", "ok", [(0, 2)], None),
+        ]
+
+        def make_session_dir(name, raw_rec, *, input_fill="a", control_digest=None):
+            sdir = self.temp / name
+            (sdir / "out").mkdir(parents=True)
+            shutil.copytree(bundle, sdir / "bundle")
+            log_text = self.replay_log(bundle, arms, generate=2, window=0, expect=False)
+            if input_fill != "a":
+                log_text = log_text.replace("RAPID\tinput\t12288\t" + "a" * 96,
+                                            "RAPID\tinput\t12288\t" + input_fill * 96, 1)
+            rec_digest = control_digest or results.read_record(raw_rec)["digest"]
+            old_ctrl_digest = hashlib.sha384(f"{[(0, 3)]}:{True}".encode()).hexdigest()
+            log_text = log_text.replace(old_ctrl_digest, rec_digest)
+            (sdir / "out/runner.log").write_text(log_text)
+            (sdir / "out/replay-001.record").write_bytes(raw_rec)
+            return sdir
+
+        sess_a = make_session_dir("sess-build-a", raw_base)
+        sess_b_exact = make_session_dir("sess-build-b-exact", raw_base)
+        sess_b_drift = make_session_dir("sess-build-b-drift", raw_same)
+        sess_other_input = make_session_dir("sess-other-stream", raw_base, input_fill="b")
+        sess_tampered = make_session_dir("sess-tampered", raw_same, control_digest=rec_base["digest"])
+
+        cmp_sess = run("compare", sess_a, sess_b_exact)
+        self.assertIn("Verified matching token stream", cmp_sess)
+        self.assertIn("EXACT at all 9 checked positions", cmp_sess)
+
+        rep_exact = run("report", sess_b_exact, "--against", sess_a)
+        self.assertIn("Against reference (replay-001.record", rep_exact)
+        self.assertIn("EXACT at all 9 checked positions", rep_exact)
+        rep_json = json.loads(run("report", sess_b_exact, "--against", sess_a, "--json"))
+        self.assertTrue(rep_json["ok"])
+        self.assertEqual(rep_json["against"][0]["status"], "ok")
+
+        proc_rep_drift = subprocess.run(
+            [sys.executable, TOOLS / "rapid", "report", str(sess_b_drift), "--against", str(sess_a)],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(proc_rep_drift.returncode, 1)
+        self.assertIn("SAME TOKENS, scores not bit-equal", proc_rep_drift.stdout)
+        self.assertIn("Control differed from reference record in round 1 (REPLAY SAME TOKENS). Exit 1.", proc_rep_drift.stdout)
+
+        # Different input token streams and tampered .record files are refused (exit 2).
+        self.assertIn("different token streams", run("compare", sess_a, sess_other_input, success=False))
+        self.assertIn("digest does not match", run("compare", sess_a, sess_tampered, success=False))
+
 
 if __name__ == "__main__":
     unittest.main()

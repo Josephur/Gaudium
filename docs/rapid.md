@@ -86,6 +86,7 @@ tools/rapid run prefill --model nano --replay 40960 --minutes 15
 - `--replay TOKENS|max` fills `TOKENS` positions (a multiple of 4,096) in 4,096-token blocks: reads most of each block wide from a long text, then generates the last `--generate N` tokens (default 32, max 512; >= 1 for `decode`) one step at a time, checking token + full score digest at `1 + N` positions per block (33 by default; `--generate 0` checks only 1 position per block with zero generated tokens, so it checks almost nothing).
 - On quick-mode models (`nano`, `flash`, `qwen3`, `qwen3.6`, `qwen3.8`, `qwen4`), `--count` defaults to 6 and candidates replay only windows around the ladder depths (`--full` checks every block, default `--count 2`). Other models always fill the whole context per candidate.
 - `--replay` does **not** accept `--rows`, `--prefix`, `--samples`, `--baseline`, or timed-screen JSON keys (`tile`, `pipeline`, `chain`, `time`). Use `tools/rapid init prefill --model MODEL --replay > list.json` for a list that works in both a replay and a timed screen.
+- Every replay round saves the control's full-context check capture to `replay-NNN.record` (`RAPIDREC` v1: greedy token, 64-bit score digest, log-sum-exp, text-continuation loss, and top-32 logits per checked row). Compare two control records offline across engine builds or sessions with `tools/rapid compare <REF_SESSION_OR_RECORD> <NEW_SESSION_OR_RECORD> [--round N] [--json]` or `tools/rapid report <SESSION> --against <REF_SESSION_OR_RECORD>` (exits `0` when bit-exact and `1` with token-agreement, KL lower-bound, and perplexity-ratio closeness figures when not).
 
 ### Read and report the result correctly
 
@@ -209,7 +210,8 @@ Keep generated `build` records intact. Sources are single `.c` or `.s` files und
 | `order` / `kernels` / `kernel` / `changes` | Build checked custom-scheduler or TPC-kernel variant manifests. |
 | `next` / `status` / `finish` | Add batches to an open session, inspect progress (`--until-ready`), or drain after queued rounds. |
 | `attach` / `collect` / `cancel` | Reconnect to a detached run, fetch an unfollowed finished run, or withdraw/stop a session. |
-| `report` | Print ranked report from a session ID or directory (`--json` for machine output). |
+| `report` | Print ranked report from a session ID or directory (`--against` to compare replay control records across builds; `--json` for machine output). |
+| `compare` | Compare saved `replay-NNN.record` control captures across two engine builds or sessions (`--round N`, `--json`). |
 | `live` | Open-ended real-time session (all models; 1..8 cards on `nano`/`flash`, 1 card on other Direct families): `start`, `check` (off-card `-S` audit), `workload`, `try`, `control`, `status`, `stop`, `export-kernels`, `promote` (1 JSON line in/out). |
 | `build` | Compile a runner (`--target rapid-stage\|rapid-family`, `--build auto\|native\|cargo`, `--sdk`). |
 
