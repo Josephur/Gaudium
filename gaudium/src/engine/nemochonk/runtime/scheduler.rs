@@ -1055,6 +1055,19 @@ impl ActiveLane {
         draft_width_limit(remaining, self.committed_pos, max_ctx, pinned).min(self.job.params.draft_tokens.most())
     }
 
+    pub(super) fn pending_verify_width(&self, cfg: &SchedulerConfig) -> usize {
+        if !self.spec_enabled() || cfg.builtin_mtp_depth == 0 {
+            return 0;
+        }
+        self.pending_drafts
+            .as_ref()
+            .map_or(0, |drafts| drafts.len().min(self.draft_capacity(cfg.max_ctx)))
+    }
+
+    pub(super) fn has_pending_verify_drafts(&self, cfg: &SchedulerConfig) -> bool {
+        self.pending_verify_width(cfg) > 0
+    }
+
     fn eos_tokens(&self, default_eos: Option<i32>) -> Vec<i32> {
         if !self.job.params.stop_on_eos {
             return Vec::new();
@@ -2625,7 +2638,10 @@ pub(crate) fn serve_lane_feed_with_vision(
             // How long the first held step still waits, as the last choice below saw it.
             let mut wake = None;
             while pending_vision_job.is_none() {
-                let now_us = if entry_pace.is_some() && groups.is_none() { pace_now() } else { 0 };
+                // Wave packing still paces individual lanes when spread is off.
+                // TODO(proof #1217): a cohort waits only when spread is enabled.
+                let decode_pace = entry_pace.as_ref().filter(|_| groups.is_none() || cfg.spread_lanes);
+                let now_us = if decode_pace.is_some() { pace_now() } else { 0 };
                 let pick_decode = || {
                     #[cfg(test)]
                     if cfg.synchronize_first_decode && stats.total_decode_steps == 0
@@ -2634,14 +2650,15 @@ pub(crate) fn serve_lane_feed_with_vision(
                         return (None, None);
                     }
                     if let Some(g) = &groups {
-                        return (g.next(next_decode_rr), None);
+                        return g.next_paced(next_decode_rr, decode_pace, now_us);
                     }
                     let ready = (0..cfg.max_lanes).filter_map(|off| {
                         let idx = (next_decode_rr + off) % cfg.max_lanes;
                         let lane = lanes[idx].as_ref()?;
-                        lane.ready_for_decode_inject().then_some((idx, lane.pending_drafts.is_some()))
+                        lane.ready_for_decode_inject()
+                            .then_some((idx, lane.has_pending_verify_drafts(&cfg)))
                     });
-                    waves::next_step(ready, entry_pace.as_ref(), now_us)
+                    waves::next_step(ready, decode_pace, now_us)
                 };
                 let short_prompt_cap = (cfg.tile_rows as usize / 4).max(64);
                 let pick_tile = || -> Option<usize> {
@@ -2716,25 +2733,30 @@ pub(crate) fn serve_lane_feed_with_vision(
                         packed_cap
                     } else {
                         let eligible = lanes.iter().enumerate().filter(|(idx, lane)| lane.as_ref().is_some_and(|a|
-                            a.ready_for_decode_inject() && (a.pending_drafts.is_none()
-                                || entry_pace.as_ref().and_then(|p| p.wait_us(*idx, now_us)).is_none())
+                            a.ready_for_decode_inject() && (!a.has_pending_verify_drafts(&cfg)
+                                || decode_pace.and_then(|p| p.wait_us(*idx, now_us)).is_none())
                         )).count();
                         waves::wave_cap(ready.len() + eligible, step_limit - occupied, packed_cap)
                     };
                     let next = lanes[idx].as_ref().unwrap();
-                    let width = next.pending_drafts.as_ref().map_or_else(
-                        || if !next.spec_enabled() { 0 } else if cfg.builtin_mtp_depth > 0 {
-                            cfg.builtin_mtp_depth.max(cfg.prompt_lookup_max).min(next.draft_capacity(cfg.max_ctx))
-                        } else { drafter.kind().max_draft_k().min(next.job.params.draft_tokens.most()) },
-                        Vec::len,
-                    );
+                    let width = if next.pending_drafts.is_some() {
+                        next.pending_verify_width(&cfg)
+                    } else if !next.spec_enabled() {
+                        0
+                    } else if cfg.builtin_mtp_depth > 0 {
+                        cfg.builtin_mtp_depth.max(cfg.prompt_lookup_max).min(next.draft_capacity(cfg.max_ctx))
+                    } else {
+                        drafter.kind().max_draft_k().min(next.job.params.draft_tokens.most())
+                    };
                     ready.len() >= cap || ready.rows().saturating_add(1).saturating_add(width) > row_limit
                 } else {
                     ready.len() == packed_cap
                 };
                 // Flush before any tile. A group enters as one physical step for lane pacing.
                 if decode_cand.is_none() || flush {
+                    let mut flushed_step = false;
                     if let Some(step) = ready.take_step() {
+                        flushed_step = true;
                         if wave_pack { decode_waves_in_flight.enter(&step, &mut stats); }
                         if interleave { turns.step(); }
                         if let Err(e) = broadcast_all(step, &stage_txs) {
@@ -2751,7 +2773,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             break 'main;
                         }
                     }
-                    if decode_cand.is_some() {
+                    if decode_cand.is_some() || (flushed_step && wake.is_some()) {
                         continue;
                     }
                 }
@@ -2912,13 +2934,18 @@ pub(crate) fn serve_lane_feed_with_vision(
                     let available = active.draft_capacity(cfg.max_ctx);
                     active.lookup_step = false;
                     let drafts = if !active.spec_enabled() || !has_drafter || available == 0 {
+                        active.pending_drafts = None;
                         active.draft_started_at = None;
                         Vec::new()
-                    } else if let Some(d) = active.pending_drafts.take() {
-                        if packed {
-                            drafted_entry = Some(lane_idx);
-                        } else if let Some(p) = entry_pace.as_mut() {
-                            p.entered(lane_idx, pace_now());
+                    } else if let Some(mut d) = active.pending_drafts.take() {
+                        d.truncate(available);
+                        if !d.is_empty() {
+                            let rep = active.grouped.first().unwrap_or(lane_idx);
+                            if packed {
+                                drafted_entry.get_or_insert(rep);
+                            } else if let Some(p) = entry_pace.as_mut() {
+                                p.entered(rep, pace_now());
+                            }
                         }
                         d
                     } else if let Some(tokens) = lookup_min.and_then(|min| {
@@ -7940,6 +7967,187 @@ mod tests {
             cluster_b.close_all().unwrap();
             cluster_u.close_all().unwrap();
         }
+    }
+
+    fn pacing_lane(id: u64, drafts: Option<Vec<i32>>, max_new: u64) -> Option<ActiveLane> {
+        let prompt = vec![10, 11, 12, 13];
+        Some(ActiveLane {
+            job: LaneJob {
+                id,
+                prompt: prompt.clone(),
+                params: GenParams {
+                    spec_k: Some(3),
+                    max_new,
+                    stop_on_eos: true,
+                    cache_prompt: false,
+                    ..Default::default()
+                },
+                images: None,
+                audio: None,
+                cancel: Arc::default(),
+                out: Box::new(|_| {}),
+            },
+            exclusive: false,
+            host_report: Default::default(),
+            started_at: Instant::now(),
+            first_token_at: Some(Instant::now()),
+            prompt_injected: prompt.len(),
+            prompt_committed: prompt.len(),
+            reused_tokens: 0,
+            prefix_lcp: 0,
+            in_flight: 0,
+            draft_in_flight: false,
+            draft_started_at: None,
+            unread: None,
+            grouped: waves::LaneSet::default(),
+            pending_drafts: drafts,
+            committed_pos: prompt.len() as u64,
+            committed_tokens: prompt.clone(),
+            last_token: Some(14),
+            history: prompt.clone(),
+            mtp_primed_until: 3,
+            lookup: SuffixLookup::new(&prompt),
+            lookup_step: false,
+            steps: LaneSteps::default(),
+            emitted_tokens: vec![14],
+            picker: None,
+            forks: Vec::new(),
+            lane_error: None,
+            had_rollback: false,
+            launches: 1,
+            drafted_total: 0,
+            accepted_total: 0,
+            cancelling: false,
+            finished: false,
+            end_told: None,
+            hit_eos: false,
+            pending_rollback: None,
+            saved_prompt_checkpoint: None,
+            saved_pre_end_pos: None,
+            saved_boundary: None,
+            suppress_pre_end_split: false,
+            image_digests: Vec::new(),
+            image_start_positions: Vec::new(),
+            vision_report: None,
+        })
+    }
+
+    #[test]
+    fn cohort_pacing_respects_spread_with_wave_packing_and_interleave() {
+        use crate::engine::multi_card::lane_spread::{EntryPace, LaneSpread};
+        let lanes: Vec<_> = (0..72)
+            .map(|i| {
+                // The representative of the high group only has an anchor. Its
+                // peers still have drafts, so the group as a whole must verify.
+                pacing_lane(i, Some(if i == 68 { vec![] } else { vec![20, 21, 22] }), 64)
+            })
+            .collect();
+        let mut pace = EntryPace::default();
+        pace.note_step(12_000.0);
+        pace.note_draft(6_000.0);
+        pace.entered(0, 100_000);
+        for (stages, setting, enabled) in [
+            (4, Some("0"), false),
+            (4, None, false),
+            (1, None, false),
+            (4, Some("1"), true),
+        ] {
+            let spread = LaneSpread::parse(setting).unwrap();
+            assert_eq!(spread.is_on(), enabled);
+            let mut cfg = SchedulerConfig::for_cluster(lanes.len(), 4096, 1024, stages)
+                .with_builtin_mtp(3, 0)
+                .with_lane_spread(spread.is_on());
+            cfg.packed_step = true;
+            cfg.wave_pack = true;
+            cfg.prefill_interleave = stages == 1;
+            let mut groups = waves::Cohorts::decoding(&lanes, &cfg, stages, 4).unwrap();
+            // A clock can exist for ungrouped waves even with spread off.
+            if !enabled {
+                assert_eq!(groups.next_paced(68, Some(&pace), 105_000), (Some(68), None));
+                continue;
+            }
+            // Starting above bit 63 must wrap to the only unheld group.
+            assert_eq!(groups.next_paced(68, Some(&pace), 105_000), (Some(0), None));
+            for lane in 0..4 {
+                groups.take(lane);
+            }
+            assert_eq!(groups.next_paced(68, Some(&pace), 105_000), (None, Some(10_000)));
+            assert_eq!(groups.next_paced(68, Some(&pace), 115_000), (Some(68), None));
+        }
+    }
+
+    #[test]
+    fn empty_draft_anchor_only_cohort_is_not_paced_by_entry_pace() {
+        let mut cfg = SchedulerConfig::for_cluster(8, 4096, 1024, 4)
+            .with_builtin_mtp(3, 0)
+            .with_lane_spread(true);
+        cfg.packed_step = true;
+        cfg.wave_pack = true;
+        cfg.batched_draft = true;
+
+        let mut pace = crate::engine::multi_card::lane_spread::EntryPace::default();
+        pace.note_step(1e12);
+        pace.note_draft(1e12);
+        assert_eq!(pace.gap_us(), crate::engine::multi_card::lane_spread::MAX_GAP_US);
+        pace.entered(0, 100_000);
+
+        // 1. Exact #1453 fixture: four-stage, eight-lane load with the preceding cohort (0, 1)
+        //    finished and every remaining ready lane carrying an empty draft reply Some(Vec::new()).
+        let mut remaining_empty = vec![None, None];
+        for id in 2..8 {
+            remaining_empty.push(pacing_lane(id, Some(Vec::new()), 64));
+        }
+        let mut all_empty =
+            waves::Cohorts::decoding(&remaining_empty, &cfg, 4, 4).expect("6 remaining lanes group");
+        assert_eq!(all_empty.next_paced(2, Some(&pace), 105_000), (Some(2), None));
+        all_empty.take(2);
+        assert_eq!(all_empty.next_paced(2, Some(&pace), 105_000), (Some(3), None));
+
+        // Preserve no-reply (None) vs empty-reply (Some(Vec::new())) for draft issuing:
+        // lanes without a reply (None) issue drafts first instead of joining an anchor-only peer.
+        let mixed_issue = vec![
+            None,
+            None,
+            pacing_lane(2, None, 64),
+            pacing_lane(3, Some(Vec::new()), 64),
+            pacing_lane(4, Some(Vec::new()), 64),
+            pacing_lane(5, Some(Vec::new()), 64),
+            pacing_lane(6, Some(Vec::new()), 64),
+            pacing_lane(7, Some(Vec::new()), 64),
+        ];
+        let mut issue_first = waves::Cohorts::decoding(&mixed_issue, &cfg, 4, 4).unwrap();
+        assert_eq!(issue_first.next_paced(2, Some(&pace), 105_000), (Some(2), None));
+        issue_first.take(2);
+        // Only lane 2 (no reply yet) was admitted from pair (2, 3); lane 3 (empty reply) waits for verify.
+        assert_eq!(issue_first.next_paced(2, Some(&pace), 105_000), (Some(4), None));
+
+        // 2. Mixed cohorts: anchor-only pair (2, 3) and zero-capacity pair (4, 5) enter immediately,
+        //    while nonempty verify pair (6, 7) remains paced after cohort 0's recent entry.
+        let lanes = vec![
+            pacing_lane(0, Some(vec![20, 21, 22]), 64),
+            pacing_lane(1, Some(vec![20, 21, 22]), 64),
+            pacing_lane(2, Some(Vec::new()), 64),
+            pacing_lane(3, Some(Vec::new()), 64),
+            // max_new == 1 with 1 emitted token already -> would be finished; max_new == 2 with 1 emitted
+            // token leaves draft_capacity == 0, so zero draft tokens actually enter the verify.
+            pacing_lane(4, Some(vec![20, 21, 22]), 2),
+            pacing_lane(5, Some(vec![20, 21, 22]), 2),
+            pacing_lane(6, Some(vec![20, 21, 22]), 64),
+            pacing_lane(7, Some(vec![20, 21, 22]), 64),
+        ];
+        let mut groups = waves::Cohorts::decoding(&lanes, &cfg, 4, 4).expect("8 lanes form 4 pairs");
+        assert_eq!(groups.next_paced(2, Some(&pace), 105_000), (Some(2), None));
+        groups.take(2);
+        assert_eq!(groups.next_paced(2, Some(&pace), 105_000), (Some(3), None));
+        groups.take(3);
+        assert_eq!(groups.next_paced(4, Some(&pace), 105_000), (Some(4), None));
+        groups.take(4);
+        assert_eq!(groups.next_paced(4, Some(&pace), 105_000), (Some(5), None));
+        groups.take(5);
+        assert_eq!(groups.next_paced(6, Some(&pace), 105_000), (Some(0), None));
+        groups.take(0);
+        groups.take(1);
+        assert_eq!(groups.next_paced(6, Some(&pace), 105_000), (None, Some(95_000)));
     }
 
     mod mtp_prefix;
