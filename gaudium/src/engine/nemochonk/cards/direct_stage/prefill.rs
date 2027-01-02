@@ -171,7 +171,7 @@ fn masked_prefill_two_lanes_keep_room_for_decode() {
 #[test]
 fn partial_steps_leave_room_for_the_first_request() {
     // Free after the two prompt widths, followed by T=3 and T=2 at 32K.
-    let free = 6_521 - 458 - 401;
+    let free = 6_125 - 458 - 401;
     let reserve = masked_reserve();
     assert!(free >= reserve);
     assert!(reserve >= MIN_FREE_CMD_PAGES_FOR_COMPILE + 1_024);
@@ -1914,7 +1914,7 @@ impl DirectStageBackend {
 
 // Use at most one extra warm expert program for common irregular
 // suffixes. The full width is still resident if the smaller one did not fit.
-const FILE_TAIL_ROWS: u32 = 64;
+const FILE_TAIL_ROWS: u32 = 128;
 
 fn tail_width(rows: u32, capacity: u32, resident: u32) -> u32 {
     let canonical = masked_width(rows, capacity);

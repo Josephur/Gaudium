@@ -149,7 +149,9 @@ impl DirectStageBackend {
             let live = guard
                 .as_mut()
                 .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
-            if live.session.free_command_pages() < prefill_room::decode_floor(pinned, short, compiled_count) {
+            let floor = prefill_room::decode_floor(pinned, short, compiled_count);
+            let required = if partial { floor.max(masked_reserve()) } else { floor };
+            if live.session.free_command_pages() < required {
                 break 'outer;
             }
             let prog = match compile_unified_stage_writing(

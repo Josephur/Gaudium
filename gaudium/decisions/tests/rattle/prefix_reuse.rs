@@ -110,7 +110,7 @@ fn where_a_prompt_goes_on_is_the_same() {
 
 #[test]
 fn physical_width_matches_rattle() {
-    let edges = [0, 1, 16, 17, 45, 64, 129, 1023, 1024, 1025, u64::MAX - 1, u64::MAX];
+    let edges = [0, 1, 16, 17, 45, 64, 127, 128, 129, 1023, 1024, 1025, u64::MAX - 1, u64::MAX];
     for real in edges {
         for cap in edges {
             for canon in edges {

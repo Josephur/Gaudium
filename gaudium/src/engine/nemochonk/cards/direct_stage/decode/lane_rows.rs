@@ -2,6 +2,23 @@
 
 use super::*;
 
+// A masked file-expert prompt can end at any of sixteen short widths.
+// Caching each one separately displaces even the aligned prompt programs.
+// TODO(proof #1217): with resident prompt widths, short reads add no decode cache entries.
+fn cache_short_read(rows: u32, resident_tail: u32) -> bool {
+    resident_tail == 0 && rows <= GDP_CHUNK_TOKENS
+}
+
+#[test]
+fn short_prompt_widths_leave_the_resident_experts_in_place() {
+    for rows in 1..=GDP_CHUNK_TOKENS {
+        assert!(cache_short_read(rows, 0));
+        assert!(!cache_short_read(rows, 128));
+        assert!(!cache_short_read(rows, 1024));
+    }
+    assert!(!cache_short_read(GDP_CHUNK_TOKENS + 1, 0));
+}
+
 // TODO(proof #1217): cover each prompt row once using only admitted widths and aligned wide starts.
 pub(in crate::engine::nemochonk::cards) fn packed_prompt_segments(start: u64, rows: u32, limit: u32) -> Result<Vec<(u64, u32, bool)>, String> {
     let cap = 1u32 << limit.clamp(32, 4096).ilog2();
@@ -111,7 +128,7 @@ impl DirectStageBackend {
                 rows <= UNIFIED_WRITING_MAX_ROWS && (!snapshot_for_rollback || conv_side_ok)
             }
             ExpertClass::Reading => {
-                rows <= GDP_CHUNK_TOKENS
+                cache_short_read(rows, self.prefill_options.resident_tail)
                     && (if self.prefill_buckets || self.checked_tiles() {
                         !snapshot_for_rollback || conv_side_ok
                     } else {
