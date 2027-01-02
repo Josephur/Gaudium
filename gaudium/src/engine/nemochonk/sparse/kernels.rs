@@ -195,7 +195,7 @@ pub(super) const DSA_IDX_PACK0: Kernel = Kernel {
 
 pub(super) const DSA_IDX_PACK1: Kernel = Kernel {
     file: "dsa_idx_pack1_gaudi2.o",
-    pin: pin("7e22a1852d867a39044590571dd9d242b3090887628e9915ad34426f3be241c3f7c2fc750fb24701144afc3c268cdfc8"),
+    pin: pin("923802a190bb52e7c7783ea62634669c12bf1afa96f2b6fd965d79b66d2babc1254b0ff4a3f317b7f76dc338498dfb16"),
     operands: &[
         Input(I32),
         Input(I32),
@@ -208,7 +208,7 @@ pub(super) const DSA_IDX_PACK1: Kernel = Kernel {
 
 pub(super) const DSA_IDX_PACK2: Kernel = Kernel {
     file: "dsa_idx_pack2_gaudi2.o",
-    pin: pin("8c0d050f3d01588f61d196c157c19ed18a42e54456c0958487d24f53f1c696fe3c6a1fd4b1e5cd664f9842201b3d0278"),
+    pin: pin("222e163e86afdaaa3dec52862dc34524b5bd1b8d13d0fdcd0520efe0951cfe26047780ffd3bc37f86a0e42d8ab13db9a"),
     operands: &[Input(I32), Input(I32), Input(I32), Output(I32)],
     validate: validate_idx_pack2,
 };
