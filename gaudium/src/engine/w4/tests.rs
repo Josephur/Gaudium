@@ -1,6 +1,7 @@
 //! Tests of the 4-bit formats and of their packers.
 
 use super::live::v2_row_base_exp;
+use crate::decisions::V2_W2_PAIR_MIN_ROWS;
 use super::*;
 use crate::gguf::{dequant::decode_blocks, types::GgmlType};
 
@@ -1084,4 +1085,210 @@ fn v2_low_scales_zero_through_six_reconstruct_bit_exact_both_orders() {
             "{order:?} scale 255 must be refused"
         );
     }
+}
+
+/// One dot of `v2_comb_2row_gaudi2.c`: 64 products and the sum of its six shuffles.
+fn kernel_dot(act: &[f32], w: &[f32]) -> f32 {
+    let mut v: Vec<f32> = act.iter().zip(w).map(|(a, w)| a * w).collect();
+    for bit in [8usize, 4, 2, 1, 16, 32] {
+        v = (0..64).map(|i| v[i] + v[i ^ bit]).collect();
+    }
+    v[0]
+}
+
+/// What the kernel leaves in the 128 outputs, reading the tables as it does.
+fn kernel_corrections(meta: &[i32], w: &[f32], act: &[f32], y: &mut [f32; 128]) {
+    let window = |p: usize| (4 * meta[4 * p + 1] + meta[4 * p + 2]) as usize * 64;
+    let (mut p, mut end) = (0, meta.len() / 4);
+    if meta[0] < 0 {
+        let a = act[window(0) + !meta[0] as usize];
+        for (y, &w) in y.iter_mut().zip(&w[..128]) {
+            if w != 0.0 {
+                *y += a * w + 0.0;
+            }
+        }
+        (p, end) = (2, meta[3] as usize);
+    }
+    for p in p..end {
+        y[meta[4 * p] as usize] += kernel_dot(&act[window(p)..window(p) + 64], &w[64 * p..64 * p + 64]);
+    }
+}
+
+fn correction(local_n: i32, window: i32, weights: &[(usize, f32)]) -> V2W2OvfEntry {
+    let mut w64 = [0.0; 64];
+    for &(lane, w) in weights {
+        w64[lane] = w;
+    }
+    V2W2OvfEntry { local_n, ti: window / 4, q: window % 4, w64 }
+}
+
+#[test]
+fn grouped_w2_corrections_keep_every_bit_and_the_planned_records() {
+    let mut seed = 0x1667u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as usize
+    };
+    let mut pairs = 0;
+    for case in 0..400 {
+        let windows = 8;
+        let mut entries = Vec::new();
+        let hot = (next() % windows, next() % 64);
+        for n in 0..128 {
+            for _ in 0..next() % 4 {
+                let weight = |x: usize| (1 + x % 6) as f32 * 2f32.powi(-9 - (x / 7 % 12) as i32) * if x & 64 == 0 { 1.0 } else { -1.0 };
+                let (window, lane) = if next() % 4 > 0 { hot } else { (next() % windows, next() % 64) };
+                let mut at = vec![(lane, weight(next()))];
+                if next() % 5 == 0 {
+                    at.push((next() % 64, weight(next())));
+                }
+                entries.push(correction(n, window as i32, &at));
+            }
+        }
+        if case % 4 == 0 {
+            entries.truncate(next() % 40);
+        }
+        let (mut meta, mut w, mut raw_meta, mut raw_w) = (vec![], vec![], vec![], vec![]);
+        let rows = append_w2_corrections(&entries, windows as u32 / 4, entries.len() as u32, &mut meta, &mut w);
+        let idx = [0, entries.len() as i32];
+        check_w2_corrections(&idx, &meta, &w, windows as u32 / 4).unwrap();
+        // One tile less, and some entry reads outside the row.
+        let far = entries.iter().any(|e| e.ti == 1);
+        assert_eq!(check_w2_corrections(&idx, &meta, &w, 1).is_err(), far);
+        for e in &entries {
+            raw_meta.extend_from_slice(&[e.local_n, e.ti, e.q, 0]);
+            raw_w.extend_from_slice(&e.w64);
+        }
+        assert_eq!((meta.len(), w.len()), (raw_meta.len(), raw_w.len()));
+        if rows == 0 {
+            assert_eq!((&meta, &w), (&raw_meta, &raw_w));
+        } else {
+            pairs += 1;
+            assert!(rows >= 16 && (-64..0).contains(&meta[0]));
+            assert_eq!(meta[3] as usize, 2 + entries.len() - rows);
+            assert_eq!(w[..128].iter().filter(|w| **w != 0.0).count(), rows);
+            // What nobody reads is zero.
+            assert!(meta[4 * meta[3] as usize..].iter().all(|&m| m == 0));
+            assert!(w[64 * meta[3] as usize..].iter().all(|w| w.to_bits() == 0));
+        }
+        if entries.is_empty() {
+            continue;
+        }
+        for zero in [false, true] {
+            // Activations are squares: zeros and positive numbers.
+            let act: Vec<f32> = (0..windows * 64)
+                .map(|j| if next() % 3 == 0 || (zero && j == hot.0 * 64 + hot.1) { 0.0 } else { (1 + next() % 255) as f32 * 2f32.powi(-7) })
+                .collect();
+            let start: [f32; 128] = std::array::from_fn(|n| if n % 5 == 0 { -0.0 } else { (next() as f32 - 8e6) * 2f32.powi(-24) });
+            let (mut a, mut b) = (start, start);
+            kernel_corrections(&raw_meta, &raw_w, &act, &mut a);
+            kernel_corrections(&meta, &w, &act, &mut b);
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "case {case}");
+        }
+    }
+    assert!(pairs > 200, "{pairs}");
+}
+
+#[test]
+fn w2_corrections_are_grouped_only_where_every_rule_holds() {
+    let rows = |entries: &[V2W2OvfEntry]| {
+        let (mut meta, mut w) = (vec![], vec![]);
+        let n = append_w2_corrections(entries, 3, entries.len() as u32, &mut meta, &mut w);
+        assert_eq!(meta.len(), 4 * entries.len());
+        (n, meta)
+    };
+    let plain = |n: i32| (0..n).map(|i| correction(i, 9, &[(3, -0.5)])).collect::<Vec<_>>();
+    assert_eq!(rows(&plain(V2_W2_PAIR_MIN_ROWS as i32 - 1)).0, 0);
+    let (n, meta) = rows(&plain(16));
+    assert_eq!((n, &meta[..8]), (16, &[!3, 2, 1, 2, !3, 2, 1, 0][..]));
+
+    // A later entry of an output stays behind the pair, also when it reads the same activation.
+    let mut twice = plain(16);
+    twice.insert(1, correction(0, 9, &[(3, 2.0)]));
+    let (n, meta) = rows(&twice);
+    assert_eq!((n, meta[3], &meta[8..12]), (16, 3, &[0, 2, 1, 0][..]));
+
+    // An output whose first entry is another one keeps both, in order.
+    let mut later = plain(17);
+    later.insert(5, correction(5, 2, &[(3, 1.0)]));
+    let (n, meta) = rows(&later);
+    assert_eq!((n, meta[3], meta[8..16].to_vec()), (16, 4, vec![5, 0, 2, 0, 5, 2, 1, 0]));
+
+    // Each of these entries is no single normal weight, so 16 outputs become 15.
+    for bad in [&[(3, -0.5), (4, 1.0)][..], &[(3, -0.5), (4, -0.0)], &[(3, f32::MIN_POSITIVE / 2.0)], &[(3, f32::NAN)], &[(3, f32::INFINITY)], &[]] {
+        let mut e = plain(16);
+        e[7] = correction(7, 9, bad);
+        assert_eq!(rows(&e).0, 0, "{bad:?}");
+    }
+    for (local_n, q) in [(-1, 1), (128, 1), (7, 4), (7, -1)] {
+        let mut e = plain(16);
+        (e[7].local_n, e[7].q) = (local_n, q);
+        assert_eq!(rows(&e).0, 0, "{local_n} {q}");
+    }
+    // Nano: 128 outputs of one window with several weights each, at most 13 of them with one.
+    let nano: Vec<_> = (0..128).map(|n| if n < 13 { correction(n, 9, &[(3, 1.0)]) } else { correction(n, 9, &[(3, 1.0), (5, 2.0)]) }).collect();
+    assert_eq!(rows(&nano).0, 0);
+}
+
+#[test]
+fn w2_correction_tables_the_kernel_cannot_read_are_refused() {
+    let entries: Vec<_> = (0..20).map(|n| correction(n, 9, &[(3, -0.5)])).collect();
+    let pack = |records: u32| {
+        let (mut meta, mut w) = (vec![7, 1, 2, 0], vec![0.5; 64]);
+        let rows = append_w2_corrections(&entries[..18], 3, records, &mut meta, &mut w);
+        (rows, meta, w)
+    };
+    // A table planned too short for the group keeps the single entries.
+    assert_eq!(pack(18).0, 0);
+    let (rows, meta, w) = pack(19);
+    assert_eq!((rows, meta.len()), (18, 4 * 19));
+    let idx = [0, 1, 0, 0, 1, 18];
+    let check = |idx: &[i32], meta: &[i32], w: &[f32], tiles| check_w2_corrections(idx, meta, w, tiles);
+    check(&idx, &meta, &w, 3).unwrap();
+    check(&[], &meta, &w, 3).unwrap();
+    check(&idx, &meta, &w, 2).unwrap_err();
+    for range in [[2, 18], [-1, 18], [1, -18], [1, 19], [19, 1], [0, i32::MAX], [i32::MAX, 1]] {
+        check(&range, &meta, &w, 3).unwrap_err();
+    }
+    // A second group cannot reuse a pair or a record of its unread padding.
+    for offset in [1, 4, 18] {
+        check(&[1, 18, offset, 1], &meta, &w, 3).unwrap_err();
+    }
+    for (at, value) in [(8, !2), (9, 1), (10, 0), (11, 1), (7, 3)] {
+        let mut broken = meta.clone();
+        broken[at] = value;
+        check(&idx, &broken, &w, 3).expect_err(&format!("paired word {at} = {value}"));
+    }
+    for value in [0.0, -0.0, f32::MIN_POSITIVE / 2.0, f32::INFINITY, f32::NAN] {
+        let mut broken = w.clone();
+        broken[64] = value;
+        check(&idx, &meta, &broken, 3).expect_err(&format!("paired weight {value:?}"));
+    }
+    // Only the two active records are part of this pair.
+    let mut padding = w.clone();
+    padding[3 * 64..].fill(f32::NAN);
+    check(&idx, &meta, &padding, 3).unwrap();
+    check(&idx, &meta, &w[..64 * 18], 3).unwrap_err();
+    check(&idx, &meta[..4 * 19 - 1], &w, 3).unwrap_err();
+    check(&idx[..5], &meta, &w, 3).unwrap_err();
+    // Words of the pair at record 1: tag, tile, quarter, length, and the tile of its second record.
+    for (word, value) in [(0, -65), (0, 128), (0, i32::MIN), (1, 3), (1, -1), (2, 4), (2, -1), (3, 1), (3, 19), (3, -2), (5, 3)] {
+        let mut broken = meta.clone();
+        broken[4 + word] = value;
+        check(&idx, &broken, &w, 3).expect_err(&format!("word {word} = {value}"));
+    }
+    // A single entry, and one behind a pair.
+    for (at, value) in [(0, 128), (0, -1), (1, 3), (2, 4)] {
+        let mut broken = meta.clone();
+        broken[at] = value;
+        check(&idx, &broken, &w, 3).expect_err(&format!("word {at} = {value}"));
+    }
+    let mut behind = entries.clone();
+    behind.push(correction(127, 11, &[(63, 1.0), (0, 1.0)]));
+    let (mut meta, mut w) = (vec![], vec![]);
+    assert_eq!(append_w2_corrections(&behind, 3, 21, &mut meta, &mut w), 20);
+    assert_eq!(meta[8..12], [127, 2, 3, 0]);
+    check(&[0, 21], &meta, &w, 3).unwrap();
+    meta[8] = 128;
+    check(&[0, 21], &meta, &w, 3).unwrap_err();
 }

@@ -7200,6 +7200,128 @@ static std::string case_v2_slot_padding(Glue& g) {
     return "";
 }
 
+// Grouped W2 corrections (#1667): the tables with one pair per group and with an entry per output must give the
+// corrected FP32 values of a scalar model, entry by entry in order. y_lat is BF16, so two more slots subtract what
+// the first and second eight bits of a value hold: the three runs together show every bit of it.
+static std::string case_v2_grouped_corrections(Glue& g) {
+    constexpr unsigned L = 256, D = 512, K = 3, T = 9, E = 3, G = L / 128, W = D / 256;
+    struct Entry { int n, window; float w[64]; };
+    std::mt19937 rng(1667);
+    auto pick = [&](unsigned n) { return unsigned(rng() % n); };
+    auto weight = [&](int e) { static const float m[7] = {.5f, 1, 1.5f, 2, 3, 4, 6}; return std::ldexp((rng() & 1) ? -m[pick(7)] : m[pick(7)], e - int(pick(6))); };
+    unsigned cycles[2] = {0, 0};
+    for (unsigned lane : {0u, 24u, 63u}) {
+        const int window = lane == 24 ? 5 : lane == 0 ? 0 : 7;   // (ti 1, q 1), (ti 0, q 0) and (ti 1, q 3)
+        std::vector<Entry> group[G];
+        std::vector<int> in_pair[G];
+        for (unsigned c = 0; c < G; ++c)
+            for (int n = 0; n < 128; ++n) {
+                auto add = [&](int win, std::vector<unsigned> at) { Entry x{n, win, {}}; for (unsigned j : at) x.w[j] = weight(-8); group[c].push_back(x); };
+                // c 0: every output, some with later entries, some of them of the same activation. c 1: a third of
+                // them, the others read several lanes, another lane, another window first, or nothing.
+                if (c == 0 || n % 3 == 0) {
+                    in_pair[c].push_back(int(group[c].size()));
+                    add(window, {lane});
+                    if (n % 5 == 0) add(pick(8), {pick(64), pick(64), pick(64)});
+                    if (n % 7 == 0) add(window, {lane});
+                } else if (n % 9 == 1) add(window, {lane, (lane + 9) % 64, (lane + 32) % 64});
+                else if (n % 9 == 2) { add(window ^ 1, {lane}); add(window, {lane}); }
+                else if (n % 9 == 4) add(window, {(lane + 1) % 64});
+            }
+        const unsigned total = unsigned(group[0].size() + group[1].size());
+        Buf idx(DATA_I32, {2, G, E}), meta(DATA_I32, {4, total}), w(DATA_F32, {64, total}), meta2(DATA_I32, {4, total}), w2(DATA_F32, {64, total});
+        // Entries nobody may read hold NaN and a window outside the activation.
+        std::fill(w2.bytes.begin(), w2.bytes.end(), 0xff);
+        std::fill(meta2.bytes.begin(), meta2.bytes.end(), 0x3f);
+        unsigned start = 0;
+        for (unsigned c = 0; c < G; ++c) {
+            const unsigned n = unsigned(group[c].size());
+            idx.i32()[2 * c] = int(start);
+            idx.i32()[2 * c + 1] = int(n);
+            auto put = [&](Buf& m, Buf& v, unsigned at, const Entry& x) {
+                const int words[4] = {x.n, x.window / 4, x.window % 4, 0};
+                memcpy(m.i32() + 4 * at, words, 16);
+                memcpy(v.f32() + 64 * at, x.w, 256);
+            };
+            unsigned to = start + 2, next = 0;
+            std::fill_n(w2.f32() + 64 * start, 128, 0.0f);
+            for (unsigned i = 0; i < n; ++i) {
+                put(meta, w, start + i, group[c][i]);
+                if (next < in_pair[c].size() && in_pair[c][next] == int(i)) {
+                    w2.f32()[64 * start + group[c][i].n] = group[c][i].w[lane];
+                    ++next;
+                } else put(meta2, w2, to++, group[c][i]);
+            }
+            const int pair[8] = {~int(lane), window / 4, window % 4, int(to - start), ~int(lane), window / 4, window % 4, 0};
+            memcpy(meta2.i32() + 4 * start, pair, 32);
+            start += n;
+        }
+        // Slot k of row t is pooled row t * K + k. Only expert 0 has corrections.
+        Buf y(DATA_F32, {64, T * K * 2 * (L / 64)}), r2(DATA_BF16, {L, E}), sa(DATA_F32, {64, T * K}), a2(DATA_F8_143, {256, T * K * 2 * W});
+        Buf map(DATA_I32, {4, K, T}), rw(DATA_F32, {K, T});
+        std::fill_n(r2.bf16(), r2.count(), f32_to_bf16(1.0f));
+        for (unsigned n = 0; n < L; ++n) r2.bf16()[n] = f32_to_bf16(std::ldexp(1.0f, -4 - int(pick(6))));
+        std::fill_n(sa.f32(), sa.count(), 1.0f);
+        std::vector<float> act(T * D), want(T * L);
+        for (unsigned t = 0; t < T; ++t) {
+            const unsigned row = t * K;
+            const float s = std::ldexp(1.0f, 1 - int(pick(5)));
+            std::fill_n(sa.f32() + 64 * row, 64, s);
+            for (unsigned j = 0; j < D; ++j) {
+                uint8_t hi = pick(4) ? uint8_t(0x28 + pick(0x38)) : 0, lo = hi ? uint8_t((rng() & 0x80) | pick(0x50)) : uint8_t(pick(0x20));
+                if (t == 3 && j == 64u * window + lane) hi = lo = 0;
+                a2.bytes[row * 2 * D + j] = hi;
+                a2.bytes[(row * 2 + 1) * D + j] = lo;
+                act[t * D + j] = (fp8_143_b7_to_f32(hi) + fp8_143_b7_to_f32(lo) * 0.0625f) * s;
+            }
+            float* y0 = y.f32() + row * 2 * L;
+            for (unsigned n = 0; n < L; ++n) {
+                y0[n] = t == 4 ? -0.0f : std::ldexp(float(int(rng() >> 8) - (1 << 23)), -20);
+                y0[L + n] = t == 4 ? -0.0f : std::ldexp(float(int(rng() >> 8) - (1 << 23)), -20);
+                volatile float v = (y0[n] + y0[L + n] * 0.0625f) * (bf16_to_f32(r2.bf16()[n]) * s);
+                for (const Entry& x : group[n / 128]) {
+                    if (x.n != int(n % 128)) continue;
+                    float d[64], q[64];
+                    for (unsigned j = 0; j < 64; ++j) d[j] = act[t * D + 64 * x.window + j] * x.w[j];
+                    for (unsigned bit : {8u, 4u, 2u, 1u, 16u, 32u}) {
+                        for (unsigned j = 0; j < 64; ++j) q[j] = d[j] + d[j ^ bit];
+                        memcpy(d, q, sizeof d);
+                    }
+                    v = v + d[0];
+                }
+                want[t * L + n] = v;
+                const float first = round_bf16(v), second = round_bf16(v - first);
+                y.f32()[(row + 1) * 2 * L + n] = -first;
+                y.f32()[(row + 2) * 2 * L + n] = -second;
+            }
+            for (unsigned k = 0; k < K; ++k) {
+                const int words[4] = {int((row + k) * 2 * (L / 64)), int((row + k) * 2 * (L / 64) + L / 64), int(row + k), int(k)};
+                memcpy(map.i32() + 4 * (t * K + k), words, 16);
+            }
+        }
+        for (unsigned used = 1; used <= K; ++used) {
+            for (unsigned i = 0; i < T * K; ++i) rw.f32()[i] = i % K < used ? 1.0f : 0.0f;
+            for (unsigned grouped = 0; grouped < 2; ++grouped) {
+                Buf out(DATA_BF16, {L, T});
+                std::fill(out.bytes.begin(), out.bytes.end(), 0x7f);
+                auto err = simulate(g, "v2_comb_2row", {&y, &r2, &sa, &map, &rw, &a2, &idx, grouped ? &meta2 : &meta, grouped ? &w2 : &w}, {&out},
+                                    {1u | (W << 1)}, nullptr, false, G, T);
+                if (!err.empty()) return err;
+                cycles[grouped] += g_cycles;
+                for (unsigned i = 0; i < T * L; ++i) {
+                    float acc = std::fma(want[i], 1.0f, 0.0f);
+                    if (used > 1) acc -= round_bf16(want[i]);
+                    if (used > 2) acc -= round_bf16(want[i] - round_bf16(want[i]));
+                    if (out.bf16()[i] != f32_to_bf16(acc))
+                        return std::string(grouped ? "grouped" : "single") + " entries: row " + std::to_string(i / L) + " output " + std::to_string(i % L) + " part " + std::to_string(used);
+                }
+            }
+        }
+    }
+    g_note = "FP32 bits equal, " + std::to_string(cycles[0]) + " cycles with single entries, " + std::to_string(cycles[1]) + " grouped";
+    return "";
+}
+
 static std::string case_v2_fp8_pipeline(Glue& g) {
     // End-to-end simulator check of all 8 V2 Pass 4b + compact slot_meta + 3-pass planner kernels:
     //   v2_route_plan / (v2_plan_count + nc_wave_sum + v2_plan_place) -> v2_split_2row ->
@@ -8487,6 +8609,7 @@ static const Case CASES[] = {
     {"v2_copy_fp8", case_v2_copy_fp8},
     {"v2_fp8_pipeline", case_v2_fp8_pipeline},
     {"v2_slot_padding", case_v2_slot_padding},
+    {"v2_grouped_corrections", case_v2_grouped_corrections},
     {"mxfp4_mv", case_mxfp4_mv},
     {"nc_route", case_nc_route},
     {"nc_relu2", case_nc_relu2},

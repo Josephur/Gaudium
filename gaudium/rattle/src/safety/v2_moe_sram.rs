@@ -19,6 +19,10 @@ extern "C" {
         bank_bytes: u64,
     ) -> u8;
     fn gr_v2_moe_route_word(used: u64, slot_rows: u64, bank_slot: u64, w_exp: u64) -> Num;
+    fn gr_v2_w2_activation(ti: u64, q: u64, lane: u64, tiles: u64) -> Num;
+    fn gr_v2_w2_pair_tag(lane: u64) -> Num;
+    fn gr_v2_w2_pair_read(start: u64, count: u64, records: u64, rows: u64) -> Num;
+    fn gr_v2_w2_group_read(start: u64, count: u64, records: u64, first: u64, active: u64) -> Num;
     fn gr_v2_moe_max_waves_per_dag(
         runs_per_wave: u64,
         passthrough_runs: u64,
@@ -80,6 +84,33 @@ pub fn route_word(used: u32, slot_rows: u32, bank_slot: u32, w_exp: u32) -> Opti
         )
     }
     .get()?;
+    u32::try_from(v).ok()
+}
+
+/// Position of an activation in a row of `tiles` tiles, for the exact `w2` corrections.
+#[inline]
+pub fn w2_activation(ti: u32, q: u32, lane: u32, tiles: u32) -> Option<u32> {
+    let v = unsafe { gr_v2_w2_activation(ti.into(), q.into(), lane.into(), tiles.into()) }.get()?;
+    u32::try_from(v).ok()
+}
+
+/// Bits of the first word of a grouped pair of exact `w2` corrections.
+#[inline]
+pub fn w2_pair_tag(lane: u32) -> Option<u32> {
+    u32::try_from(unsafe { gr_v2_w2_pair_tag(lane.into()) }.get()?).ok()
+}
+
+/// Records read of a group when a pair replaces `rows` of its `count`.
+#[inline]
+pub fn w2_pair_read(start: u32, count: u32, records: u32, rows: u32) -> Option<u32> {
+    let v = unsafe { gr_v2_w2_pair_read(start.into(), count.into(), records.into(), rows.into()) }.get()?;
+    u32::try_from(v).ok()
+}
+
+/// Records the combine kernel reads of a group, from the first words of its table.
+#[inline]
+pub fn w2_group_read(start: u32, count: u32, records: u32, first: u32, active: u32) -> Option<u32> {
+    let v = unsafe { gr_v2_w2_group_read(start.into(), count.into(), records.into(), first.into(), active.into()) }.get()?;
     u32::try_from(v).ok()
 }
 

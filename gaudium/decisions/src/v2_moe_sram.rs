@@ -81,6 +81,56 @@ pub fn v2_moe_route_word(used: u32, slot_rows: u32, bank_slot: u32, w_exp: u32) 
     Some(((2 * used) << 16) | bank_slot)
 }
 
+/// Outputs of one group of exact `w2` corrections, and the fewest a grouped pair of records covers.
+pub const V2_W2_GROUP_OUTPUTS: u32 = 128;
+pub const V2_W2_PAIR_MIN_ROWS: u32 = 16;
+
+/// Position of an activation in a row of `tiles` tiles: lane `lane` of quarter `q` of tile `ti`.
+#[inline]
+pub fn v2_w2_activation(ti: u32, q: u32, lane: u32, tiles: u32) -> Option<u32> {
+    if ti >= tiles || q >= 4 || lane >= 64 || tiles > V2_W2_MAX_TILES {
+        return None;
+    }
+    Some(256 * ti + 64 * q + lane)
+}
+
+/// Tiles of 256 activations whose positions all fit a signed 32-bit word.
+const V2_W2_MAX_TILES: u32 = (i32::MAX as u32) / 256;
+
+/// First word of a grouped pair, as its bits: `!lane`, negative as a signed word.
+#[inline]
+pub fn v2_w2_pair_tag(lane: u32) -> Option<u32> {
+    (lane < 64).then(|| u32::MAX - lane)
+}
+
+/// Records the kernel reads of a group of `count` in a table of `records`, when a pair takes the place
+/// of `rows` of them: the pair and the other `count - rows`. The `rows - 2` records behind them are
+/// padding. `None` keeps the single entries.
+#[inline]
+pub fn v2_w2_pair_read(start: u32, count: u32, records: u32, rows: u32) -> Option<u32> {
+    if rows < V2_W2_PAIR_MIN_ROWS || rows > V2_W2_GROUP_OUTPUTS || rows > count {
+        return None;
+    }
+    if records > i32::MAX as u32 || count > records || start > records - count {
+        return None;
+    }
+    Some(count - rows + 2)
+}
+
+/// What `v2_comb_2row_gaudi2.c` reads of a group of `count` records from `start` whose first record has
+/// the words `first` and `active` (bits of words 0 and 3): all of them behind a single entry, `active`
+/// of them behind a pair. `None` for a group it must not be given.
+#[inline]
+pub fn v2_w2_group_read(start: u32, count: u32, records: u32, first: u32, active: u32) -> Option<u32> {
+    if count == 0 || records > i32::MAX as u32 || count > records || start > records - count {
+        return None;
+    }
+    if first < V2_W2_GROUP_OUTPUTS {
+        return Some(count);
+    }
+    (first > u32::MAX - 64 && active >= 2 && active <= count).then_some(active)
+}
+
 /// Largest positive number of V2 waves (`w1 + w2`) that fit in one `PreparedDag` Compact Mode 3
 /// run table of `max_runs` entries alongside `passthrough_runs` stock passthrough intervals.
 #[inline]

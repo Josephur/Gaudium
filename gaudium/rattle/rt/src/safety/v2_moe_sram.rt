@@ -110,6 +110,86 @@ pub(crate) fn route_word(used: u64, slot_rows: u64, bank_slot: u64, w_exp: u64) 
     Some((2 * used) * 65536 + bank_slot)
 }
 
+/// Position of lane `lane` of quarter `q` of tile `ti` in a row of `tiles` tiles of 256 activations.
+pub(crate) fn w2_activation(ti: u64, q: u64, lane: u64, tiles: u64) -> Option<u64>
+    ensures inside_row { (r : ℕ) → result ≡ Some r → (r < 256 * tiles) × (r ≤ 2147483647) }
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ 256 * ti + 64 * q + lane }
+    ensures parts { (r : ℕ) → result ≡ Some r → (r / 256 ≡ ti) × ((r / 64) % 4 ≡ q) × (r % 64 ≡ lane) }
+    ensures quarter_inside_tile { (r : ℕ) → result ≡ Some r → (ti < tiles) × (64 * q + 64 ≤ 256) × (lane < 64) }
+    ensures refused { result ≡ None → (tiles ≤ ti) ⊎ (4 ≤ q) ⊎ (64 ≤ lane) ⊎ (8388607 < tiles) }
+{
+    if ti >= tiles || q >= 4 || lane >= 64 || tiles > 8388607 {
+        return None;
+    }
+    Some(256 * ti + 64 * q + lane)
+}
+
+/// Bits of the first word of a grouped pair of exact `w2` corrections: `!lane`, a negative signed word.
+pub(crate) fn w2_pair_tag(lane: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → (r + lane ≡ 4294967295) × (lane < 64) }
+    ensures negative_word { (r : ℕ) → result ≡ Some r → (2147483648 ≤ r) × (r ≤ 4294967295) }
+    ensures no_single_entry { (r : ℕ) → result ≡ Some r → 128 ≤ r }
+    ensures refused { result ≡ None → 64 ≤ lane }
+{
+    if lane >= 64 {
+        return None;
+    }
+    Some(4294967295 - lane)
+}
+
+/// Records read of a group of `count` from `start` in a table of `records` when a pair replaces `rows` of them.
+pub(crate) fn w2_pair_read(start: u64, count: u64, records: u64, rows: u64) -> Option<u64>
+    ensures pair_inside { (r : ℕ) → result ≡ Some r → (2 ≤ r) × (start + 1 < start + count) × (start + 2 ≤ records) }
+    ensures group_inside { (r : ℕ) → result ≡ Some r → start + count ≤ records }
+    ensures read_inside { (r : ℕ) → result ≡ Some r → (r < count) × (start + r ≤ records) × (records ≤ 2147483647) }
+    ensures every_record_once { (r : ℕ) → result ≡ Some r → (r + rows ≡ count + 2) × (r + (rows - 2) ≡ count) }
+    ensures outputs { (r : ℕ) → result ≡ Some r → (16 ≤ rows) × (rows ≤ 128) × (rows ≤ count) }
+    ensures weights_inside {
+        (r n : ℕ) → result ≡ Some r → n < 128 →
+        (64 * start ≤ 64 * start + n) × (64 * start + n < 64 * (start + 2)) × (64 * (start + 2) ≤ 64 * records)
+    }
+    ensures refused {
+        result ≡ None →
+        (rows < 16) ⊎ (128 < rows) ⊎ (count < rows) ⊎ (2147483647 < records) ⊎ (records < start + count)
+    }
+{
+    if rows < 16 || rows > 128 || rows > count {
+        return None;
+    }
+    if records > 2147483647 || count > records || start > records - count {
+        return None;
+    }
+    Some(count - rows + 2)
+}
+
+/// Records the kernel reads of a group, from the bits of words 0 and 3 of its first record.
+pub(crate) fn w2_group_read(start: u64, count: u64, records: u64, first: u64, active: u64) -> Option<u64>
+    ensures inside { (r : ℕ) → result ≡ Some r → (0 < r) × (r ≤ count) × (start + r ≤ records) × (records ≤ 2147483647) }
+    ensures single { (r : ℕ) → result ≡ Some r → first < 2147483648 → (first < 128) × (r ≡ count) }
+    ensures pair {
+        (r : ℕ) → result ≡ Some r → 2147483648 ≤ first →
+        (r ≡ active) × (2 ≤ r) × (first ≤ 4294967295) × (4294967295 - first < 64) × (start + 2 ≤ records)
+    }
+    ensures accepts_single {
+        0 < count → records ≤ 2147483647 → start + count ≤ records → first < 128 → result ≡ Some count
+    }
+    ensures accepts_pair {
+        (lane : ℕ) → records ≤ 2147483647 → start + count ≤ records → lane < 64 → first + lane ≡ 4294967295 →
+        2 ≤ active → active ≤ count → result ≡ Some active
+    }
+{
+    if count == 0 || records > 2147483647 || count > records || start > records - count {
+        return None;
+    }
+    if first < 128 {
+        return Some(count);
+    }
+    if first > 4294967231 && first <= 4294967295 && active >= 2 && active <= count {
+        return Some(active);
+    }
+    None
+}
+
 /// Largest positive number of V2 waves (`w1 + w2`) that fit in one `PreparedDag` Compact Mode 3 run table of `max_runs`
 /// entries alongside `passthrough_runs` stock passthrough intervals.
 pub(crate) fn max_waves_per_dag(runs_per_wave: u64, passthrough_runs: u64, max_runs: u64) -> Option<u64>
@@ -325,6 +405,26 @@ pub extern "C" fn gr_v2_moe_sram_banks_fit(
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_v2_moe_route_word(used: u64, slot_rows: u64, bank_slot: u64, w_exp: u64) -> Num {
     num(route_word(used, slot_rows, bank_slot, w_exp))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_w2_activation(ti: u64, q: u64, lane: u64, tiles: u64) -> Num {
+    num(w2_activation(ti, q, lane, tiles))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_w2_pair_tag(lane: u64) -> Num {
+    num(w2_pair_tag(lane))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_w2_pair_read(start: u64, count: u64, records: u64, rows: u64) -> Num {
+    num(w2_pair_read(start, count, records, rows))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_w2_group_read(start: u64, count: u64, records: u64, first: u64, active: u64) -> Num {
+    num(w2_group_read(start, count, records, first, active))
 }
 
 #[unsafe(no_mangle)]

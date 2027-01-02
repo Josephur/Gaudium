@@ -477,7 +477,7 @@ pub(crate) const DEFS: [TableKernel; 43] = [
     ),
     def(
         "v2_comb_2row_gaudi2.o",
-        pin("4c054e15f2ffd3382b764afa4546e02562d9fe89db95dff490b99066d145040b93bf4e99ccc524ae51e824dc447c2905"),
+        pin("83a4267dd18eb0c50585d2b8091bc0fe46c4c131079c3f6cc3a09c586f03074774d23fe9527a9e9698c65641de9d28ba"),
         &[
             Input(F32),
             Input(Bf16),

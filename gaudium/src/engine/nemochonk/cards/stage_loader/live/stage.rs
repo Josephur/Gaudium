@@ -423,6 +423,12 @@ pub fn upload_stage_weights_with_v2(
                                 )?;
                                 out.v2_pack_secs += v2_times.pack_secs;
                                 out.v2_assemble_secs += v2_times.assemble_secs;
+                                if v2_stats.w2_grouped_pairs > 0 {
+                                    write_stage_stderr_line(&format!(
+                                        "[nemo-load] stage {} block {}: {} of {} exact W2 corrections in {} grouped pairs\n",
+                                        arena.rank, blk.block_idx, v2_stats.w2_grouped_rows, v2_stats.w2_ovf_entries, v2_stats.w2_grouped_pairs,
+                                    ));
+                                }
                                 out.moe_v2_scales_normal.insert(blk.block_idx, scan.scales_normal);
                                 out.moe_v2_saved_bytes =
                                     out.moe_v2_saved_bytes.saturating_add(v2_stats.saved_bytes);
