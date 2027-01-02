@@ -105,7 +105,7 @@ impl DirectStageBackend {
         {
             let need_head = is_last && (want_head || want_hidden);
             let key = self.decode_key(lane, pos, rows, 0, need_head, class)?;
-            return self.ensure_decode_program(key);
+            return self.ensure_decode_program(key).map(|_| ());
         }
         // Only the first segment: what a later one needs depends on what this one leaves.
         if self.checked_tiles() && (!rows.is_power_of_two() || pos % 16 != 0) {

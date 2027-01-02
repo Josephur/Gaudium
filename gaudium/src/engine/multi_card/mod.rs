@@ -82,6 +82,7 @@ pub mod rotation;
 #[cfg(target_os = "linux")]
 pub mod seat;
 pub mod sram_guard;
+pub(crate) mod step_trace;
 pub(crate) mod telemetry;
 pub mod transport;
 #[cfg(target_os = "linux")]

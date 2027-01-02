@@ -578,9 +578,12 @@ impl DirectStageBackend {
         let marks = (exact || formats.v2_experts) && crate::engine::direct_trace::mark_pages() != 0;
         let profile_enabled = marks || std::env::var("GAUDIUM_NEMO_PROFILE")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let trace = crate::engine::multi_card::step_trace::Trace::open(
+            "session", arena.rank, !profile_enabled && arena.lanes == 1 && border_buffers == 1,
+        );
         let shared = Arc::new(Mutex::new(Some(LiveCardSession {
-            timing: (marks || (profile_enabled && exact)).then_some(super::super::session::SequenceTiming {
-                rank: arena.rank, marks, v2: formats.v2_experts, last_return: None,
+            timing: (marks || (profile_enabled && exact) || trace.is_some()).then_some(super::super::session::SequenceTiming {
+                rank: arena.rank, marks, v2: formats.v2_experts, last_return: None, trace, bucket: 0, prepared: false,
             }),
             session,
             arena_buf,
