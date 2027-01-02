@@ -21,7 +21,7 @@ import { finalStats, methodInfo, setDfName, fmtInt, contextUsed } from './lib/st
 import { hasStepProfile } from './lib/profile.js';
 import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
 import { draftRange, draftPlan, savedDraft, withDraft } from './lib/drafts.js';
-import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, thinkingFixed, expertsSplit, engineStatus } from './lib/model.js';
+import { modelDesc, modelFacts, precisionShort, readoutFormats, hasDrafter, dfFamilyName, effortLevels, effortFor, thinkingFixed, expertsSplit, engineStatus } from './lib/model.js';
 import { busyInfo } from './lib/card.js';
 import { restarting, setupJobs } from './lib/setupjob.js';
 import { loadInfo } from './lib/setup.js';
@@ -295,6 +295,8 @@ function friendlyError(e, { canCompact = true } = {}) {
 function finishSegment(seg, live, offered) {
   const g = { ...seg };
   g.stats = finalStats(seg);
+  const state = S();
+  g.formats = readoutFormats(modelDesc(state.hello, state.engine), engineInfo().precision);
   g.live = live && live.rec ? live.rec : null;
   delete g.samples; delete g.progress; delete g.done;
   if (g.ghost) g.ghost = ghostSnapshot(g.ghost);   // the counts only: the drafts are gone with the stream
@@ -944,12 +946,12 @@ function Hello({ hello, props, onPick, desc }) {
   return html`<div class="hello">
     <h1>${desc.name || 'The model'} on one Gaudi 2, with an engine built for the chip.</h1>
     <p>${helloText(desc)}</p>
-    <div class="facts">${hello ? html`${ei.precision || desc.precision.weights ? html`<span>${precisionShort(desc, ei.precision) || ei.precision}</span>` : null}<span>${fmtInt(n)} tokens of context</span>${ei.greedy ? html`<span>greedy: ${methodInfo(ei.greedy).label}</span>` : null}${ei.sampled ? html`<span>sampled: ${methodInfo(ei.sampled).label}</span>` : null}${facts.map((f) => html`<span>${f}</span>`)}${hello.vision ? html`<span>vision on</span>` : null}${hello.backend === 'mock' ? html`<span>mock replay</span>` : null}` : null}</div>
+    <div class="facts">${hello ? html`${ei.precision || desc.precision.weights ? html`<span>${readoutFormats(desc, ei.precision).weights}</span>` : null}<span>${fmtInt(n)} tokens of context</span>${ei.greedy ? html`<span>greedy: ${methodInfo(ei.greedy).label}</span>` : null}${ei.sampled ? html`<span>sampled: ${methodInfo(ei.sampled).label}</span>` : null}${facts.map((f) => html`<span>${f}</span>`)}${hello.vision ? html`<span>vision on</span>` : null}${hello.backend === 'mock' ? html`<span>mock replay</span>` : null}` : null}</div>
     <div class="starters">${starters.map(([t, s]) => html`<button class="starter" onClick=${() => onPick(t)}>${t}<small>${s}</small></button>`)}</div>
   </div>`;
 }
 
-function CardPill({ engine, down, load, job, events, onClick, now, engineAt, precision }) {
+function CardPill({ engine, down, load, job, events, onClick, now, engineAt, precision, formats }) {
   const e = engine || {};
   const st = restarting(job) ? 'restarting' : down ? 'offline' : e.state || (events === 'error' ? 'offline' : 'connecting');
   const elapsed = Math.round((e.state_for_s || 0) + Math.max(0, (now - (engineAt || now)) / 1000));
@@ -965,7 +967,7 @@ function CardPill({ engine, down, load, job, events, onClick, now, engineAt, pre
   const title = st === 'restarting' ? `The server restarts with the new settings, then it loads ${job.plan.label}.` : down ? `${api.UNREACHABLE} This page tries again by itself.` : load && load.active ? `Loading ${load.model} since ${load.clock}, started ${load.by}` : bi ? `${bi.headline}: ${bi.recipe} (${Math.round(bi.elapsed)} s) — click for details` : 'Engine & Model (Ctrl+Shift+G)';
   return html`<button class="cardpill" onClick=${onClick} title=${title}>
     <span class=${cx('dot', cls, (st === 'queued' || st === 'loading' || st === 'stopping' || moves || !!bi) && 'pulse')}></span>
-    <span class="label">${text}</span>${precision && st === 'ready' && !bi && !moves ? html`<span class="mono">${precision}</span>` : null}
+    <span class="label">${text}</span>${precision && st === 'ready' && !bi && !moves ? html`<span class="mono" title=${formats.weights}>${precision}</span>` : null}
   </button>`;
 }
 
@@ -993,7 +995,7 @@ export function App() {
   const video = vision && !!(s.props && s.props.modalities && s.props.modalities.video);   // animations and video files as video parts
   const limits = useMemo(() => { setVisionLimits(s.props); setAudioLimits(s.props); return visionLimits(s.props); }, [s.props]);
   const a2ui = a2uiFor(path, st);
-  const view = useMemo(() => ({ settings: s.settings, precision, desc, themeKey: s.themeKey + (s.libs || 0), mock: s.hello && s.hello.backend === 'mock', defaultMethod, nCtx: s.hello ? s.hello.n_ctx : 0, a2ui, xray: xrayOffered() }), [s.settings, s.hello, s.props, s.themeKey, s.libs, precision, desc, a2ui]);
+  const view = useMemo(() => ({ settings: s.settings, formats: readoutFormats(desc, ei.precision), desc, themeKey: s.themeKey + (s.libs || 0), mock: s.hello && s.hello.backend === 'mock', defaultMethod, nCtx: s.hello ? s.hello.n_ctx : 0, a2ui, xray: xrayOffered() }), [s.settings, s.hello, s.props, s.themeKey, s.libs, precision, desc, a2ui]);
   const liveView = st ? { ...view, engine: s.engine, engineAt: s.engineAt, now: s.now, engineReady: !s.engine || s.engine.state === 'ready', canSkip: !st.answers && !!(s.hello ? s.hello.supports_inject : true), telemetry: s.telemetry } : view;
   // the chat follows the stream while the reader is at the bottom (a new chat or a new turn starts there)
   const streamedHere = useRef(false);   // the open chat had a stream in the last render
@@ -1070,7 +1072,7 @@ export function App() {
         <button class="icon-btn" title="Sidebar (Ctrl+B)" aria-label="Toggle the sidebar" onClick=${() => set({ railOpen: !s.railOpen })}><${Icon} name="sidebar" /></button>
         <div class="title">${s.saved ? s.conv.title : 'New chat'}<small>${s.hello ? s.hello.model : ''}</small></div>
         ${xrayOffered() ? html`<button class=${cx('icon-btn xray-btn', s.settings.xray && 'on')} title=${s.hello && s.hello.logprobs === false ? 'Brain Scan X-Ray mode (this model reports no logprobs)' : 'Toggle Brain Scan X-Ray mode (entropy shading, alternate branches, fork, MoE placement)'} aria-pressed=${!!s.settings.xray} onClick=${() => setSetting('xray', !s.settings.xray)}><${Icon} name="brain" /></button>` : null}
-        <${CardPill} engine=${s.engine} down=${down} load=${loading} job=${s.job} events=${s.events} now=${s.now} engineAt=${s.engineAt} precision=${precision} onClick=${() => set({ dialog: 'card' })} />
+        <${CardPill} engine=${s.engine} down=${down} load=${loading} job=${s.job} events=${s.events} now=${s.now} engineAt=${s.engineAt} precision=${precision} formats=${view.formats} onClick=${() => set({ dialog: 'card' })} />
         <button class="icon-btn" title=${`Theme: ${s.settings.theme}`} aria-label="Switch theme" onClick=${() => setSetting('theme', s.settings.theme === 'system' ? (effectiveDark() ? 'light' : 'dark') : s.settings.theme === 'dark' ? 'light' : 'dark')}><${Icon} name=${effectiveDark() ? 'sun' : 'moon'} /></button>
         <button class="icon-btn" title="New chat (Ctrl+Shift+O)" aria-label="New chat" onClick=${newChat}><${Icon} name="plus" /></button>
       </header>

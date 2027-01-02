@@ -275,7 +275,7 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
       const chips = passes.length > 1 ? html`<span class="ro-passes" role="group" aria-label="Generation passes of this reply">${passes.map((_, i) =>
         html`<button class=${cx('ro-pass', i === selPass && 'on')} aria-pressed=${i === selPass} title=${passes[i].kind === 'compaction' ? 'The summary written in the middle of the tool loop' : i < passes.length - 1 ? 'This pass ended in a tool call' : 'The final pass'} onClick=${() => setPass(i)}>${passName(passes[i], i)}</button>`)}</span>` : null;
       return html`<${Readout} mode="past" st=${g.stats} info=${methodOf(g)} switchStep=${g.stats.switchStep} rec=${g.live}
-        steps=${g.stats.steps || []} sampling=${samplingOf(g, snap)} note=${methodNoteOf(g, snap)} precision=${view.precision} themeKey=${view.themeKey} mock=${g.stats.mock} tool=${chips}
+        steps=${g.stats.steps || []} sampling=${samplingOf(g, snap)} note=${methodNoteOf(g, snap)} formats=${g.formats} themeKey=${view.themeKey} mock=${g.stats.mock} tool=${chips}
         desc=${view.desc} sec=${requestSections(g.gaudium)} />`;
     })() : null}
     ${editing ? html`<${Edit} initial=${text} label="Save as a branch" onCancel=${() => setEditing(false)} onSave=${(t) => { setEditing(false); act.editAssistant(m.id, t); }} />` : null}
@@ -346,7 +346,7 @@ export function LiveDock({ live, m, view, collapsed, onToggle }) {
   }
   const cover = warm ? html`<${WarmUp} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />` : pre ? html`<${PrefillWait} seg=${seg} text=${live.progressText} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />` : null;
   return html`<div class="dock"><${Readout} mode="live" st=${st} info=${info} switchStep=${live.switchStep} rec=${live.rec} steps=${steps}
-    sampling=${samplingOf(seg, snap)} note=${methodNoteOf(seg, snap)} precision=${view.precision} phase=${phase} themeKey=${view.themeKey} mock=${view.mock} tool=${toggle} cover=${cover}
+    sampling=${samplingOf(seg, snap)} note=${methodNoteOf(seg, snap)} formats=${view.formats} phase=${phase} themeKey=${view.themeKey} mock=${view.mock} tool=${toggle} cover=${cover}
     desc=${view.desc} sec=${requestSections(seg.gaudium, live.sections)} telemetry=${view.telemetry} /></div>`;
 }
 

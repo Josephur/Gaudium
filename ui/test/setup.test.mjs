@@ -69,7 +69,7 @@ test('the registration form describes Direct text loading and its checkpoint req
   assert.match(form, /placeholder="Absolute checkpoint folder path"/);
   assert.match(form, /For Direct text serving, use a supported Safetensors checkpoint folder\./);
   assert.match(form, /Direct GGUF text loading is pending\./);
-  assert.match(form, /Weight precision defaults to Auto\./);
+  assert.match(form, /Each part keeps its checkpoint format unless you choose a conversion\./);
   assert.doesNotMatch(form, /\bWave\b|Folder or GGUF file/);
 });
 test('the registration form previews the server\'s context split, from the same table', () => {
