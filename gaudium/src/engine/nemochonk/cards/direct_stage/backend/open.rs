@@ -67,7 +67,7 @@ impl DirectStageBackend {
         let requested = std::env::var_os(crate::engine::nemochonk::cards::dag_sched::ENV);
         let schedule = Schedule::parse(requested.as_deref())?;
         let mut prefill_chain = prefill_chain_from_env(arena.formats.v2_experts)?;
-        let want_v2_compact_mme =
+        let compact_request =
             crate::engine::nemochonk::experts::wide::v2_compact_mme_from_env()?;
         let formats = arena.formats;
         let want_v2_moe = formats.v2_experts;
@@ -469,35 +469,43 @@ impl DirectStageBackend {
         } else {
             [0, 0]
         };
-        let mme_pair_caps = if want_v2_compact_mme {
-            raw_mme_pair_caps
-        } else {
-            [0, 0]
+        // The parent has already checked the hybrid formats, MTP, both indexers,
+        // KV, user overrides, context and command area for this load. Check the
+        // resolved tile again after any fallback, then require both verified ARCs.
+        let tiles = prefill_options.tiles;
+        let wide_layout = arena.flash_single_wide && arena.world_size == 4 && arena.lanes == 1
+            && formats.v2_experts && prefill_chain && tiles.two_resident()
+            && tiles.wide_commands() == crate::engine::direct_owner::CommandArea::WIDE
+            && arena.border_rows == crate::engine::nemochonk::experts::wide::MAX_WIDE_MOE_ROWS
+            && tiles.slot_rows(arena.border_rows) == 64;
+        let v2_dispatch = crate::engine::nemochonk::experts::wide::V2Dispatch::resolve(
+            compact_request, wide_layout, arena.border_rows, tiles.slot_rows(arena.border_rows), raw_mme_pair_caps,
+        );
+        let compact_scope = match compact_request {
+            Some(true) => "on",
+            Some(false) => "off",
+            None if wide_layout => "auto_wide_read",
+            None => "auto_static",
         };
         let has_v2_compact_sram_b = crate::decisions::v2_moe_pair_supports_compact(
-            mme_pair_caps[0],
-            mme_pair_caps[1],
+            v2_dispatch.ordinary[0], v2_dispatch.ordinary[1],
             crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
         );
         let has_v2_compact_rows_128 = crate::decisions::v2_moe_pair_supports_compact(
-            mme_pair_caps[0],
-            mme_pair_caps[1],
-            64,
+            v2_dispatch.full_read[0], v2_dispatch.full_read[1], 64,
         );
-        let v2_compact_route_32 = crate::engine::nemochonk::experts::wide::v2_compact_route_reason(
-            has_compact_mme,
-            want_v2_compact_mme,
-            raw_mme_pair_caps,
-            crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
-        );
-        let v2_compact_route_64 = crate::engine::nemochonk::experts::wide::v2_compact_route_reason(
-            has_compact_mme,
-            want_v2_compact_mme,
-            raw_mme_pair_caps,
-            64,
-        );
+        let reason = |height| {
+            if compact_request.is_none() && (!wide_layout || height != 64) {
+                return "static_outside_wide_read";
+            }
+            crate::engine::nemochonk::experts::wide::v2_compact_route_reason(
+                has_compact_mme, compact_request != Some(false), raw_mme_pair_caps, height,
+            )
+        };
+        let v2_compact_route_32 = reason(crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H);
+        let v2_compact_route_64 = reason(64);
         write_stage_stderr_line(&format!(
-            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_compact={has_v2_compact_sram_b}, v2_compact_128={has_v2_compact_rows_128}, mme_caps=[{:#x},{:#x}], v2_compact_route={v2_compact_route_32}, v2_compact_route_128={v2_compact_route_64}, v2_compact_min_rows={V2_COMPACT_MIN_ROWS}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes}, cmd_shared_bytes={}, cmd_pages_free={})\n",
+            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_compact={has_v2_compact_sram_b}, v2_compact_128={has_v2_compact_rows_128}, mme_caps=[{:#x},{:#x}], v2_compact_route={v2_compact_route_32}, v2_compact_route_128={v2_compact_route_64}, v2_compact_scope={compact_scope}, v2_compact_min_rows={V2_COMPACT_MIN_ROWS}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes}, cmd_shared_bytes={}, cmd_pages_free={})\n",
             arena.rank,
             if has_compact_mme { "compact-mme-reports" } else { "stock-sram" },
             raw_mme_pair_caps[0],
@@ -639,7 +647,7 @@ impl DirectStageBackend {
             bank,
             routes,
             has_compact_mme,
-            mme_pair_caps,
+            v2_dispatch,
             moe_scales_normal,
             moe_v2_plans,
             mtp_scales_normal,

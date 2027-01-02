@@ -685,7 +685,7 @@ pub struct DirectStageBackend {
     bank: KernelBank,
     routes: Option<Routes>,
     has_compact_mme: bool,
-    mme_pair_caps: [u32; 2],
+    v2_dispatch: crate::engine::nemochonk::experts::wide::V2Dispatch,
     moe_scales_normal: BTreeMap<usize, [bool; 2]>,
     moe_v2_plans: BTreeMap<usize, V2Fp8WeightsPlan>,
     mtp_scales_normal: Vec<[bool; 2]>,

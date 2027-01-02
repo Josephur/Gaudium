@@ -54,7 +54,7 @@ pub use mtp::WideMtpSchedule;
 pub use mtp_inline::emit_bf16_sram_mtp_moe_inline;
 pub use paired_v2::check_v2_overlap;
 pub use plan::{WideMoeScratchLayout, WidePlan};
-pub(crate) use plan_v2::{session_mme_pair_caps, v2_compact_mme_from_env};
+pub(crate) use plan_v2::{session_mme_pair_caps, v2_compact_mme_from_env, V2Dispatch};
 pub use plan_v2::{
     estimate_v2_moe_block_pages, parse_prefill_slot_h, parse_v2_compact_mme_env,
     v2_compact_route_reason, v2_fp8_128_short_rows_active, v2_fp8_compact_128_short_rows_active,

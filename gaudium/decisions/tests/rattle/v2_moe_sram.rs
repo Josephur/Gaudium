@@ -153,3 +153,22 @@ fn v2_moe_sram_decisions_match_rattle() {
     }
     seen.each_at_least(500);
 }
+
+#[test]
+fn automatic_wide_read_matches_rattle_including_each_independent_missing_bit() {
+    let masks = [0, 0x7fff, 0x77ff, 0x6fff, 0x3fff, 0x5800, u32::MAX];
+    for eligible in [false, true] {
+        for rows in [0, 1024, 2048, 4095, 4096, 4097, 8192, u32::MAX] {
+            for slot in [0, 32, 63, 64, 65, u32::MAX] {
+                for a in masks {
+                    for b in masks {
+                        alike(
+                            || v::v2_moe_auto_wide_read(eligible, rows, slot, a, b),
+                            || rt::auto_wide_read(eligible, rows, slot, a, b),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -187,3 +187,27 @@ pub fn v2_moe_staged_copy_bytes(chunk_words: u32, max_chunk_words: u32) -> Optio
     let bytes = aligned_words.checked_mul(4)?;
     u32::try_from(bytes).ok()
 }
+
+/// Automatic dispatch is limited to the full wide reading tile in a qualified dual-width plan.
+/// The caller supplies eligibility from the load and operation, and verified controller flags.
+/// A positive result still requires the per-block layout and route-space checks.
+#[inline]
+pub const fn v2_moe_auto_wide_read(
+    eligible: bool, rows: u32, slot_rows: u32, caps0: u32, caps1: u32,
+) -> bool {
+    eligible && rows == 4096 && slot_rows == 64 && v2_moe_pair_supports_compact(caps0, caps1, slot_rows)
+}
+
+#[test]
+fn automatic_wide_reads_need_the_measured_geometry_and_both_controllers() {
+    let caps = V2_CAP_SRAM_B_AND_PITCHES | V2_CAP_ROWS_128;
+    assert!(v2_moe_auto_wide_read(true, 4096, 64, caps, caps));
+    assert!(!v2_moe_auto_wide_read(false, 4096, 64, caps, caps));
+    for (t, h) in [(0, 64), (1024, 32), (1024, 64), (2048, 64), (4095, 64), (4096, 32), (4097, 64)] {
+        assert!(!v2_moe_auto_wide_read(true, t, h, caps, caps));
+    }
+    for bit in [11, 12, 14] {
+        assert!(!v2_moe_auto_wide_read(true, 4096, 64, caps, caps ^ (1 << bit)));
+        assert!(!v2_moe_auto_wide_read(true, 4096, 64, caps ^ (1 << bit), caps));
+    }
+}

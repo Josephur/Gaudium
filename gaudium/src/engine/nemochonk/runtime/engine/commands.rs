@@ -239,6 +239,8 @@ pub(crate) fn plan_commands<T>(
     kv: KvCacheFormat, indexer: Option<IndexerCacheFormat>, formats: &StageFormats, launch: bool,
     plan: impl Fn() -> Result<T, String>,
 ) -> Result<Commands<T>, String> {
+    // Reject invalid overrides in the parent before choosing a command area or opening a worker.
+    crate::engine::nemochonk::experts::wide::v2_compact_mme_from_env()?;
     let lanes = cfg.lanes as usize;
     let get = |key: &str| std::env::var_os(key).map(|s| s.to_string_lossy().into_owned());
     let measured = if lanes == 1 {
