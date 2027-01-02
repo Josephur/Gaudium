@@ -23,8 +23,9 @@ A variant's optional `"gaudium"` key names the binary it runs instead of `--gaud
 
 The engine reports these numbers itself (`--force-tokens-file`: the disagreeing positions and
 the NLL of the forced tokens, taken from the log-probability readout of each forced position: the
-softmax of the whole logits row at temperature 1). The engine exposes no full-vocabulary logits, so the suite has no
-true KL divergence; `nll delta` is the cross-entropy measure in its place.
+softmax of the whole logits row at temperature 1). These three processes keep no rows, so they give no KL divergence;
+`nll delta` is the cross-entropy measure in its place. [`--long-rows`](#where-two-formats-differ) saves whole
+rows and gives the KL over the full vocabulary.
 
 Muse-Glimmer-1.5-30B runs on its Direct-SCAL engine: pass
 `--config tools/quality/variants.muse-glimmer-direct.json` and a `--gaudium` wrapper that appends
@@ -157,6 +158,54 @@ Muse Glimmer (`--mg-direct`), the Qwen3 models (`--q3-direct`: Qwen3.8-27B, Qwen
 the Gemma 4 text checkpoints (`--g4-direct`) and Qwen4-35B-A3B (`--q4-direct`) calibrate on their Direct
 engines. `engine/direct_calibrate.rs` holds the pass: an engine tells it where a program leaves the inputs
 of the quantised products (`Site`) and reads one tile of a prompt.
+
+## NemoChonk Flash
+
+`tools/quality/variants.nemochonk-flash-direct.json` compares each opt-in FP8 part alone (`head`, `dense`,
+`recurrent`, `attention`, `latent`, `kv`) and two combinations (`dense-recurrent`, `fp8-all`) with `hybrid`,
+which has FP8 experts and everything else in BF16. `hybrid-repeat` is the control. No variant loads a
+drafter. Without `--variants` or `--full`, only `hybrid` and `fp8-all` run.
+
+The checkpoint has `tekken.json` and `params.json`, and no `config.json`, `tokenizer_config.json` or chat
+template, so `gaudium --apply-template` refuses it. The quality tools build its requests themselves
+(`tools/quality/tekken.py`) with the same token ids as `--generate --chat --no-think`: begin token 1, the
+tools, the model settings with the lowest reasoning effort, and the message. The context limit and the vocabulary size
+come from `params.json`. A scored text that holds a control token such as `[INST]` is refused, because
+`--tokenize` would read it as one.
+
+The model reasons even at the lowest effort. Replies therefore get 1,024 tokens (`gen_tokens` of the
+config, `--gen-tokens`), and a passkey or a task counts only when it stands behind `[/THINK]`. Long
+needles run at the model's default effort, as for the other models.
+
+Start with whole rows: the control, then one candidate.
+
+```bash
+tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary> --h6 <H6 file> \
+    --config tools/quality/variants.nemochonk-flash-direct.json --variants hybrid,hybrid-repeat,fp8-all \
+    --long-rows 8000 --rows-tokens 640 --rows-window 80 --out <new dir> -- --cards <pci,pci,pci,pci>
+```
+
+`hybrid-repeat` has to show a KL of 0 and no differing token. If it does not, no comparison with `hybrid`
+counts. This size (2,560 tokens, 2.5 GiB for two files of rows) shows that the path works. It qualifies nothing: for
+that, use the default `--rows-tokens` and the lengths up to the model's limit.
+
+- **Schedule.** The engine may order a hybrid and an FP8 load differently. That changes time, not
+  arithmetic. For matched loads export the same `GAUDIUM_NEMO_*` settings for the whole command.
+- **H6 behind a descriptor.** A path such as `/proc/self/fd/3` is closed for the engines the suite starts.
+  Give `--gaudium` a small script that opens the file itself and then `exec`s the engine.
+- **Framed texts.** One stands in the folder of Muse Glimmer 1.5 30B under `--models` (`framed.json`). The suite
+  without `--long-rows` needs it. `--dry-run` with the same `--models` shows whether it is there.
+
+What the suite cannot show for this model:
+
+- **Recurrent state.** The engine gives out no recurrent state. `--tap-capture` holds the output of chosen
+  blocks, which is not that state. The KL by prompt length shows only what reaches the logits.
+- **Rows below BF16 precision.** The logits are FP32, and `--score-rows` rounds them to BF16. In a simulation this
+  raised the KL of two differing loads by about 0.001 nats with top logits from 16 to 32, and by 0.002 to
+  0.004 from 32 to 64. So it can fail a format near the bar of 0.01, and equal rows do not prove equal
+  FP32 logits.
+- **Rows while they are made.** The file appears when the last request is done. Both loads also need the
+  same cards, so the reference's rows have to stay on the disk until the last variant is compared.
 
 ## Long context
 
@@ -291,18 +340,25 @@ tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary
   prompts: on Gemma 4 31B it was twice what single tokens suggest. More prompts lower it, longer
   windows hardly.
 - Paragraphs that a text repeats are dropped, because a model copies them from its prompt.
-- The table has the perplexity ratio with its standard error, the KL and the equal top tokens, per
+- The table has the perplexity ratio and the KL with their standard errors and the equal top tokens, per
   text and length, per text, and in all.
+- Rows count only if they are whole and true: as wide as the vocabulary, and with the same NLL for every
+  prompt as the engine reports from its own rows, up to what rounding to BF16 explains.
 - A ratio over the bar by less than chance explains (95 %) is `unsettled`; the line says how many
   tokens would tell. Only `pass` everywhere gives exit status 0.
+- A config with `kl_mean_max` in its `bars` is held to more: the one-sided 95 % bounds of the NLL change and of the KL
+  both have to clear their bars. Between pass and failure it is `unsettled`. The prompts are stretches of
+  a few texts, so the bounds hold for those texts, not for all text.
 - `--rows-pairs a:b` also compares two variants with each other, on the same tokens. A variant may name
   its own `gaudium` and `kernels`, so this compares two builds.
-- The rows take tokens x vocabulary x 2 bytes a variant (Gemma 4: 0.5 MiB a token). They are removed at
-  the end unless `--keep-rows` is given. Rows that an earlier run kept in `--out` are never replaced:
+- The rows take tokens x vocabulary x 2 bytes a variant (Gemma 4 and NemoChonk: 0.5 MiB a token). Those
+  of a variant are removed once it is compared, and those of the reference and of `--rows-pairs` at the end,
+  unless `--keep-rows` is given. So any number of variants needs the room of two. Rows that an earlier run kept in `--out` are never replaced:
   the tool stops and names them.
 
 `tools/quality/tasks.py` makes 120 short tasks with one right answer each (code that has to run, sums,
-JSON, tool calls) and grades the replies. It lists which tasks a format lost and which it gained. It runs
+JSON, tool calls) and grades the replies. For NemoChonk run them with `--max-new 4096`, because only the
+answer behind the reasoning is graded. It lists which tasks a format lost and which it gained. It runs
 the generated code, so grade where that is acceptable.
 
 ## Bars
