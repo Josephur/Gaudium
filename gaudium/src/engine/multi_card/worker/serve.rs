@@ -429,6 +429,7 @@ pub(super) struct Inbox {
     pub(super) gone: Option<String>,
     pub(super) last_step: Option<Instant>,
     pub(super) log: CardLog,
+    pub(super) trace: Option<crate::engine::multi_card::step_trace::Trace>,
     pub(super) prefix_frames: std::collections::BTreeMap<usize, PrefixCursor>,
 }
 
@@ -460,6 +461,7 @@ impl Inbox {
             gone: None,
             last_step: None,
             log: CardLog::default(),
+            trace: None,
             prefix_frames: Default::default(),
         })
     }
@@ -472,6 +474,19 @@ impl Inbox {
                 return;
             }
         };
+        if let Some(t) = &mut self.trace {
+            match &cmd {
+                WorkerCmd::RunStep { step_seq, slices, .. } => {
+                    if let [s] = slices.as_slice() {
+                        t.note("queue", *step_seq, s.start_pos, u64::from(s.row_count));
+                    }
+                }
+                WorkerCmd::LaneNote { note: super::LaneNote::Begin { prompt, cached }, .. } => {
+                    t.note("begin", 0, *prompt, *cached);
+                }
+                _ => {}
+            }
+        }
         let waits = matches!(
             cmd,
             WorkerCmd::RunTile { .. }
@@ -687,6 +702,10 @@ fn run_step_cmd<B: CardStageBackend, T: CardTransport>(
                 );
             }
 
+            let trace = &mut inbox.trace;
+            if let Some(t) = trace {
+                t.note("receive", step_seq, 0, 0);
+            }
             let rx_hop = match rx_tag {
                 Some(tag) => {
                     let dst = backend.step_rx_span(total_rows)?;
@@ -694,10 +713,17 @@ fn run_step_cmd<B: CardStageBackend, T: CardTransport>(
                 }
                 None => None,
             };
+            if let Some(t) = trace {
+                let hop = rx_hop.unwrap_or_default();
+                t.note("compute", step_seq, hop.bytes, (hop.dma_us * 1000.0) as u64);
+            }
             let t0 = Instant::now();
             let StepOutput { tokens: output_tokens, logits_f32, lists } =
                 backend.exec_step_scored(&input_tokens, &slices, snapshot_for_rollback, scores)?;
             let compute_us = t0.elapsed().as_secs_f64() * 1e6;
+            if let Some(t) = trace {
+                t.note("send", step_seq, 0, 0);
+            }
             let tx_hop = if spec.rank + 1 < spec.world_size {
                 let src = backend.step_tx_span(total_rows)?;
                 let mask = slices.iter().fold(0, |m, s| m | lane_bit(s.lane));
@@ -706,6 +732,10 @@ fn run_step_cmd<B: CardStageBackend, T: CardTransport>(
             } else {
                 None
             };
+            if let Some(t) = trace {
+                let hop = tx_hop.unwrap_or_default();
+                t.note("sent", step_seq, hop.bytes, (hop.dma_us * 1000.0) as u64);
+            }
             return Ok((
                 WorkerReply::StepDone {
                     step_seq,
@@ -967,6 +997,9 @@ pub fn serve_card_worker_with<B: CardStageBackend, T: CardTransport>(
     };
 
     let mut async_b = AsyncBorders::new(&backend, &transport);
+    inbox.trace = crate::engine::multi_card::step_trace::Trace::open(
+        "worker", spec.rank, spec.lanes == 1 && !async_b.enabled,
+    );
     let mut idle_since: Option<Instant> = None;
     let mut spins = 0u32;
     let mut ahead = Ahead::default();
