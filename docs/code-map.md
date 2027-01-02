@@ -1024,6 +1024,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `prefill_room.rs`: Which prompt and wide expert programs a stage prepares at the start, keeps, and builds from one another
 - `reclaim.rs`: The order in which idle programs give up their command pages
 - `ref_check.rs`: The check of 1 to N cards against the CPU reference (`--nemochonk-ref-check`) and its card worker
+- `route_capture.rs`: Bounded opt-in served prefill V2 route capture (`GAUDIUM_NEMO_SERVED_ROUTE_CAPTURE`)
 - `session.rs`: The card session a stage shares with its transport, the kernels staged on it and the scratch allocator
 - `wire.rs`: Numbers, strings and arrays on the socket between the reference check and its workers
 

@@ -10,11 +10,13 @@
 
 use super::common::*;
 use super::*;
-use crate::checkpoint_id::hash_text;
 use crate::engine::nemochonk::experts::route_census::{
-    hex_encode, load_and_validate_dump_file, parse_route_census_cli_spec, sha256_bytes_hex,
-    validate_v2_route_snapshot, write_dump_file_new, RouteCaptureMode, RouteCompactLayout,
-    RouteDispatchMode, RouteSource, V2RouteMeta, V2RouteSnapshot, ROUTE_CENSUS_SCHEMA_VERSION,
+    block_checkpoint_digest_fields, checkpoint_index_digest, hex_encode,
+    load_and_validate_dump_file, load_and_verify_served_act_bundle_file,
+    parse_route_census_cli_spec, sha256_bytes_hex, validate_v2_route_snapshot,
+    verify_bundle_against_dump, write_dump_file_new, RouteCaptureMode, RouteCompactLayout,
+    RouteDispatchMode, RouteSource, ServedActBundle, V2RouteMeta, V2RouteSnapshot,
+    DEFAULT_SERVED_ACT_MAX_BYTES, INPUT_SOURCE_SERVED_PREFILL_PM, ROUTE_CENSUS_SCHEMA_VERSION,
 };
 use crate::engine::nemochonk::experts::wide::V2_COMPACT_MIN_ROWS;
 use crate::sha256::Sha256;
@@ -60,31 +62,6 @@ fn f32_bits_equal(a: Option<&[f32]>, b: Option<&[f32]>) -> bool {
     }
 }
 
-/// Fast digest of checkpoint metadata (`params.json` + shard index(es)).
-/// Note: shard payloads themselves are bound via the index + uploaded `exp_meta`/`w2_ovf_idx`,
-/// not re-hashed byte-by-byte during diagnostic startup.
-fn checkpoint_index_digest(dir: &Path) -> Result<String, String> {
-    let mut h = Sha256::new();
-    h.update(b"NCV2CKPTIDX1\0");
-    hash_text(&mut h, &dir.join("params.json")).map_err(|e| format!("hash params.json: {e}"))?;
-    let cons = dir.join("consolidated.safetensors.index.json");
-    let model = dir.join("model.safetensors.index.json");
-    let mut any = false;
-    for p in [&cons, &model] {
-        if p.is_file() {
-            hash_text(&mut h, p).map_err(|e| format!("hash {}: {e}", p.display()))?;
-            any = true;
-        }
-    }
-    if !any {
-        return Err(format!(
-            "missing safetensors index JSON under {} (expected consolidated.safetensors.index.json or model.safetensors.index.json)",
-            dir.display()
-        ));
-    }
-    Ok(hex_encode(&h.finalize()))
-}
-
 fn block_checkpoint_digest(
     ckpt_index_digest: &str,
     blk_idx: usize,
@@ -92,11 +69,9 @@ fn block_checkpoint_digest(
     exp_meta: &[i32],
     ovf_idx: &[i32],
 ) -> String {
-    let mut h = Sha256::new();
-    h.update(b"NCV2BLK1\0");
-    h.update_str(ckpt_index_digest);
-    h.update_u64(blk_idx as u64);
-    for v in [
+    block_checkpoint_digest_fields(
+        ckpt_index_digest,
+        blk_idx,
         v2_plan.d_exp_live,
         v2_plan.w1_total_tiles,
         v2_plan.w1_tiles_lo,
@@ -104,21 +79,12 @@ fn block_checkpoint_digest(
         v2_plan.w2_pairs_lo,
         v2_plan.w2_pairs_hi,
         v2_plan.w2_ovf_entries,
-        u32::from(v2_plan.has_ovf),
-    ] {
-        h.update_u64(u64::from(v));
-    }
-    h.update_u64(v2_plan.total_bytes);
-    h.update_u64(v2_plan.saved_bytes);
-    h.update_u64(exp_meta.len() as u64);
-    for &x in exp_meta {
-        h.update(&x.to_le_bytes());
-    }
-    h.update_u64(ovf_idx.len() as u64);
-    for &x in ovf_idx {
-        h.update(&x.to_le_bytes());
-    }
-    hex_encode(&h.finalize())
+        v2_plan.has_ovf,
+        v2_plan.total_bytes,
+        v2_plan.saved_bytes,
+        exp_meta,
+        ovf_idx,
+    )
 }
 
 struct BlockRefData {
@@ -430,9 +396,6 @@ pub fn run_v2_route_census(
     // Perform all host-side validation BEFORE opening any card.
     let cli = parse_route_census_cli_spec(args_spec)?;
     let flash_dir = cli.flash_dir.as_deref().unwrap_or(model_dir);
-    let ref_dir = cli.ref_dir.as_deref().ok_or(
-        "v2-route-census requires ref=<ref_dir> containing prefill_block_XX_{streams_out,mixer_out}.npy (or decode_00_block_*)",
-    )?;
     let replay_dump = match &cli.replay_path {
         Some(path) => {
             let (snap, census) = load_and_validate_dump_file(path)?;
@@ -446,6 +409,22 @@ pub fn run_v2_route_census(
         }
         None => None,
     };
+    let served_bundle: Option<ServedActBundle> = match &cli.inputs_path {
+        Some(path) => {
+            let (dump_snap, dump_census) = replay_dump
+                .as_ref()
+                .ok_or("inputs=<bundle> requires replay=<dump.json>")?;
+            let bundle = load_and_verify_served_act_bundle_file(path, DEFAULT_SERVED_ACT_MAX_BYTES)?;
+            verify_bundle_against_dump(&bundle, dump_snap, dump_census)?;
+            Some(bundle)
+        }
+        None => None,
+    };
+    if served_bundle.is_none() && cli.ref_dir.is_none() {
+        return Err(
+            "v2-route-census requires ref=<ref_dir> or replay=<dump.json>,inputs=<bundle.act.bin>".into(),
+        );
+    }
 
     let spec = NemoChonkSpec::from_dir(flash_dir).map_err(|e| format!("spec: {e}"))?;
     let ckpt_idx_digest = checkpoint_index_digest(flash_dir)?;
@@ -456,7 +435,6 @@ pub fn run_v2_route_census(
             .get(blk_idx)
             .ok_or_else(|| format!("block index {blk_idx} out of range"))?;
         let cfg = MoeBlockConfig::from_block(&spec, blk)?;
-        let ref_data = load_block_ref_rows(ref_dir, blk_idx, cfg.dim, cfg.num_streams)?;
         if let Some((dump_snap, _)) = &replay_dump {
             let t = cli.rows[0];
             let eff_slot_h = if t <= 8 { 32.min(cli.slot_h) } else { cli.slot_h };
@@ -487,6 +465,25 @@ pub fn run_v2_route_census(
                         dump_snap.meta.valid_rows
                     ));
                 }
+            }
+        }
+        if let Some(bundle) = &served_bundle {
+            if bundle.header.dim != cfg.dim || bundle.header.num_streams != cfg.num_streams {
+                return Err(format!(
+                    "served activation bundle dims ({}, {}) != model dims ({}, {})",
+                    bundle.header.dim, bundle.header.num_streams, cfg.dim, cfg.num_streams
+                ));
+            }
+            continue;
+        }
+        let ref_dir = cli.ref_dir.as_deref().ok_or("missing ref_dir")?;
+        let ref_data = load_block_ref_rows(ref_dir, blk_idx, cfg.dim, cfg.num_streams)?;
+        if let Some((dump_snap, _)) = &replay_dump {
+            let t = cli.rows[0];
+            if dump_snap.meta.input_source == INPUT_SOURCE_SERVED_PREFILL_PM {
+                return Err(
+                    "served prefill dump requires inputs=<bundle.act.bin> (cannot replay against ref=<ref_dir>)".into(),
+                );
             }
             let (bi_buf, mx_buf, _) = build_tiled_inputs(&ref_data, t, cfg.dim, cfg.num_streams);
             let bi_sha = sha256_bytes_hex(&bi_buf);
@@ -607,7 +604,7 @@ pub fn run_v2_route_census(
                 }
             }
 
-            let ref_data = &ref_by_block[&blk_idx];
+            let ref_data = ref_by_block.get(&blk_idx);
             let row_elems = (cfg.dim as usize) * (cfg.num_streams as usize);
             let row_bytes = row_elems * 2;
             let s_bi_all = bump.alloc(u64::from(max_t) * row_bytes as u64)?;
@@ -626,51 +623,79 @@ pub fn run_v2_route_census(
             let mixer_wr = &blk.residual.writes[0];
             let s_mwl = bump.alloc(u64::from(cfg.num_streams) * 4)?;
             let s_mrl = bump.alloc(u64::from(cfg.num_streams) * 4)?;
-            upload_spec_f32_vec(&mut session, buf, &bump, s_mwl, &store, &mixer_wr.write_logit)?;
-            upload_spec_f32_vec(&mut session, buf, &bump, s_mrl, &store, &mixer_wr.retention_logit)?;
+            if served_bundle.is_none() {
+                upload_spec_f32_vec(&mut session, buf, &bump, s_mwl, &store, &mixer_wr.write_logit)?;
+                upload_spec_f32_vec(&mut session, buf, &bump, s_mrl, &store, &mixer_wr.retention_logit)?;
+            }
 
+            let (avail_rows, has_prefill) = match (&served_bundle, ref_data) {
+                (Some(b), _) => (b.header.valid_rows as usize, true),
+                (None, Some(rd)) => (rd.pool_bi.len(), rd.has_prefill),
+                (None, None) => return Err("internal: missing ref_data and served_bundle".into()),
+            };
             println!(
-                "[v2-route-census] blk={blk_idx:02} ckpt_layer={:?} d_exp={}->{} ovf_blks={} ovf_entries={} ref_rows={} has_prefill={} ckpt_sha={}",
+                "[v2-route-census] blk={blk_idx:02} ckpt_layer={:?} d_exp={}->{} ovf_blks={} ovf_entries={} ref_rows={avail_rows} has_prefill={has_prefill} ckpt_sha={}",
                 blk.ffn_ckpt_layer,
                 cfg.expert_hidden_dim,
                 v2_sp.d_exp_live,
                 up.w2_ovf_blks,
                 up.w2_ovf_entries,
-                ref_data.pool_bi.len(),
-                ref_data.has_prefill,
                 &ckpt_digest[..16],
             );
 
             for &t in &cli.rows {
-                let (bi_buf, mx_buf, input_source) =
-                    build_tiled_inputs(ref_data, t, cfg.dim, cfg.num_streams);
-                let bi_sha = sha256_bytes_hex(&bi_buf);
-                let mx_sha = sha256_bytes_hex(&mx_buf);
-                let s_bi = s_bi_all.subspan(0, bi_buf.len() as u64).map_err(|e| e.to_string())?;
-                let s_mx = s_mx_all.subspan(0, mx_buf.len() as u64).map_err(|e| e.to_string())?;
-                let s_pm = s_pm_all.subspan(0, bi_buf.len() as u64).map_err(|e| e.to_string())?;
-                let s_out = s_out_all.subspan(0, bi_buf.len() as u64).map_err(|e| e.to_string())?;
-                upload(&mut session, buf, &bump, s_bi, &bi_buf)?;
-                upload(&mut session, buf, &bump, s_mx, &mx_buf)?;
-                run_one_dag(&mut session, |b| {
-                    let l = SessionLauncher { binder: b, kernels: &kernels };
-                    let mut nodes = Vec::new();
-                    let _ = emit_wres_write(
-                        &l,
-                        cfg.dim,
-                        cfg.num_streams,
-                        t,
-                        cfg.max_forget,
-                        s_bi,
-                        s_mx,
-                        s_mwl,
-                        s_mrl,
-                        s_pm,
-                        &[],
-                        &mut nodes,
-                    )?;
-                    Ok(nodes)
-                })?;
+                let s_len = u64::from(t) * row_bytes as u64;
+                let s_bi = s_bi_all.subspan(0, s_len).map_err(|e| e.to_string())?;
+                let s_pm = s_pm_all.subspan(0, s_len).map_err(|e| e.to_string())?;
+                let s_out = s_out_all.subspan(0, s_len).map_err(|e| e.to_string())?;
+                let (bi_sha, mx_sha, input_source, ref_rows_avail, served_out_words) = match &served_bundle {
+                    Some(bundle) => {
+                        upload(&mut session, buf, &bump, s_bi, &bundle.bi)?;
+                        upload(&mut session, buf, &bump, s_pm, &bundle.pm)?;
+                        let served_out = bundle.out.as_deref().map(bytes_to_u16s);
+                        (
+                            hex_encode(&bundle.header.bi_sha256),
+                            hex_encode(&bundle.header.pm_sha256),
+                            INPUT_SOURCE_SERVED_PREFILL_PM,
+                            bundle.header.valid_rows,
+                            served_out,
+                        )
+                    }
+                    None => {
+                        let rd = ref_data.ok_or("internal: missing ref_data")?;
+                        let (bi_buf, mx_buf, src) =
+                            build_tiled_inputs(rd, t, cfg.dim, cfg.num_streams);
+                        let s_mx = s_mx_all.subspan(0, mx_buf.len() as u64).map_err(|e| e.to_string())?;
+                        upload(&mut session, buf, &bump, s_bi, &bi_buf)?;
+                        upload(&mut session, buf, &bump, s_mx, &mx_buf)?;
+                        run_one_dag(&mut session, |b| {
+                            let l = SessionLauncher { binder: b, kernels: &kernels };
+                            let mut nodes = Vec::new();
+                            let _ = emit_wres_write(
+                                &l,
+                                cfg.dim,
+                                cfg.num_streams,
+                                t,
+                                cfg.max_forget,
+                                s_bi,
+                                s_mx,
+                                s_mwl,
+                                s_mrl,
+                                s_pm,
+                                &[],
+                                &mut nodes,
+                            )?;
+                            Ok(nodes)
+                        })?;
+                        (
+                            sha256_bytes_hex(&bi_buf),
+                            sha256_bytes_hex(&mx_buf),
+                            src,
+                            rd.pool_bi.len() as u32,
+                            None,
+                        )
+                    }
+                };
 
                 let opts = WideMoeOptions {
                     storage: BankStorage::SramBDoubleBuffer { sram_arena },
@@ -755,7 +780,7 @@ pub fn run_v2_route_census(
                         route_source: RouteSource::Routed,
                         compact: compact_layout,
                         input_source: input_source.to_string(),
-                        ref_rows_available: ref_data.pool_bi.len() as u32,
+                        ref_rows_available: ref_rows_avail,
                         checkpoint_digest: ckpt_digest.clone(),
                         input_bi_sha256: bi_sha.clone(),
                         input_mx_sha256: mx_sha.clone(),
@@ -789,13 +814,24 @@ pub fn run_v2_route_census(
                 if nonfinite != 0 {
                     return Err(format!("blk {blk_idx:02} T={t}: {nonfinite} non-finite output elements"));
                 }
-                let ref_status = check_ref_output(
-                    &format!("blk={blk_idx:02} T={t}"),
-                    &out_routed,
-                    t,
-                    row_elems,
-                    ref_data,
-                )?;
+                let ref_status = match (&served_out_words, ref_data) {
+                    (Some(want_u16), _) => {
+                        let (diffs, first_diff) = first_u16_diff(&out_routed, want_u16);
+                        if diffs == 0 {
+                            "served_exact".to_string()
+                        } else {
+                            format!("served_diff(diffs={diffs},first={first_diff:?})")
+                        }
+                    }
+                    (None, Some(rd)) => check_ref_output(
+                        &format!("blk={blk_idx:02} T={t}"),
+                        &out_routed,
+                        t,
+                        row_elems,
+                        rd,
+                    )?,
+                    (None, None) => "unavailable".into(),
+                };
                 let census = validate_v2_route_snapshot(&snap, Some(&ovf_idx))
                     .map_err(|e| format!("blk {blk_idx:02} T={t} route validation FAILED: {e}"))?;
                 let top_ovf = census
@@ -916,23 +952,32 @@ pub fn run_v2_route_census(
 
                     let (diffs, first_diff) = first_u16_diff(&out_routed, &out_forced);
                     let dump_out_match = forced_snap.meta.output_sha256 == dump_snap.meta.output_sha256;
+                    let served_check = served_out_words.as_deref().map(|want_u16| {
+                        let (sd, sf) = first_u16_diff(&out_forced, want_u16);
+                        let (rd, _) = first_u16_diff(&out_routed, want_u16);
+                        (sd, sf, rd)
+                    });
+                    let served_out_match = served_check.map(|(sd, _, rd)| sd == 0 && rd == 0);
                     let stats = compare_bf16_vs_f32(
                         &out_forced,
                         &out_routed.iter().map(|&x| bf16_to_f32(x)).collect::<Vec<_>>(),
                     )?;
+                    let served_ok = served_out_match.unwrap_or(true);
                     let (status, verified) = if !routes_match {
                         ("different_routes", false)
-                    } else if diffs == 0 && dump_out_match {
+                    } else if diffs == 0 && dump_out_match && served_ok {
                         ("exact", true)
                     } else {
                         ("mismatch", false)
                     };
-                    let mut rec = String::with_capacity(1024);
+                    let mut rec = String::with_capacity(1152);
                     let _ = write!(
                         &mut rec,
-                        "{{\"record_type\":\"replay\",\"status\":\"{status}\",\"verified\":{verified},\"block_idx\":{blk_idx},\"rows\":{t},\"slot_rows\":{},\"dispatch_mode\":\"{}\",\"routes_match\":{routes_match},\"ids_match\":{ids_match},\"rw_in_match\":{rw_in_match},\"dump_out_match\":{dump_out_match},\"diffs\":{diffs},\"first_diff\":{},\"max_abs\":{:.6},\"rel_l2\":{:.6},\"cos\":{:.6},\"forced_us\":{forced_us:.3},\"dump_plan_digest\":\"{}\",\"dump_out_sha256\":\"{}\",\"routed_out_sha256\":\"{}\",\"forced_out_sha256\":\"{}\"}}",
+                        "{{\"record_type\":\"replay\",\"status\":\"{status}\",\"verified\":{verified},\"block_idx\":{blk_idx},\"rows\":{t},\"slot_rows\":{},\"dispatch_mode\":\"{}\",\"routes_match\":{routes_match},\"ids_match\":{ids_match},\"rw_in_match\":{rw_in_match},\"dump_out_match\":{dump_out_match},\"served_out_match\":{},\"served_diffs\":{},\"diffs\":{diffs},\"first_diff\":{},\"max_abs\":{:.6},\"rel_l2\":{:.6},\"cos\":{:.6},\"forced_us\":{forced_us:.3},\"dump_plan_digest\":\"{}\",\"dump_out_sha256\":\"{}\",\"routed_out_sha256\":\"{}\",\"forced_out_sha256\":\"{}\"}}",
                         vp.slot_rows,
                         snap.meta.dispatch_mode.as_str(),
+                        served_out_match.map_or("null".into(), |b| b.to_string()),
+                        served_check.map_or("null".into(), |(sd, _, _)| sd.to_string()),
                         first_diff.map_or("null".into(), |i| i.to_string()),
                         stats.max_abs,
                         stats.rel_l2,
@@ -943,7 +988,7 @@ pub fn run_v2_route_census(
                         forced_snap.meta.output_sha256,
                     );
                     println!(
-                        "  [REPLAY] blk={blk_idx:02} T={t:<4} status={status} verified={verified} routes_match={routes_match} dump_out_match={dump_out_match} diffs={diffs} first_diff={first_diff:?} max_abs={:.6} rel_l2={:.6} cos={:.6} forced_us={forced_us:.1} routed_sha={} forced_sha={}",
+                        "  [REPLAY] blk={blk_idx:02} T={t:<4} status={status} verified={verified} routes_match={routes_match} dump_out_match={dump_out_match} served_out_match={served_out_match:?} diffs={diffs} first_diff={first_diff:?} max_abs={:.6} rel_l2={:.6} cos={:.6} forced_us={forced_us:.1} routed_sha={} forced_sha={}",
                         stats.max_abs,
                         stats.rel_l2,
                         stats.cos,
@@ -960,7 +1005,7 @@ pub fn run_v2_route_census(
                     }
                     if !verified {
                         return Err(format!(
-                            "forced replay MISMATCH on matching routes: blk={blk_idx:02} T={t} diffs={diffs} first_diff={first_diff:?} dump_out_match={dump_out_match} routed_sha={} forced_sha={} dump_sha={}",
+                            "forced replay MISMATCH on matching routes: blk={blk_idx:02} T={t} diffs={diffs} first_diff={first_diff:?} dump_out_match={dump_out_match} served_out_match={served_out_match:?} routed_sha={} forced_sha={} dump_sha={}",
                             snap.meta.output_sha256,
                             forced_snap.meta.output_sha256,
                             dump_snap.meta.output_sha256,

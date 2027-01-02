@@ -857,6 +857,8 @@ impl DirectStageBackend {
         let stage_order = self.stage_order;
         let mut routes = self.routes.as_mut();
         let mut v2_kind = None;
+        let want_capture_sched = self.served_route_capture.is_some();
+        let mut captured_sched: Option<route_capture::CapturedV2SchedInfo> = None;
         let mut build = || admit_secondary_wide_moe_with_reserve(
             optional_secondary,
             &mut live.session,
@@ -876,6 +878,9 @@ impl DirectStageBackend {
                     moe_sram,
                 )?;
                 v2_kind = v2_spans.map(|_| V2MoeProgramKind::of(sub_rows, sched.has_v2_compact()));
+                if want_capture_sched {
+                    captured_sched = route_capture::CapturedV2SchedInfo::from_schedule(&sched);
+                }
                 if let Some(p) = packed {
                     return p.prepare_wide(
                         session,
@@ -927,6 +932,10 @@ impl DirectStageBackend {
         );
         self.wide_moe_v2_kinds
             .retain(|k, _| self.wide_moe_cache.contains(k));
+        if let Some(cap) = self.served_route_capture.as_mut() {
+            cap.retain_keys(|k| self.wide_moe_cache.contains(k));
+            cap.note_compiled_sched(key, captured_sched)?;
+        }
         inserted("prewarm wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
         #[cfg(feature = "rapid-stage")]
         self.rapid_wide_moe_kernels.insert(key, rapid_recorded);
@@ -1068,9 +1077,10 @@ impl DirectStageBackend {
             ExpertClass::Writing => crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
         };
         let pair_caps = self.mme_pair_caps;
+        let want_capture_sched = self.served_route_capture.is_some();
         let compile_dags = |session: &mut DagSession,
                             routes: Option<&mut Routes>|
-         -> Result<(Vec<PreparedDag>, Option<V2MoeProgramKind>), String> {
+         -> Result<(Vec<PreparedDag>, Option<V2MoeProgramKind>, Option<route_capture::CapturedV2SchedInfo>), String> {
             let sched = open_wide_moe_schedule_with_caps(
                 expert_class,
                 &m_cfg,
@@ -1085,6 +1095,11 @@ impl DirectStageBackend {
                 self.arena.moe_sram,
             )?;
             let v2_kind = v2_spans.map(|_| V2MoeProgramKind::of(sub_rows, sched.has_v2_compact()));
+            let cap_info = if want_capture_sched {
+                route_capture::CapturedV2SchedInfo::from_schedule(&sched)
+            } else {
+                None
+            };
             if let Some(p) = self.arena.packed.as_ref().filter(|_| self.arena.formats.lbf16_trunk) {
                 let dags = p.prepare_wide(
                     session,
@@ -1096,7 +1111,7 @@ impl DirectStageBackend {
                     [r_block_in, r_post_mixer, r_out],
                     self.stage_order,
                 )?;
-                return Ok((dags, v2_kind));
+                return Ok((dags, v2_kind, cap_info));
             }
             let mut dags = Vec::with_capacity(sched.program_count());
             let built = sched.prefill_groups(self.prefill_chain).try_for_each(|group| {
@@ -1118,7 +1133,7 @@ impl DirectStageBackend {
                     .map_err(|e| format!("verify WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"))
             });
             match built {
-                Ok(()) => Ok((dags, v2_kind)),
+                Ok(()) => Ok((dags, v2_kind, cap_info)),
                 Err(e) => Err(undone(e, release(session, dags))),
             }
         };
@@ -1154,7 +1169,7 @@ impl DirectStageBackend {
                 let t_p0 = Instant::now();
                 #[cfg(feature = "rapid-stage")]
                 let mut rapid_recorded = BTreeMap::new();
-                let (dags, v2_kind) = prepare_stage_program(
+                let (dags, v2_kind, cap_info) = prepare_stage_program(
                     live, self.arena.rank, "wide_moe", self.profile_enabled,
                     &mut self.wide_moe_cache, &mut self.prefill_cache,
                     &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
@@ -1182,6 +1197,10 @@ impl DirectStageBackend {
                 );
                 self.wide_moe_v2_kinds
                     .retain(|k, _| self.wide_moe_cache.contains(k));
+                if let Some(cap) = self.served_route_capture.as_mut() {
+                    cap.retain_keys(|k| self.wide_moe_cache.contains(k));
+                    cap.note_compiled_sched(key, cap_info)?;
+                }
                 inserted("wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
                 if let Some(kind) = v2_kind {
                     self.wide_moe_v2_kinds.insert(key, kind);
@@ -1217,6 +1236,23 @@ impl DirectStageBackend {
                 true,
                 &refs,
             )?;
+            if from == 0 && upto == dags_len {
+                if let (Some(cap), Some(tile_ctx)) = (self.served_route_capture.as_mut(), self.active_served_tile) {
+                    if cap.should_capture(block_idx, expert_class, tile_ctx.cur_pos, sub_rows) {
+                        let (Some(v2_plan), Some(v2_sp)) = (self.moe_v2_plans.get(&block_idx), v2_spans) else {
+                            return Err(format!("served route capture missing V2 plan on block {block_idx}"));
+                        };
+                        let info = cap.sched_info(&key).ok_or_else(|| {
+                            format!("served route capture missing compiled V2 schedule info for block {block_idx} T={sub_rows}")
+                        })?;
+                        cap.capture_after_run(
+                            live, self.routes.as_ref(), &self.spec, self.arena.rank, block_idx,
+                            m_cfg.dim, m_cfg.num_streams,
+                            tile_ctx, sub_rows, v2_plan, v2_sp, info, r_block_in, r_post_mixer, r_out,
+                        )?;
+                    }
+                }
+            }
             if from == 0 {
                 if let Some(&kind) = self.wide_moe_v2_kinds.get(&key) {
                     self.v2_moe_selection.of_mut(expert_class).note_executed(kind, 1);
@@ -1230,7 +1266,7 @@ impl DirectStageBackend {
         // Programs that do not stay: compile, run, release.
         // Only ever asked for as a whole: `one` needs the programs to stay.
         let t_p0 = Instant::now();
-        let (dags, v2_kind) = prepare_stage_program(
+        let (dags, v2_kind, cap_info) = prepare_stage_program(
             live, self.arena.rank, "wide_moe_uncached", self.profile_enabled,
             &mut self.wide_moe_cache, &mut self.prefill_cache,
             &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
@@ -1244,12 +1280,26 @@ impl DirectStageBackend {
         }
         let t_p1 = Instant::now();
         let refs: Vec<&PreparedDag> = dags.iter().collect();
-        let run_res = live.run_sequence_guarded(
+        let mut run_res = live.run_sequence_guarded(
             &format!("wide_moe_uncached_blk{block_idx}_T{sub_rows}"),
             &sram_ranges,
             true,
             &refs,
         );
+        if run_res.is_ok() {
+            if let (Some(cap), Some(tile_ctx)) = (self.served_route_capture.as_mut(), self.active_served_tile) {
+                if cap.should_capture(block_idx, expert_class, tile_ctx.cur_pos, sub_rows) {
+                    run_res = match (self.moe_v2_plans.get(&block_idx), v2_spans, cap_info) {
+                        (Some(v2_plan), Some(v2_sp), Some(info)) => cap.capture_after_run(
+                            live, self.routes.as_ref(), &self.spec, self.arena.rank, block_idx,
+                            m_cfg.dim, m_cfg.num_streams,
+                            tile_ctx, sub_rows, v2_plan, v2_sp, info, r_block_in, r_post_mixer, r_out,
+                        ),
+                        _ => Err(format!("served route capture missing V2 plan or schedule info on uncached block {block_idx}")),
+                    };
+                }
+            }
+        }
         let t_p2 = Instant::now();
         let n_dags = dags.len() as u32;
         let rel_res = release(&mut live.session, dags).map_err(|e| format!("release uncached WideMoe: {e}"));
@@ -1649,7 +1699,10 @@ impl DirectStageBackend {
                 let mp_clone = mp.clone();
                 let fsl_copy = *fsl;
                 let run_before = self.step_profile.run_us;
-                self.run_cached_wide_moe(
+                if self.served_route_capture.is_some() {
+                    self.active_served_tile = Some(route_capture::ActiveServedTile { cur_pos, valid_rows });
+                }
+                let wm_res = self.run_cached_wide_moe(
                     wm.block_idx,
                     &mp_clone,
                     fsl_copy,
@@ -1660,7 +1713,9 @@ impl DirectStageBackend {
                     wm.r_out,
                     wm.work_base,
                     between,
-                )?;
+                );
+                self.active_served_tile = None;
+                wm_res?;
                 self.step_profile.moe_us += (self.step_profile.run_us - run_before).max(0.0);
                 step_idx += 1;
             }

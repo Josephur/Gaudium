@@ -98,6 +98,8 @@ impl DirectStageBackend {
         let explicit = requested.is_some() || stage_order.is_some();
         let bypass_decode_cache = std::env::var("GAUDIUM_NEMO_NO_DECODE_CACHE")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let served_route_capture_spec =
+            crate::engine::nemochonk::experts::route_census::served_route_capture_from_env()?;
         let stage_order = StageOrder::resolve(stage_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), bf16_join, &formats, mixed_join)?;
         check_v2_overlap(want_v2_moe)?;
         let mut prefill_options = PrefillOptions::for_load(arena.world_size, arena.lanes, arena.border_rows, &formats)?;
@@ -628,6 +630,24 @@ impl DirectStageBackend {
 
         let (_, packed_pages) = trunk_page_shares(arena.lanes);
         let mtp_capacity = MtpProgramKey::capacity_for_lanes(arena.lanes);
+        let served_route_capture = match route_capture::ServedRouteCapture::from_parsed_for_stage(
+            served_route_capture_spec,
+            &arena,
+            model_dir,
+            &moe_v2_plans,
+        ) {
+            Ok(cap) => cap,
+            Err(e) => {
+                let close_res = {
+                    let mut guard = shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+                    match guard.take() {
+                        Some(live) => live.session.close().map_err(|ce| ce.to_string()),
+                        None => Ok(()),
+                    }
+                };
+                return Err(direct_owner::load_failed(e, close_res));
+            }
+        };
         let mut backend = Self {
             spec,
             arena,
@@ -692,6 +712,8 @@ impl DirectStageBackend {
             return_head_logits_f32: true,
             take_head_lists: false,
             steps_in_tile: Vec::new(),
+            served_route_capture,
+            active_served_tile: None,
             #[cfg(feature = "rapid-stage")]
             rapid_prefill_donors: Vec::new(),
             #[cfg(feature = "rapid-stage")]

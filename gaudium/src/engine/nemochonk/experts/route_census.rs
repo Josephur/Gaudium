@@ -7,6 +7,7 @@
 //! against all structural invariants and a CPU reconstruction matching
 //! `kernels/tpc/v2_route_plan_gaudi2.c`.
 
+use crate::checkpoint_id::hash_text;
 use crate::decisions::{
     v2_moe_chunk_route_words, v2_moe_route_word, v2_moe_wave_route_off,
 };
@@ -373,18 +374,663 @@ pub struct V2RouteCensus {
     pub correction_hits: Option<CorrectionHitSummary>,
 }
 
+pub const SERVED_ROUTE_CAPTURE_ENV: &str = "GAUDIUM_NEMO_SERVED_ROUTE_CAPTURE";
+
+/// `input_source` marker written for real served prefill captures that include `r_block_in` and
+/// `r_post_mixer` (and optional `r_out`) in a companion `NCSVACT1` bundle.
+pub const INPUT_SOURCE_SERVED_PREFILL_PM: &str = "served_prefill_pm";
+
+/// `input_source` marker written for lightweight served prefill counts-only captures (`inputs=0`).
+pub const INPUT_SOURCE_SERVED_PREFILL_COUNTS_ONLY: &str = "served_prefill_counts_only";
+
+/// Magic bytes, format version, flags, and fixed header size for companion activation bundles.
+pub const SERVED_ACT_BUNDLE_MAGIC: &[u8; 8] = b"NCSVACT1";
+pub const SERVED_ACT_BUNDLE_VERSION: u32 = 1;
+pub const SERVED_ACT_FLAG_HAS_OUT: u32 = 1;
+pub const SERVED_ACT_HEADER_BYTES: usize = 220;
+
+/// Default byte cap (`512 MiB`) for one served prefill tile's companion activation bundle
+/// (fits one full 4,096-row Flash tile: `3 * 128 MiB = 384 MiB` plus header).
+pub const DEFAULT_SERVED_ACT_MAX_BYTES: u64 = 512 << 20;
+
+pub fn sha256_bytes_raw(bytes: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize()
+}
+
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    hex_encode(&sha256_bytes_raw(bytes))
+}
+
+pub fn decode_sha256_hex(s: &str) -> Result<[u8; 32], String> {
+    if !is_sha256_hex(s) {
+        return Err(format!("invalid sha256 hex digest {s:?}"));
+    }
+    let b = s.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(b[i * 2])?;
+        let lo = hex_nibble(b[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => Err(format!("invalid lowercase hex byte {b:#x}")),
+    }
+}
+
+/// Fast digest of checkpoint metadata (`params.json` + safetensors index JSON(s)).
+/// Shard payloads are bound via the index together with uploaded `exp_meta` / `w2_ovf_idx`.
+pub fn checkpoint_index_digest(dir: &Path) -> Result<String, String> {
+    let mut h = Sha256::new();
+    h.update(b"NCV2CKPTIDX1\0");
+    hash_text(&mut h, &dir.join("params.json")).map_err(|e| format!("hash params.json: {e}"))?;
+    let cons = dir.join("consolidated.safetensors.index.json");
+    let model = dir.join("model.safetensors.index.json");
+    let mut any = false;
+    for p in [&cons, &model] {
+        if p.is_file() {
+            hash_text(&mut h, p).map_err(|e| format!("hash {}: {e}", p.display()))?;
+            any = true;
+        }
+    }
+    if !any {
+        return Err(format!(
+            "missing safetensors index JSON under {} (expected consolidated.safetensors.index.json or model.safetensors.index.json)",
+            dir.display()
+        ));
+    }
+    Ok(hex_encode(&h.finalize()))
+}
+
+/// Computes the per-block checkpoint/packer digest shared by served capture and one-card replay.
+#[allow(clippy::too_many_arguments)]
+pub fn block_checkpoint_digest_fields(
+    ckpt_index_digest: &str,
+    blk_idx: usize,
+    d_exp_live: u32,
+    w1_total_tiles: u32,
+    w1_tiles_lo: u32,
+    w1_tiles_hi: u32,
+    w2_pairs_lo: u32,
+    w2_pairs_hi: u32,
+    w2_ovf_entries: u32,
+    has_ovf: bool,
+    total_bytes: u64,
+    saved_bytes: u64,
+    exp_meta: &[i32],
+    ovf_idx: &[i32],
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"NCV2BLK1\0");
+    h.update_str(ckpt_index_digest);
+    h.update_u64(blk_idx as u64);
+    for v in [
+        d_exp_live,
+        w1_total_tiles,
+        w1_tiles_lo,
+        w1_tiles_hi,
+        w2_pairs_lo,
+        w2_pairs_hi,
+        w2_ovf_entries,
+        u32::from(has_ovf),
+    ] {
+        h.update_u64(u64::from(v));
+    }
+    h.update_u64(total_bytes);
+    h.update_u64(saved_bytes);
+    h.update_u64(exp_meta.len() as u64);
+    for &x in exp_meta {
+        h.update(&x.to_le_bytes());
+    }
+    h.update_u64(ovf_idx.len() as u64);
+    for &x in ovf_idx {
+        h.update(&x.to_le_bytes());
+    }
+    hex_encode(&h.finalize())
+}
+
+/// Parsed selector for opt-in served prefill route capture (`GAUDIUM_NEMO_SERVED_ROUTE_CAPTURE`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedRouteCaptureSpec {
+    pub rank: usize,
+    pub block_idx: usize,
+    pub tile_occurrence: usize,
+    pub pos: Option<u64>,
+    pub rows: Option<u32>,
+    pub mode: RouteCaptureMode,
+    pub save_inputs: bool,
+    pub out_dir: PathBuf,
+    pub max_bytes: u64,
+    pub experiment: String,
+}
+
+/// Parses `GAUDIUM_NEMO_SERVED_ROUTE_CAPTURE` (`key=val,key=val`).
+pub fn parse_served_route_capture_spec(spec: &str) -> Result<ServedRouteCaptureSpec, String> {
+    let mut rank: Option<usize> = None;
+    let mut block_idx: Option<usize> = None;
+    let mut tile_occurrence: usize = 0;
+    let mut pos: Option<u64> = None;
+    let mut rows: Option<u32> = None;
+    let mut mode: Option<RouteCaptureMode> = None;
+    let mut save_inputs: Option<bool> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut max_bytes: u64 = DEFAULT_SERVED_ACT_MAX_BYTES;
+    let mut experiment = String::new();
+    let mut seen: BTreeMap<&str, ()> = BTreeMap::new();
+
+    if spec.trim().is_empty() {
+        return Err(format!("{SERVED_ROUTE_CAPTURE_ENV} must not be empty when set"));
+    }
+    for entry in spec.split(',') {
+        let (k, v) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("{SERVED_ROUTE_CAPTURE_ENV} entry {entry:?} missing '='"))?;
+        let k = k.trim();
+        let v = v.trim();
+        if k.is_empty() || v.is_empty() {
+            return Err(format!(
+                "{SERVED_ROUTE_CAPTURE_ENV} entry {entry:?} has empty key or value"
+            ));
+        }
+        if seen.insert(k, ()).is_some() {
+            return Err(format!("duplicate key {k:?} in {SERVED_ROUTE_CAPTURE_ENV}"));
+        }
+        match k {
+            "rank" => {
+                rank = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid rank {v:?} in {SERVED_ROUTE_CAPTURE_ENV}"))?,
+                );
+            }
+            "block" => {
+                block_idx = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid block {v:?} in {SERVED_ROUTE_CAPTURE_ENV}"))?,
+                );
+            }
+            "tile" => {
+                tile_occurrence = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid tile {v:?} in {SERVED_ROUTE_CAPTURE_ENV}"))?;
+            }
+            "pos" => {
+                pos = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("invalid pos {v:?} in {SERVED_ROUTE_CAPTURE_ENV}"))?,
+                );
+            }
+            "rows" => {
+                let r = v
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid rows {v:?} in {SERVED_ROUTE_CAPTURE_ENV}"))?;
+                if r == 0 {
+                    return Err(format!("rows must be > 0 in {SERVED_ROUTE_CAPTURE_ENV}"));
+                }
+                rows = Some(r);
+            }
+            "mode" => mode = Some(RouteCaptureMode::parse(v)?),
+            "inputs" => {
+                save_inputs = Some(match v {
+                    "0" | "false" => false,
+                    "1" | "true" => true,
+                    other => {
+                        return Err(format!(
+                            "invalid inputs {other:?} in {SERVED_ROUTE_CAPTURE_ENV}; expected 0 or 1"
+                        ));
+                    }
+                });
+            }
+            "out" => out_dir = Some(PathBuf::from(v)),
+            "max_bytes" => {
+                let b = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid max_bytes {v:?} in {SERVED_ROUTE_CAPTURE_ENV}"))?;
+                if b < SERVED_ACT_HEADER_BYTES as u64 {
+                    return Err(format!(
+                        "max_bytes {b} must be >= {SERVED_ACT_HEADER_BYTES} in {SERVED_ROUTE_CAPTURE_ENV}"
+                    ));
+                }
+                max_bytes = b;
+            }
+            "experiment" => {
+                if v.contains('\n') || v.contains('\r') {
+                    return Err("experiment label must not contain newlines".into());
+                }
+                experiment = v.to_owned();
+            }
+            other => {
+                return Err(format!(
+                    "unknown {SERVED_ROUTE_CAPTURE_ENV} key {other:?} (supported: rank, block, tile, pos, rows, mode, inputs, out, max_bytes, experiment)"
+                ));
+            }
+        }
+    }
+
+    let rank = rank.ok_or_else(|| format!("{SERVED_ROUTE_CAPTURE_ENV} requires rank=<idx>"))?;
+    let block_idx =
+        block_idx.ok_or_else(|| format!("{SERVED_ROUTE_CAPTURE_ENV} requires block=<idx>"))?;
+    let out_dir =
+        out_dir.ok_or_else(|| format!("{SERVED_ROUTE_CAPTURE_ENV} requires out=<dir>"))?;
+    let mode = mode.unwrap_or(RouteCaptureMode::Full);
+    let save_inputs = match (mode, save_inputs) {
+        (RouteCaptureMode::Counts, Some(true)) => {
+            return Err(format!(
+                "{SERVED_ROUTE_CAPTURE_ENV}: inputs=1 requires mode=full"
+            ));
+        }
+        (RouteCaptureMode::Counts, None) => false,
+        (RouteCaptureMode::Full, Some(b)) => b,
+        (RouteCaptureMode::Full, None) => true,
+        (RouteCaptureMode::Counts, Some(false)) => false,
+    };
+    Ok(ServedRouteCaptureSpec {
+        rank,
+        block_idx,
+        tile_occurrence,
+        pos,
+        rows,
+        mode,
+        save_inputs,
+        out_dir,
+        max_bytes,
+        experiment,
+    })
+}
+
+/// Reads and validates `GAUDIUM_NEMO_SERVED_ROUTE_CAPTURE`, returning `Ok(None)` when unset.
+pub fn served_route_capture_from_env() -> Result<Option<ServedRouteCaptureSpec>, String> {
+    match std::env::var_os(SERVED_ROUTE_CAPTURE_ENV) {
+        None => Ok(None),
+        Some(raw) => {
+            let s = raw
+                .to_str()
+                .ok_or_else(|| format!("{SERVED_ROUTE_CAPTURE_ENV} must be valid UTF-8"))?;
+            if s.trim().is_empty() {
+                return Ok(None);
+            }
+            parse_served_route_capture_spec(s).map(Some)
+        }
+    }
+}
+
+/// Fixed header for a companion `NCSVACT1` served prefill activation bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedActBundleHeader {
+    pub version: u32,
+    pub rows: u32,
+    pub valid_rows: u32,
+    pub dim: u32,
+    pub num_streams: u32,
+    pub block_idx: u32,
+    pub rank: u32,
+    pub pos: u64,
+    pub flags: u32,
+    pub plan_digest: [u8; 32],
+    pub checkpoint_digest: [u8; 32],
+    pub bi_sha256: [u8; 32],
+    pub pm_sha256: [u8; 32],
+    pub out_sha256: [u8; 32],
+    pub payload_bytes: u64,
+}
+
+impl ServedActBundleHeader {
+    pub fn has_out(&self) -> bool {
+        (self.flags & SERVED_ACT_FLAG_HAS_OUT) != 0
+    }
+}
+
+/// Decoded and digest-verified served prefill activation bundle (`r_block_in`, `r_post_mixer`,
+/// and optional served `r_out`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedActBundle {
+    pub header: ServedActBundleHeader,
+    pub bi: Vec<u8>,
+    pub pm: Vec<u8>,
+    pub out: Option<Vec<u8>>,
+}
+
+// TODO(proof #1217): rows * dim * num_streams * 2 is computed with checked arithmetic and
+// matches the exact BF16 byte size of each stream tensor.
+fn served_stream_bytes(rows: u32, dim: u32, num_streams: u32) -> Result<u64, String> {
+    u64::from(rows)
+        .checked_mul(u64::from(dim))
+        .and_then(|v| v.checked_mul(u64::from(num_streams)))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| "served activation stream byte size overflow".to_string())
+}
+
+/// Encodes one served prefill tile's `r_block_in`, `r_post_mixer`, and optional `r_out` into a
+/// self-describing `NCSVACT1` byte buffer bound to `plan_digest` and `checkpoint_digest`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_served_act_bundle(
+    rows: u32,
+    valid_rows: u32,
+    dim: u32,
+    num_streams: u32,
+    block_idx: usize,
+    rank: usize,
+    pos: u64,
+    plan_digest_hex: &str,
+    checkpoint_digest_hex: &str,
+    bi: &[u8],
+    pm: &[u8],
+    out: Option<&[u8]>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if rows == 0 || valid_rows == 0 || valid_rows > rows {
+        return Err(format!(
+            "invalid served activation row counts rows={rows} valid_rows={valid_rows}"
+        ));
+    }
+    if dim == 0 || num_streams == 0 {
+        return Err(format!("invalid stream dims dim={dim} num_streams={num_streams}"));
+    }
+    let block_u32 = u32::try_from(block_idx).map_err(|_| "block_idx overflows u32")?;
+    let rank_u32 = u32::try_from(rank).map_err(|_| "rank overflows u32")?;
+    let stream_bytes = served_stream_bytes(rows, dim, num_streams)?;
+    if bi.len() as u64 != stream_bytes || pm.len() as u64 != stream_bytes {
+        return Err(format!(
+            "served activation bi/pm sizes ({}, {}) != expected {stream_bytes}",
+            bi.len(),
+            pm.len()
+        ));
+    }
+    if let Some(o) = out {
+        if o.len() as u64 != stream_bytes {
+            return Err(format!(
+                "served activation out size {} != expected {stream_bytes}",
+                o.len()
+            ));
+        }
+    }
+    let payload_bytes = stream_bytes
+        .checked_mul(if out.is_some() { 3 } else { 2 })
+        .ok_or("served activation payload size overflow")?;
+    let total_bytes = (SERVED_ACT_HEADER_BYTES as u64)
+        .checked_add(payload_bytes)
+        .ok_or("served activation total size overflow")?;
+    if total_bytes > max_bytes {
+        return Err(format!(
+            "served activation bundle size {total_bytes} B exceeds max_bytes={max_bytes} B"
+        ));
+    }
+    let plan_digest = decode_sha256_hex(plan_digest_hex)?;
+    let checkpoint_digest = decode_sha256_hex(checkpoint_digest_hex)?;
+    let bi_sha = sha256_bytes_raw(bi);
+    let pm_sha = sha256_bytes_raw(pm);
+    let (flags, out_sha) = match out {
+        Some(o) => (SERVED_ACT_FLAG_HAS_OUT, sha256_bytes_raw(o)),
+        None => (0u32, [0u8; 32]),
+    };
+
+    let mut buf = Vec::with_capacity(total_bytes as usize);
+    buf.extend_from_slice(SERVED_ACT_BUNDLE_MAGIC);
+    buf.extend_from_slice(&SERVED_ACT_BUNDLE_VERSION.to_le_bytes());
+    buf.extend_from_slice(&rows.to_le_bytes());
+    buf.extend_from_slice(&valid_rows.to_le_bytes());
+    buf.extend_from_slice(&dim.to_le_bytes());
+    buf.extend_from_slice(&num_streams.to_le_bytes());
+    buf.extend_from_slice(&block_u32.to_le_bytes());
+    buf.extend_from_slice(&rank_u32.to_le_bytes());
+    buf.extend_from_slice(&pos.to_le_bytes());
+    buf.extend_from_slice(&flags.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&plan_digest);
+    buf.extend_from_slice(&checkpoint_digest);
+    buf.extend_from_slice(&bi_sha);
+    buf.extend_from_slice(&pm_sha);
+    buf.extend_from_slice(&out_sha);
+    buf.extend_from_slice(&payload_bytes.to_le_bytes());
+    debug_assert_eq!(buf.len(), SERVED_ACT_HEADER_BYTES);
+    buf.extend_from_slice(bi);
+    buf.extend_from_slice(pm);
+    if let Some(o) = out {
+        buf.extend_from_slice(o);
+    }
+    Ok(buf)
+}
+
+/// Strictly decodes and verifies an `NCSVACT1` activation bundle (header, exact length, SHA-256).
+// TODO(proof #1217): every slice offset is checked against total buffer length and exact
+// payload_bytes derived from checked rows * dim * num_streams * 2.
+pub fn decode_and_verify_served_act_bundle(bytes: &[u8]) -> Result<ServedActBundle, String> {
+    if bytes.len() < SERVED_ACT_HEADER_BYTES {
+        return Err(format!(
+            "served activation bundle too short ({} B < header {SERVED_ACT_HEADER_BYTES} B)",
+            bytes.len()
+        ));
+    }
+    if &bytes[0..8] != SERVED_ACT_BUNDLE_MAGIC {
+        return Err("served activation bundle has invalid magic".into());
+    }
+    let rd_u32 = |off: usize| u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+    let rd_u64 = |off: usize| {
+        u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ])
+    };
+    let rd_32 = |off: usize| {
+        let mut a = [0u8; 32];
+        a.copy_from_slice(&bytes[off..off + 32]);
+        a
+    };
+    let version = rd_u32(8);
+    if version != SERVED_ACT_BUNDLE_VERSION {
+        return Err(format!(
+            "unsupported served activation bundle version {version} (expected {SERVED_ACT_BUNDLE_VERSION})"
+        ));
+    }
+    let rows = rd_u32(12);
+    let valid_rows = rd_u32(16);
+    let dim = rd_u32(20);
+    let num_streams = rd_u32(24);
+    let block_idx = rd_u32(28);
+    let rank = rd_u32(32);
+    let pos = rd_u64(36);
+    let flags = rd_u32(44);
+    let reserved = rd_u32(48);
+    if reserved != 0 {
+        return Err(format!("served activation bundle reserved field must be 0, got {reserved}"));
+    }
+    if (flags & !SERVED_ACT_FLAG_HAS_OUT) != 0 {
+        return Err(format!("served activation bundle has unknown flags {flags:#x}"));
+    }
+    if rows == 0 || valid_rows == 0 || valid_rows > rows || dim == 0 || num_streams == 0 {
+        return Err(format!(
+            "invalid served activation bundle geometry rows={rows} valid_rows={valid_rows} dim={dim} s={num_streams}"
+        ));
+    }
+    let plan_digest = rd_32(52);
+    let checkpoint_digest = rd_32(84);
+    let bi_sha256 = rd_32(116);
+    let pm_sha256 = rd_32(148);
+    let out_sha256 = rd_32(180);
+    let payload_bytes = rd_u64(212);
+
+    let has_out = (flags & SERVED_ACT_FLAG_HAS_OUT) != 0;
+    let stream_bytes = served_stream_bytes(rows, dim, num_streams)?;
+    let want_payload = stream_bytes
+        .checked_mul(if has_out { 3 } else { 2 })
+        .ok_or("served activation bundle payload overflow")?;
+    if payload_bytes != want_payload {
+        return Err(format!(
+            "served activation bundle payload_bytes {payload_bytes} != expected {want_payload}"
+        ));
+    }
+    let want_total = (SERVED_ACT_HEADER_BYTES as u64)
+        .checked_add(want_payload)
+        .ok_or("served activation bundle total overflow")?;
+    if bytes.len() as u64 != want_total {
+        return Err(format!(
+            "served activation bundle length {} B != expected {want_total} B",
+            bytes.len()
+        ));
+    }
+    let sb = stream_bytes as usize;
+    let bi_off = SERVED_ACT_HEADER_BYTES;
+    let pm_off = bi_off + sb;
+    let bi = &bytes[bi_off..pm_off];
+    let pm = &bytes[pm_off..pm_off + sb];
+    if sha256_bytes_raw(bi) != bi_sha256 {
+        return Err("served activation bundle bi_sha256 mismatch".into());
+    }
+    if sha256_bytes_raw(pm) != pm_sha256 {
+        return Err("served activation bundle pm_sha256 mismatch".into());
+    }
+    let out = if has_out {
+        let o = &bytes[pm_off + sb..pm_off + 2 * sb];
+        if sha256_bytes_raw(o) != out_sha256 {
+            return Err("served activation bundle out_sha256 mismatch".into());
+        }
+        Some(o.to_vec())
+    } else {
+        if out_sha256 != [0u8; 32] {
+            return Err("served activation bundle without has_out flag has non-zero out_sha256".into());
+        }
+        None
+    };
+
+    Ok(ServedActBundle {
+        header: ServedActBundleHeader {
+            version,
+            rows,
+            valid_rows,
+            dim,
+            num_streams,
+            block_idx,
+            rank,
+            pos,
+            flags,
+            plan_digest,
+            checkpoint_digest,
+            bi_sha256,
+            pm_sha256,
+            out_sha256,
+            payload_bytes,
+        },
+        bi: bi.to_vec(),
+        pm: pm.to_vec(),
+        out,
+    })
+}
+
+/// Writes an encoded `NCSVACT1` activation bundle without overwriting any existing file.
+pub fn write_served_act_bundle_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            format!(
+                "create served activation bundle {} (refusing overwrite): {e}",
+                path.display()
+            )
+        })?;
+    f.write_all(bytes)
+        .map_err(|e| format!("write served activation bundle {}: {e}", path.display()))
+}
+
+/// Reads and strictly verifies an `NCSVACT1` activation bundle from disk within `max_bytes`.
+pub fn load_and_verify_served_act_bundle_file(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<ServedActBundle, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("stat served activation bundle {}: {e}", path.display()))?;
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "served activation bundle {} is {} B > max_bytes={max_bytes} B",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let bytes = fs::read(path)
+        .map_err(|e| format!("read served activation bundle {}: {e}", path.display()))?;
+    decode_and_verify_served_act_bundle(&bytes)
+}
+
+/// Verifies that a decoded `NCSVACT1` bundle matches the loaded/validated route dump.
+pub fn verify_bundle_against_dump(
+    bundle: &ServedActBundle,
+    snap: &V2RouteSnapshot,
+    census: &V2RouteCensus,
+) -> Result<(), String> {
+    if snap.meta.input_source != INPUT_SOURCE_SERVED_PREFILL_PM {
+        return Err(format!(
+            "route dump input_source {:?} is not {:?} (cannot replay served activation bundle)",
+            snap.meta.input_source, INPUT_SOURCE_SERVED_PREFILL_PM
+        ));
+    }
+    let h = &bundle.header;
+    if h.block_idx as usize != snap.meta.block_idx
+        || h.rows != snap.meta.rows
+        || h.valid_rows != snap.meta.valid_rows
+    {
+        return Err(format!(
+            "served activation bundle (blk={}, rows={}, valid={}) does not match dump (blk={}, rows={}, valid={})",
+            h.block_idx, h.rows, h.valid_rows, snap.meta.block_idx, snap.meta.rows, snap.meta.valid_rows
+        ));
+    }
+    let plan_hex = hex_encode(&h.plan_digest);
+    if plan_hex != census.plan_digest {
+        return Err(format!(
+            "served activation bundle plan_digest {plan_hex} != dump plan_digest {}",
+            census.plan_digest
+        ));
+    }
+    let ckpt_hex = hex_encode(&h.checkpoint_digest);
+    if ckpt_hex != snap.meta.checkpoint_digest {
+        return Err(format!(
+            "served activation bundle checkpoint_digest {ckpt_hex} != dump checkpoint_digest {}",
+            snap.meta.checkpoint_digest
+        ));
+    }
+    let bi_hex = hex_encode(&h.bi_sha256);
+    if bi_hex != snap.meta.input_bi_sha256 {
+        return Err(format!(
+            "served activation bundle bi_sha256 {bi_hex} != dump input_bi_sha256 {}",
+            snap.meta.input_bi_sha256
+        ));
+    }
+    let pm_hex = hex_encode(&h.pm_sha256);
+    if pm_hex != snap.meta.input_mx_sha256 {
+        return Err(format!(
+            "served activation bundle pm_sha256 {pm_hex} != dump input_mx_sha256 {}",
+            snap.meta.input_mx_sha256
+        ));
+    }
+    if h.has_out() {
+        let out_hex = hex_encode(&h.out_sha256);
+        if out_hex != snap.meta.output_sha256 {
+            return Err(format!(
+                "served activation bundle out_sha256 {out_hex} != dump output_sha256 {}",
+                snap.meta.output_sha256
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
-}
-
-pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex_encode(&h.finalize())
 }
 
 pub fn is_sha256_hex(s: &str) -> bool {
@@ -1407,6 +2053,7 @@ pub fn write_dump_file_new(path: &Path, snap: &V2RouteSnapshot) -> Result<(), St
 pub struct RouteCensusCliSpec {
     pub flash_dir: Option<PathBuf>,
     pub ref_dir: Option<PathBuf>,
+    pub inputs_path: Option<PathBuf>,
     pub blocks: Vec<usize>,
     pub rows: Vec<u32>,
     pub slot_h: u32,
@@ -1422,6 +2069,7 @@ pub struct RouteCensusCliSpec {
 pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, String> {
     let mut flash_dir = None;
     let mut ref_dir = None;
+    let mut inputs_path = None;
     let mut blocks: Option<Vec<usize>> = None;
     let mut rows: Option<Vec<u32>> = None;
     let mut slot_h = 32u32;
@@ -1449,6 +2097,7 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
             match k {
                 "flash" => flash_dir = Some(PathBuf::from(v)),
                 "ref" => ref_dir = Some(PathBuf::from(v)),
+                "inputs" => inputs_path = Some(PathBuf::from(v)),
                 "blocks" => {
                     let mut list = Vec::new();
                     for item in v.split(';') {
@@ -1502,7 +2151,7 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
                 }
                 other => {
                     return Err(format!(
-                        "unknown v2-route-census key {other:?} (supported: flash, ref, blocks, rows, slot_h, dispatch, mode, replay, out, experiment, valid_rows)"
+                        "unknown v2-route-census key {other:?} (supported: flash, ref, inputs, blocks, rows, slot_h, dispatch, mode, replay, out, experiment, valid_rows)"
                     ));
                 }
             }
@@ -1539,6 +2188,12 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
             }
         }
     }
+    if inputs_path.is_some() && ref_dir.is_some() {
+        return Err("inputs=<bundle> and ref=<dir> are mutually exclusive".into());
+    }
+    if inputs_path.is_some() && replay_path.is_none() {
+        return Err("inputs=<bundle> requires replay=<dump.json>".into());
+    }
     if replay_path.is_some() {
         if blocks.len() != 1 {
             return Err("replay mode requires exactly one block in blocks=<idx>".into());
@@ -1550,6 +2205,7 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
     Ok(RouteCensusCliSpec {
         flash_dir,
         ref_dir,
+        inputs_path,
         blocks,
         rows,
         slot_h,
@@ -2002,5 +2658,172 @@ mod tests {
         assert!(parse_route_census_cli_spec("replay=/tmp/r.json,blocks=11;13,rows=1024").unwrap_err().contains("exactly one block"));
         assert!(parse_route_census_cli_spec("replay=/tmp/r.json,blocks=13,rows=1;4").unwrap_err().contains("exactly one row"));
         assert!(parse_route_census_cli_spec("replay=/tmp/r.json,blocks=13").unwrap_err().contains("exactly one row"));
+        assert!(parse_route_census_cli_spec("inputs=/tmp/a.bin,blocks=13,rows=1024").unwrap_err().contains("requires replay="));
+        assert!(parse_route_census_cli_spec("inputs=/tmp/a.bin,ref=/tmp/ref,replay=/tmp/r.json,blocks=13,rows=1024").unwrap_err().contains("mutually exclusive"));
+        let with_inputs = parse_route_census_cli_spec(
+            "replay=/tmp/r.json,inputs=/tmp/a.bin,blocks=13,rows=1024,slot_h=64,dispatch=compact",
+        )
+        .expect("valid replay+inputs spec");
+        assert_eq!(with_inputs.inputs_path, Some(PathBuf::from("/tmp/a.bin")));
+        assert_eq!(with_inputs.ref_dir, None);
+        assert_eq!(with_inputs.mode, RouteCaptureMode::Counts);
+    }
+
+    #[test]
+    fn served_route_capture_spec_parser_positive_and_negative() {
+        let ok = parse_served_route_capture_spec(
+            "rank=1,block=13,tile=2,pos=4096,rows=1024,mode=full,inputs=1,out=/tmp/rc,max_bytes=1048576,experiment=s1",
+        )
+        .expect("valid served capture spec");
+        assert_eq!(ok.rank, 1);
+        assert_eq!(ok.block_idx, 13);
+        assert_eq!(ok.tile_occurrence, 2);
+        assert_eq!(ok.pos, Some(4096));
+        assert_eq!(ok.rows, Some(1024));
+        assert_eq!(ok.mode, RouteCaptureMode::Full);
+        assert!(ok.save_inputs);
+        assert_eq!(ok.out_dir, PathBuf::from("/tmp/rc"));
+        assert_eq!(ok.max_bytes, 1_048_576);
+        assert_eq!(ok.experiment, "s1");
+
+        let counts = parse_served_route_capture_spec("rank=0,block=11,mode=counts,out=/tmp/rc")
+            .expect("counts default inputs=0");
+        assert!(!counts.save_inputs);
+        assert_eq!(counts.tile_occurrence, 0);
+
+        let full_default = parse_served_route_capture_spec("rank=0,block=11,out=/tmp/rc")
+            .expect("full default inputs=1");
+        assert_eq!(full_default.mode, RouteCaptureMode::Full);
+        assert!(full_default.save_inputs);
+
+        assert!(parse_served_route_capture_spec("").is_err());
+        assert!(parse_served_route_capture_spec("block=13,out=/tmp/rc").unwrap_err().contains("rank="));
+        assert!(parse_served_route_capture_spec("rank=0,out=/tmp/rc").unwrap_err().contains("block="));
+        assert!(parse_served_route_capture_spec("rank=0,block=13").unwrap_err().contains("out="));
+        assert!(parse_served_route_capture_spec("rank=0,block=13,mode=counts,inputs=1,out=/tmp/rc").unwrap_err().contains("mode=full"));
+        assert!(parse_served_route_capture_spec("rank=0,block=13,rank=1,out=/tmp/rc").unwrap_err().contains("duplicate key"));
+        assert!(parse_served_route_capture_spec("rank=0,block=13,rows=0,out=/tmp/rc").unwrap_err().contains("rows must be > 0"));
+        assert!(parse_served_route_capture_spec("rank=0,block=13,max_bytes=16,out=/tmp/rc").unwrap_err().contains("max_bytes"));
+        assert!(parse_served_route_capture_spec("rank=0,block=13,foo=1,out=/tmp/rc").unwrap_err().contains("unknown"));
+    }
+
+    #[test]
+    fn served_act_bundle_round_trip_and_rejections() {
+        let mut meta = make_meta(16, 12, 16, RouteDispatchMode::Compact);
+        meta.input_source = INPUT_SOURCE_SERVED_PREFILL_PM.into();
+        meta.ref_rows_available = 12;
+        let dim = 8u32;
+        let s = 2u32;
+        let n = (meta.rows * dim * s * 2) as usize;
+        let bi: Vec<u8> = (0..n).map(|i| (i * 3) as u8).collect();
+        let pm: Vec<u8> = (0..n).map(|i| (i * 5 + 1) as u8).collect();
+        let out: Vec<u8> = (0..n).map(|i| (i * 7 + 2) as u8).collect();
+        meta.input_bi_sha256 = sha256_bytes_hex(&bi);
+        meta.input_mx_sha256 = sha256_bytes_hex(&pm);
+        meta.output_sha256 = sha256_bytes_hex(&out);
+        let ids: Vec<i32> = (0..16)
+            .flat_map(|r| [r % 64, (r + 1) % 64, (r + 2) % 64, (r + 3) % 64])
+            .collect();
+        let rw: Vec<f32> = (0..ids.len()).map(|i| 0.2 + i as f32 * 0.002).collect();
+        let snap = build_valid_snapshot(meta, ids, rw, None);
+        let census = validate_v2_route_snapshot(&snap, None).unwrap();
+
+        let encoded = encode_served_act_bundle(
+            snap.meta.rows,
+            snap.meta.valid_rows,
+            dim,
+            s,
+            snap.meta.block_idx,
+            1,
+            4096,
+            &census.plan_digest,
+            &snap.meta.checkpoint_digest,
+            &bi,
+            &pm,
+            Some(&out),
+            DEFAULT_SERVED_ACT_MAX_BYTES,
+        )
+        .expect("encode bundle");
+        let decoded = decode_and_verify_served_act_bundle(&encoded).expect("decode bundle");
+        assert_eq!(decoded.header.rows, 16);
+        assert_eq!(decoded.header.valid_rows, 12);
+        assert_eq!(decoded.header.rank, 1);
+        assert_eq!(decoded.header.pos, 4096);
+        assert_eq!(decoded.bi, bi);
+        assert_eq!(decoded.pm, pm);
+        assert_eq!(decoded.out.as_deref(), Some(out.as_slice()));
+        verify_bundle_against_dump(&decoded, &snap, &census).expect("bundle matches dump");
+
+        // Size cap enforcement
+        assert!(encode_served_act_bundle(
+            16, 12, dim, s, 13, 1, 0, &census.plan_digest, &snap.meta.checkpoint_digest,
+            &bi, &pm, Some(&out), SERVED_ACT_HEADER_BYTES as u64,
+        ).unwrap_err().contains("max_bytes"));
+
+        // Corrupt magic
+        let mut bad = encoded.clone();
+        bad[0] ^= 1;
+        assert!(decode_and_verify_served_act_bundle(&bad).unwrap_err().contains("magic"));
+
+        // Corrupt version
+        let mut bad = encoded.clone();
+        bad[8] = 9;
+        assert!(decode_and_verify_served_act_bundle(&bad).unwrap_err().contains("version"));
+
+        // Unknown flag
+        let mut bad = encoded.clone();
+        bad[44] |= 0x2;
+        assert!(decode_and_verify_served_act_bundle(&bad).unwrap_err().contains("flags"));
+
+        // Non-zero reserved
+        let mut bad = encoded.clone();
+        bad[48] = 1;
+        assert!(decode_and_verify_served_act_bundle(&bad).unwrap_err().contains("reserved"));
+
+        // Truncated & trailing bytes
+        assert!(decode_and_verify_served_act_bundle(&encoded[..encoded.len() - 1]).unwrap_err().contains("length"));
+        let mut bad = encoded.clone();
+        bad.push(0);
+        assert!(decode_and_verify_served_act_bundle(&bad).unwrap_err().contains("length"));
+
+        // Flipped payload byte in bi, pm, and out
+        let mut bad = encoded.clone();
+        bad[SERVED_ACT_HEADER_BYTES] ^= 1;
+        assert!(decode_and_verify_served_act_bundle(&bad).unwrap_err().contains("bi_sha256"));
+        let mut bad = encoded.clone();
+        bad[SERVED_ACT_HEADER_BYTES + n] ^= 1;
+        assert!(decode_and_verify_served_act_bundle(&bad).unwrap_err().contains("pm_sha256"));
+        let mut bad = encoded.clone();
+        bad[SERVED_ACT_HEADER_BYTES + 2 * n] ^= 1;
+        assert!(decode_and_verify_served_act_bundle(&bad).unwrap_err().contains("out_sha256"));
+
+        // Dump cross-check rejects counts-only input_source, wrong valid_rows, wrong plan_digest
+        let mut counts_snap = snap.clone();
+        counts_snap.meta.input_source = INPUT_SOURCE_SERVED_PREFILL_COUNTS_ONLY.into();
+        let counts_census = validate_v2_route_snapshot(&counts_snap, None).unwrap();
+        assert!(verify_bundle_against_dump(&decoded, &counts_snap, &counts_census).unwrap_err().contains("input_source"));
+
+        let mut bad_valid = snap.clone();
+        bad_valid.meta.valid_rows = 16;
+        let bad_valid_census = validate_v2_route_snapshot(&bad_valid, None).unwrap();
+        assert!(verify_bundle_against_dump(&decoded, &bad_valid, &bad_valid_census).unwrap_err().contains("valid"));
+
+        let mut bad_plan = census.clone();
+        bad_plan.plan_digest = sha256_bytes_hex(b"wrong-plan");
+        assert!(verify_bundle_against_dump(&decoded, &snap, &bad_plan).unwrap_err().contains("plan_digest"));
+    }
+
+    #[test]
+    fn block_checkpoint_digest_changes_on_metadata_or_ovf_change() {
+        let idx = sha256_bytes_hex(b"idx");
+        let em = vec![1i32, 2, 3, 4];
+        let ovf = vec![0i32, 0, 0, 1];
+        let a = block_checkpoint_digest_fields(&idx, 13, 512, 10, 5, 5, 8, 8, 1, true, 100, 20, &em, &ovf);
+        let b = block_checkpoint_digest_fields(&idx, 13, 512, 10, 5, 5, 8, 8, 1, true, 100, 20, &em, &ovf);
+        let c = block_checkpoint_digest_fields(&idx, 13, 512, 10, 5, 5, 8, 8, 1, true, 100, 20, &em, &[0, 0, 0, 2]);
+        let d = block_checkpoint_digest_fields(&idx, 14, 512, 10, 5, 5, 8, 8, 1, true, 100, 20, &em, &ovf);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
     }
 }
