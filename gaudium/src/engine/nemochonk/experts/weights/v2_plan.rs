@@ -49,7 +49,7 @@ pub struct V2Fp8WeightSpans {
     pub w2_r2_scale: Span,
     /// `I32 [2, d_lat / 128, E]`: `{start, count}` into `w2_ovf_meta` / `w2_ovf_w`.
     pub w2_ovf_idx: Span,
-    /// `I32 [4, w2_ovf_entries]`: `{local_n, ti, q, 0}`.
+    /// `I32 [4, w2_ovf_entries]`: `{local_n, ti, q, 0}`, or a grouped pair (`append_w2_corrections`).
     pub w2_ovf_meta: Span,
     /// `F32 [64, w2_ovf_entries]`: exact FP32 weights for `>10`-octave `w2` overflow 64-groups.
     pub w2_ovf_w: Span,
@@ -92,6 +92,9 @@ pub struct V2UploadStats {
     pub max_flushed_abs: f32,
     /// Number of `>10`-octave `w2` blocks preserved losslessly in `w2_ovf_*`.
     pub w2_ovf_blks: usize,
+    /// Outputs whose first entry is part of a grouped pair, and the pairs (#1667).
+    pub w2_grouped_rows: usize,
+    pub w2_grouped_pairs: usize,
     pub w2_ovf_entries: u32,
     pub saved_bytes: u64,
 }

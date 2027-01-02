@@ -1121,3 +1121,79 @@ fn v2_low_scale_fresh_plan_preserves_values_and_raw_ovf_in_both_layouts() {
         }
     }
 }
+
+/// An expert whose every output has the same hidden channel below the range of its row is loaded with one pair
+/// per 128 outputs, in the records the plan already holds, and the same bytes on both ways of loading.
+#[test]
+fn grouped_w2_corrections_fill_the_planned_tables_on_every_way_of_loading() {
+    use g2cf_exec::arena::Arena;
+    let (e_cnt, d_exp, d_lat) = (4usize, 512usize, 256usize);
+    let (rb1, rb2, rs2) = (d_lat / 2, d_exp / 2, d_exp / 32);
+    let fix = build_synthetic_v2_fixture_with_experts("grouped", e_cnt, d_exp, d_lat, |e, w1_c, w1_s, w2_c, w2_s| {
+        w1_s.fill(120);
+        w2_s.fill(120);
+        for j in [0usize, 64, 65] {
+            w1_c[j * rb1] = 0x02;
+        }
+        for n in 0..d_lat {
+            w2_c[n * rb2] = 0x02; // (channel 0, the row's own range)
+            w2_c[n * rb2 + 32] = if e == 2 || n % 32 == 5 { 0x33 } else { 0x0b }; // (channels 64 and 65, or 64 alone)
+            if e == 1 || e == 2 {
+                w2_s[n * rs2 + 2] = 100;
+            }
+        }
+    });
+    let scan = scan_moe_live_weights_with_threads(&fix.base_plan, &fix.block, &fix.store, 2).unwrap();
+    let packed = V2Fp8WeightsPlan::from_scan(&fix.base_plan, &scan).unwrap();
+    for plan in [&packed, &packed.expanded().unwrap()] {
+        assert_eq!(plan.w2_ovf_entries, 2 * 256);
+        let mut sync = vec![0u8; plan.total_bytes as usize];
+        let (stats, _) = emit_moe_block_weights_v2(plan, &scan, &fix.block, &fix.store, plan.total_bytes, 2, |_, at, bytes| {
+            sync[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
+            Ok(())
+        })
+        .unwrap();
+        // Expert 2 reads two channels for each output and keeps its entries.
+        assert_eq!((stats.w2_ovf_entries, stats.w2_grouped_pairs, stats.w2_grouped_rows), (512, 2, 2 * 124));
+
+        let base = Arena::hbm(0x1001_6000_0000_0000, plan.total_bytes.next_multiple_of(4096)).unwrap().backing().subspan(0, plan.total_bytes).unwrap();
+        let mut hbm = vec![0u8; plan.total_bytes as usize];
+        let limiter = V2BatchLimiter::for_threads(2);
+        direct_load::packing::run_with_chunk(
+            2,
+            64 << 10,
+            |link| {
+                link.pool(|pool| {
+                    let (s, _) = enqueue_moe_block_weights_v2_with_pool(pool, base, plan, &scan, &fix.block, &fix.store, &limiter, false, [false; 2])?;
+                    assert_eq!((s.w2_grouped_pairs, s.w2_grouped_rows), (2, 2 * 124));
+                    Ok(())
+                })
+            },
+            |piece, bytes| {
+                let off = (piece.part.address() - base.address()) as usize;
+                hbm[off..off + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let words = |slice: SpanSlice| -> Vec<i32> {
+            let range = slice.offset as usize..(slice.offset + slice.bytes) as usize;
+            assert_eq!(sync[range.clone()], hbm[range.clone()]);
+            hbm[range].chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect()
+        };
+        let (idx, meta, w) = (words(plan.w2_ovf_idx), words(plan.w2_ovf_meta), words(plan.w2_ovf_w));
+        // {start, count} are those of the single entries, so the plan, its digest and the census stay as they were.
+        assert_eq!(idx, [0, 0, 0, 0, 0, 128, 128, 128, 256, 128, 384, 128, 0, 0, 0, 0]);
+        for start in [0usize, 128] {
+            let lane = !meta[4 * start];
+            assert_eq!(meta[4 * start..4 * start + 8], [!lane, 0, 0, 6, !lane, 0, 0, 0]);
+            let pair = &w[64 * start..64 * (start + 2)];
+            for (n, &bits) in pair.iter().enumerate() {
+                assert_eq!(f32::from_bits(bits as u32), if n % 32 == 5 { 0.0 } else { -1.5 * 2f32.powi(-27) }, "{n}");
+            }
+            assert_eq!([2, 3, 4, 5].map(|p| meta[4 * (start + p)]), [5, 37, 69, 101]);
+            assert!(meta[4 * (start + 6)..4 * (start + 128)].iter().all(|&m| m == 0));
+        }
+        assert!((256..512).all(|p| meta[4 * p] == (p % 128) as i32));
+    }
+}

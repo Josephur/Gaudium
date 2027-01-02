@@ -1,6 +1,7 @@
 //! Bounded V2 packing, assembly and upload through the shared pinned pool.
 use super::*;
 use super::super::enqueue::enqueue_moe_dense_weights;
+use crate::engine::w4::append_w2_corrections;
 
 /// Attributable CPU phase timings for one V2 MoE block's expert packing and buffer assembly.
 #[derive(Clone, Copy, Debug, Default)]
@@ -262,6 +263,14 @@ impl V2BatchLimiter {
 }
 
 const V2_STREAM_BATCH: usize = 64;
+
+/// What the overflow tables of one block hold.
+#[derive(Clone, Copy, Default)]
+struct W2Counts {
+    blks: usize,
+    grouped_rows: usize,
+    pairs: usize,
+}
 
 pub(super) struct V2BlockMeta {
     w1_tbase: Vec<usize>,
@@ -546,14 +555,14 @@ fn collect_v2_batch_scales_and_ovf(
     ovf_idx: &mut [i32],
     ovf_meta: &mut Vec<i32>,
     ovf_w: &mut Vec<f32>,
-    w2_ovf_blks: &mut usize,
+    counts: &mut W2Counts,
 ) -> Result<(usize, Vec<u8>, Vec<u8>), String> {
     let half_w1_tiles: usize = packed.iter().map(|p| p.tiles_w1 as usize).sum();
     let mut c_w1_r1 = Vec::with_capacity(half_w1_tiles * 256 * 2);
     let mut c_w2_r2 = Vec::with_capacity(packed.len() * d_lat * 2);
     for (local, pe) in packed.iter_mut().enumerate() {
         let e = e_start + local;
-        *w2_ovf_blks += pe.w2_ovf_blks;
+        counts.blks += pe.w2_ovf_blks;
         // Take overflow entries out of `pe` so retained `Arc<RetainedV2Batch>` closures in `Pool`
         // never retain `V2W2OvfEntry` structs after collection.
         let by_c128 = std::mem::take(&mut pe.w2_ovf_by_c128);
@@ -566,10 +575,9 @@ fn collect_v2_batch_scales_and_ovf(
             let idx_off = (e * n_c128 + c128) * 2;
             ovf_idx[idx_off] = start;
             ovf_idx[idx_off + 1] = count;
-            for ent in entries {
-                ovf_meta.extend_from_slice(&[ent.local_n, ent.ti, ent.q, 0]);
-                ovf_w.extend_from_slice(&ent.w64);
-            }
+            let rows = append_w2_corrections(&entries, ovf_meta, ovf_w);
+            counts.grouped_rows += rows;
+            counts.pairs += usize::from(rows > 0);
         }
         if pe.l_live4 != scan.experts[e].l_live4 {
             return Err(format!("V2 expert {e} live count changed after scan"));
@@ -589,7 +597,7 @@ fn finalize_v2_ovf_tables(
     ovf_idx: &[i32],
     ovf_meta: &mut Vec<i32>,
     ovf_w: &mut Vec<f32>,
-    w2_ovf_blks: usize,
+    counts: W2Counts,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, V2UploadStats), String> {
     let raw_packed_entries = (ovf_meta.len() / 4) as u32;
     // Compare raw packed overflow count AND `has_ovf` flag BEFORE inserting the dummy 1-entry
@@ -619,7 +627,9 @@ fn finalize_v2_ovf_tables(
         w1_flushed_blks: 0,
         w2_flushed_blks: 0,
         max_flushed_abs: 0.0,
-        w2_ovf_blks,
+        w2_ovf_blks: counts.blks,
+        w2_grouped_rows: counts.grouped_rows,
+        w2_grouped_pairs: counts.pairs,
         w2_ovf_entries: if v2_plan.has_ovf { packed_ovf_entries } else { 0 },
         saved_bytes: v2_plan.saved_bytes,
     };
@@ -711,7 +721,7 @@ pub(super) fn emit_v2_pool(
             .checked_mul(64)
             .ok_or("emit_moe_block_weights_v2 ovf_w capacity overflow")?,
     );
-    let mut w2_ovf_blks = 0usize;
+    let mut counts = W2Counts::default();
     let threads = threads.max(1);
 
     // Exact half ranges for `Packed` (`[0, e_half)` and `[e_half, e_cnt)`) so odd `e_cnt` never
@@ -741,7 +751,7 @@ pub(super) fn emit_v2_pool(
             &mut ovf_idx,
             &mut ovf_meta,
             &mut ovf_w,
-            &mut w2_ovf_blks,
+            &mut counts,
         )?;
         let t0 = w1_tbase[e_start] as u64;
         phase_times.assemble_secs += t_asm.elapsed().as_secs_f64();
@@ -957,7 +967,7 @@ pub(super) fn emit_v2_pool(
     }
 
     let (ovf_idx_b, ovf_meta_b, ovf_w_b, stats) =
-        finalize_v2_ovf_tables(v2_plan, &ovf_idx, &mut ovf_meta, &mut ovf_w, w2_ovf_blks)?;
+        finalize_v2_ovf_tables(v2_plan, &ovf_idx, &mut ovf_meta, &mut ovf_w, counts)?;
     emit(
         &format!("block.{blk_idx}.v2.w2_ovf_idx"),
         v2_plan.w2_ovf_idx.offset,
@@ -1062,7 +1072,7 @@ pub(crate) fn enqueue_moe_block_weights_v2_with_pool<'env>(
             .checked_mul(64)
             .ok_or("enqueue_moe_block_weights_v2 ovf_w capacity overflow")?,
     );
-    let mut w2_ovf_blks = 0usize;
+    let mut counts = W2Counts::default();
     let allow_lookahead = pool.threads() >= 2;
 
     let enqueue_batch = |e_start: usize,
@@ -1072,7 +1082,7 @@ pub(crate) fn enqueue_moe_block_weights_v2_with_pool<'env>(
                          ovf_idx: &mut [i32],
                          ovf_meta: &mut Vec<i32>,
                          ovf_w: &mut Vec<f32>,
-                         w2_ovf_blks: &mut usize,
+                         counts: &mut W2Counts,
                          assemble_secs: &mut f64|
      -> Result<(), String> {
         let t_asm = std::time::Instant::now();
@@ -1085,7 +1095,7 @@ pub(crate) fn enqueue_moe_block_weights_v2_with_pool<'env>(
             ovf_idx,
             ovf_meta,
             ovf_w,
-            w2_ovf_blks,
+            counts,
         )?;
         let batch = Arc::new(batch);
         let t0 = w1_tbase[e_start] as u64;
@@ -1380,7 +1390,7 @@ pub(crate) fn enqueue_moe_block_weights_v2_with_pool<'env>(
                         &mut ovf_idx,
                         &mut ovf_meta,
                         &mut ovf_w,
-                        &mut w2_ovf_blks,
+                        &mut counts,
                         &mut phase_times.assemble_secs,
                     )?;
                     let (next_packed, next_s) = join_v2_pack_group(next_group, ne1 - ne0)?;
@@ -1401,7 +1411,7 @@ pub(crate) fn enqueue_moe_block_weights_v2_with_pool<'env>(
                 &mut ovf_idx,
                 &mut ovf_meta,
                 &mut ovf_w,
-                &mut w2_ovf_blks,
+                &mut counts,
                 &mut phase_times.assemble_secs,
             )?;
 
@@ -1424,7 +1434,7 @@ pub(crate) fn enqueue_moe_block_weights_v2_with_pool<'env>(
     }
 
     let (ovf_idx_b, ovf_meta_b, ovf_w_b, stats) =
-        finalize_v2_ovf_tables(&V2PoolUploadDesc::from(v2_plan), &ovf_idx, &mut ovf_meta, &mut ovf_w, w2_ovf_blks)?;
+        finalize_v2_ovf_tables(&V2PoolUploadDesc::from(v2_plan), &ovf_idx, &mut ovf_meta, &mut ovf_w, counts)?;
     for (tag, slice, bytes) in [
         ("w2_ovf_idx", v2_plan.w2_ovf_idx, ovf_idx_b),
         ("w2_ovf_meta", v2_plan.w2_ovf_meta, ovf_meta_b),

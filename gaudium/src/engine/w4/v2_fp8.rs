@@ -14,6 +14,81 @@ pub struct V2W2OvfEntry {
     pub w64: [f32; 64],
 }
 
+/// Fewer outputs than this keep their own entries. A grouped pair costs about as much as one entry.
+pub(crate) const V2_W2_GROUP_MIN_ROWS: usize = 16;
+
+/// The one activation an entry reads, as `64 * window + lane`, if its dot is exactly that product:
+/// one normal weight, and `+0.0` in the other 63 lanes.
+fn single_activation(entry: &V2W2OvfEntry) -> Option<usize> {
+    let mut lanes = entry.w64.iter().enumerate().filter(|(_, w)| w.to_bits() != 0);
+    let (lane, weight) = lanes.next()?;
+    if lanes.next().is_some()
+        || !weight.is_normal()
+        || !(0..128).contains(&entry.local_n)
+        || !(0..4).contains(&entry.q)
+    {
+        return None;
+    }
+    let window = usize::try_from(entry.ti).ok()?.checked_mul(4)? + entry.q as usize;
+    window.checked_mul(64)?.checked_add(lane)
+}
+
+/// Appends the overflow entries of one expert and one group of 128 outputs in the form
+/// `v2_comb_2row_gaudi2.c` reads, always `entries.len()` records, and returns how many outputs a
+/// grouped pair covers (0 without one).
+///
+/// Where at least [`V2_W2_GROUP_MIN_ROWS`] outputs read nothing but the same activation in their first
+/// entry, these entries become one pair of records in front, `{!lane, ti, q, n}` and `{!lane, ti, q, 0}`,
+/// whose weights are those of outputs 0..64 and 64..128 (0 for an output without one). The `n - 2`
+/// entries behind the pair keep their order, and records nobody reads are zero. The sums of an output
+/// keep their order since only its first entry moves, and two outputs never share a sum.
+// TODO(proof #1667): writes exactly entries.len() records, with 2 <= n <= entries.len() and
+// 0 <= lane < 64, and the sequence of (output, window, weights) per output equals that of `entries`.
+pub(crate) fn append_w2_corrections(
+    entries: &[V2W2OvfEntry], meta: &mut Vec<i32>, weights: &mut Vec<f32>,
+) -> usize {
+    let mut seen = [false; 128];
+    let mut coords: Vec<(usize, usize)> = Vec::new();
+    let mut first = vec![None; entries.len()];
+    if entries.len() >= V2_W2_GROUP_MIN_ROWS {
+        for (entry, slot) in entries.iter().zip(&mut first) {
+            let Some(met) = usize::try_from(entry.local_n).ok().and_then(|n| seen.get_mut(n)) else { continue };
+            if std::mem::replace(met, true) {
+                continue;
+            }
+            *slot = single_activation(entry);
+            if let Some(at) = *slot {
+                match coords.iter_mut().find(|c| c.0 == at) {
+                    Some(c) => c.1 += 1,
+                    None => coords.push((at, 1)),
+                }
+            }
+        }
+    }
+    let best = coords.into_iter().max_by_key(|&(at, rows)| (rows, std::cmp::Reverse(at)));
+    let Some((at, rows)) = best.filter(|c| c.1 >= V2_W2_GROUP_MIN_ROWS) else {
+        for e in entries {
+            meta.extend_from_slice(&[e.local_n, e.ti, e.q, 0]);
+            weights.extend_from_slice(&e.w64);
+        }
+        return 0;
+    };
+    let mut pair = [0.0f32; 128];
+    for (e, _) in entries.iter().zip(&first).filter(|(_, f)| **f == Some(at)) {
+        pair[e.local_n as usize] = e.w64[at % 64];
+    }
+    let [tag, ti, q] = [!((at % 64) as i32), (at / 256) as i32, (at / 64 % 4) as i32];
+    meta.extend_from_slice(&[tag, ti, q, (2 + entries.len() - rows) as i32, tag, ti, q, 0]);
+    weights.extend_from_slice(&pair);
+    for (e, _) in entries.iter().zip(&first).filter(|(_, f)| **f != Some(at)) {
+        meta.extend_from_slice(&[e.local_n, e.ti, e.q, 0]);
+        weights.extend_from_slice(&e.w64);
+    }
+    meta.resize(meta.len() + 4 * (rows - 2), 0);
+    weights.resize(weights.len() + 64 * (rows - 2), 0.0);
+    rows
+}
+
 /// V2 Pass 4b FP8-143 4-aligned living-row compacted weights for one MXFP4 expert:
 /// - drops dead channels (`live_j`) with zero re-quantization,
 /// - pads each non-empty `w2` 32-block to a multiple of 4 (`l_live4`) for the SLM-cached continuous

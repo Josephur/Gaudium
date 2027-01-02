@@ -32,6 +32,7 @@ pub use pack::{
     pack_mxfp4_gguf_expert_into, pack_mxfp4_safetensors_experts, pack_mxfp4_stacked,
     pack_mxfp4_tile_codes, pack_mxfp4_tile_scales, unpack_tiled_mxfp4_to_kn_bf16,
 };
+pub(crate) use v2_fp8::append_w2_corrections;
 pub use v2_fp8::{pack_mxfp4_v2_fp8_expert, V2Fp8ExpertPacked, V2W2OvfEntry};
 #[cfg(test)]
 use live::compute_v2_l_live4_and_ovf_count;

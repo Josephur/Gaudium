@@ -39,8 +39,13 @@
 //     in4  rw        f32  {top_k, T}            router weights in matching ascending expert order
 //     in5  a2_fp8    f8   {256, a2_vecs}        global 2-row FP8 activations (read iff has_ovf != 0)
 //     in6  ovf_idx   i32  {2, d_lat/128, E}     {start, count} of exact FP32 w2 overflow entries
-//     in7  ovf_meta  i32  {4, N_ovf}            {local_n, ti, q, 0}
+//     in7  ovf_meta  i32  {4, N_ovf}            {local_n, ti, q, 0}, or a grouped pair (below)
 //     in8  ovf_w     f32  {64, N_ovf}           exact FP32 w2 weights for overflow 64-groups
+//     Grouped pair (#1667): when local_n of the first entry is negative, entries `start` and `start + 1` replace
+//     the entries of up to 128 outputs that read one activation only. local_n = ~lane with lane in 0..64, and
+//     word 3 of `start` is the number of entries to read from `start`, the pair included (2 <= n <= count).
+//     ovf_w holds one weight per output (0..64, then 64..128), 0 where the output has no entry in the pair.
+//     Each such entry is the first of its output, so the order of sums of every output is unchanged.
 //     out0 y_lat     bf16 {d_lat, T}
 //     Scalar: pack_ovf = (has_ovf & 1) | ((d_exp_live >> 8) << 1)
 //     Index space: 2D {c128: d_lat/128, t: T}
@@ -1140,7 +1145,31 @@ void main(
                             const int sa_idx = S_SA_IDX[k];
                             const int a_hi_v = (2 * sa_idx) * a2_vecs_per_row;
                             const int a_lo_v = a_hi_v + a2_vecs_per_row;
-                            for (int p = start_ovf; p < start_ovf + cnt_ovf; ++p) {
+                            int p = start_ovf;
+                            int end_ovf = start_ovf + cnt_ovf;
+                            const int tag = s_i32_ld_g(gen_addr(((int5){0, p, 0, 0, 0}), ovf_meta));
+                            if (tag < 0) {
+                                // One activation times a weight per output. The other 63 products of each of these
+                                // dots are zeros (a square times +0), so the tree sum is the product itself, with
+                                // +0 for a zero of either sign: the same value as adding +0 once.
+                                // TODO(proof #1667): start + 1 < start + count, 0 <= ~tag < 64, 2 <= word 3 <= count.
+                                const int gti = s_i32_ld_g(gen_addr(((int5){1, p, 0, 0, 0}), ovf_meta));
+                                const int gq = s_i32_ld_g(gen_addr(((int5){2, p, 0, 0, 0}), ovf_meta));
+                                end_ovf = p + s_i32_ld_g(gen_addr(((int5){3, p, 0, 0, 0}), ovf_meta));
+                                const int col = 64 * gq + ~tag;
+                                const float ga_hi = s_convert_f8_to_f32(s_f8_ld_g(gen_addr(((int5){col, a_hi_v + gti, 0, 0, 0}), a2_fp8)));
+                                const float ga_lo = s_convert_f8_to_f32(s_f8_ld_g(gen_addr(((int5){col, a_lo_v + gti, 0, 0, 0}), a2_fp8)));
+                                const float64 ga = ((float64)ga_hi + (float64)ga_lo * lo_w) * sa;
+                                const float64 z = (float64)0.0f;
+                                const float64 gw0 = v_f32_ld_tnsr_b(((int5){0, p, 0, 0, 0}), ovf_w);
+                                const float64 gw1 = v_f32_ld_tnsr_b(((int5){0, p + 1, 0, 0, 0}), ovf_w);
+                                const float64 gd0 = v_f32_add_b(v_f32_mul_b(ga, gw0), z);
+                                const float64 gd1 = v_f32_add_b(v_f32_mul_b(ga, gw1), z);
+                                y0 = v_f32_sel_neq_f32_b(gw0, z, v_f32_add_b(y0, gd0), y0);
+                                y1 = v_f32_sel_neq_f32_b(gw1, z, v_f32_add_b(y1, gd1), y1);
+                                p += 2;
+                            }
+                            for (; p < end_ovf; ++p) {
                                 const int local_n = s_i32_ld_g(gen_addr(((int5){0, p, 0, 0, 0}), ovf_meta));
                                 const int ti = s_i32_ld_g(gen_addr(((int5){1, p, 0, 0, 0}), ovf_meta));
                                 const int q = s_i32_ld_g(gen_addr(((int5){2, p, 0, 0, 0}), ovf_meta));
