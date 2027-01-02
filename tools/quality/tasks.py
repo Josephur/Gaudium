@@ -6,7 +6,8 @@
     tools/quality/tasks.py grade --gaudium <bin> --model <dir> [--json <file>] <reference log> [<other log> ...]
 
 `prepare` writes one token-id file a task (chat template, thinking off) and the engine arguments that run them all in one
-load. `grade` decodes the replies and checks them: code runs against hidden asserts, sums and JSON are compared with the
+load. A Tekken model (NemoChonk) has no template: its requests take the engine's own form at the lowest reasoning effort,
+and only what follows the reasoning is graded, so give it more room (--max-new 4096). `grade` decodes the replies and checks them: code runs against hidden asserts, sums and JSON are compared with the
 expected value, a tool call with the expected name and arguments. The tasks are made from fixed seeds. Every log after the
 first is compared with it: what was lost, what was gained.
 
@@ -22,6 +23,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tekken  # noqa: E402
 from quality import DAY, TOKENS_RE, tokenize, write_ids  # noqa: E402
 
 CODE = [   # (request, name, asserts)
@@ -171,7 +173,9 @@ def read_json(text):
 
 
 def read_call(text):
-    """(name, arguments) of the only tool call of a reply, written as JSON or as function/parameter tags."""
+    """(name, arguments) of the only tool call of a reply: JSON, function/parameter tags or the Tekken form."""
+    if "[TOOL_CALLS]" in text:
+        return tekken.call(text)
     calls = re.findall(r"<tool_call>(.*?)</tool_call>", text, re.S)
     if len(calls) != 1:
         return None
@@ -208,6 +212,9 @@ def passed(kind, want, text):
 
 # ------------------------------------------------------------------------------------------ commands
 def render(gaudium, model, ask, tools):
+    if form := tekken.of(model):
+        head, text, tail = form.turn(lambda t: tokenize(gaudium, model, t), ask, tools)
+        return head + text + tail
     body = {"messages": [{"role": "user", "content": ask}], "chat_template_kwargs": {"enable_thinking": False, "current_date": DAY}} | ({"tools": tools} if tools else {})
     p = subprocess.run([gaudium, "--apply-template", model, "-"], input=json.dumps(body), capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
@@ -230,6 +237,11 @@ def prepare(a):
 
 
 def decode(gaudium, model, ids):
+    """The text of a reply, for a Tekken model without its reasoning."""
+    if form := tekken.of(model):
+        ids = form.answer(ids)
+        if not ids:
+            return ""
     p = subprocess.run([gaudium, "--detokenize", model, ",".join(map(str, ids))], capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
         raise SystemExit(f"tasks: --detokenize exit {p.returncode}: {p.stderr[-300:]}")

@@ -26,10 +26,16 @@ import os, re, sys
 a = sys.argv[1:]
 if a[:1] == ["--tokenize"]:
     t = a[2]
+    if os.path.exists(a[1] + "/tekken.json"):     # one id per character, control tokens read wherever they stand
+        names = {"<s>": 1, "</s>": 2, "[INST]": 3, "[/INST]": 4, "[THINK]": 34}
+        ids = [names.get(x) or 1000 + ord(x) for x in re.findall(r"<s>|</s>|\[/?INST\]|\[THINK\]|.", t, re.S)]
+        print("vocab=70000 tokens=%d" % len(ids)); print("ids=[" + ", ".join(map(str, ids)) + "]"); sys.exit(0)
     ids = [100 + int(c) if c.isdigit() else ord(c) % 97 for c in t]
     print("vocab=1000 tokens=%d" % len(ids)); print("ids=[" + ", ".join(map(str, ids)) + "]"); sys.exit(0)
 if a[:1] == ["--apply-template"]:
     import json
+    if os.path.exists(a[1] + "/tekken.json"):
+        sys.exit("APPLY TEMPLATE FAIL: it has no chat template")
     r = json.load(sys.stdin)
     assert r["chat_template_kwargs"] == {"enable_thinking": False, "current_date": "2026-12-24"}
     print("U:" + r["messages"][0]["content"] + "\nA:"); sys.exit(0)
@@ -66,14 +72,21 @@ if "--score-rows" in a:
     import numpy as np
     ids = [int(x) for f in several for x in open(f).read().replace(",", " ").split()]
     assert len(several) == 1 + a.count("--also-prompt-ids-file") and not os.path.exists(val("--score-rows"))
-    x = np.random.default_rng(1).normal(0, 1, (len(ids), 1000)).astype(np.float32)
+    x = np.random.default_rng(1).normal(0, 1, (len(ids), int(os.environ.get("FAKE_VOCAB", 1000)))).astype(np.float32)
     # a prompt that starts with neither the template (U) nor the begin token (^) is read badly
     starts = [open(f).read().split(",")[0] for f in [val("--prompt-ids-file")] + [a[i + 1] for i, y in enumerate(a) if y == "--also-prompt-ids-file"]]
     assert len(set(starts)) == 1 or starts[0] not in ("85", "94")
-    x[np.arange(len(ids)), ids] += 12 if starts[0] in ("85", "94") else 3
+    x[np.arange(len(ids)), ids] += 12 if starts[0] in ("85", "94") or os.environ.get("FAKE_GOOD") else 3
     if fp8:   # the forced tokens lose some of their lead, by turns or (FAKE_LOSES) all of them
         x[np.arange(len(ids)), ids] -= 3 if os.environ.get("FAKE_LOSES") else np.where(np.arange(len(ids)) % 2, 0.5, -0.5)
     (x.view(np.uint32) >> 16).astype("<u2")[: len(ids) - bool(os.environ.get("FAKE_SHORT"))].tofile(val("--score-rows"))
+    nll = np.log(np.exp(x.astype(float)).sum(axis=1)) - x[np.arange(len(ids)), ids]
+    at = 0
+    for f in several:
+        n = ids_in(f)
+        mine = nll[at:at + n].mean() + (0.2 if fp8 and os.environ.get("FAKE_SHIFTED") else 0)
+        print("[gaudium] teacher-forced NLL: %.6f | PPL: %.6f (%d tokens, top-1 agree: %.2f%%)" % (mine, np.exp(mine), n, 60.0), file=sys.stderr)
+        at += n
     sys.exit(0)
 if len(several) == 1:
     n = ids_in(several[0])
@@ -100,6 +113,9 @@ for i, f in enumerate(files):
     text = open(f).read()
     m = re.search(r"the passkey is (\d+)", text)
     toks = list(range(5, 45)) if not m or os.environ.get("FAKE_MISS") else [220] + [100 + int(c) for c in m.group(1)]
+    if m and os.environ.get("FAKE_THINKS"):   # the passkey in the reasoning, and behind it unless the reply was cut there
+        key = [1000 + ord(c) for c in m.group(1)]
+        toks = [34, 1100] + key + ([] if os.environ["FAKE_THINKS"] == "cut" else [35] + key + [2])
     print("TOKENS: [" + ", ".join(map(str, toks)) + "]", file=sys.stderr)
     print("[gaudium] prefill: 10 tok in 1.0 ms (10000.0 tok/s) | decode: 2 tok in 2.0 ms (1000.00 tok/s, 1.00 ms/step) | eos=true", file=sys.stderr)
     if several and several[i] != "-":
@@ -132,7 +148,7 @@ class FakeEngine(unittest.TestCase):
         os.environ.pop("FAKE_MISS", None)
 
     def tearDown(self):
-        for k in ("FAKE_MISS", "FAKE_CUT", "FAKE_HANG", "FAKE_HANG_HARD", "FAKE_SHORT", "FAKE_LOSES"):
+        for k in ("FAKE_MISS", "FAKE_CUT", "FAKE_HANG", "FAKE_HANG_HARD", "FAKE_SHORT", "FAKE_LOSES", "FAKE_GOOD", "FAKE_VOCAB", "FAKE_SHIFTED", "FAKE_THINKS"):
             os.environ.pop(k, None)
         shutil.rmtree(self.tmp)
 
@@ -461,7 +477,8 @@ class LongRowsTest(FakeEngine):
         self.assertEqual(rc, 0, out)
         self.assertEqual(out.count("  $ "), 2)
         got = load_json(os.path.join(self.tmp, "out", "long-rows.json"))
-        self.assertEqual(set(got), {"reference_nll", "bf16:fp8", "fp8:bf16"})
+        self.assertEqual(set(got), {"reference_nll", "bf16:fp8", "fp8:bf16", "largest_nll_gap_of_stored_rows"})
+        self.assertLess(max(got["largest_nll_gap_of_stored_rows"].values()), 0.02)
         self.assertEqual({k: v["positions"] for k, v in got["bf16:fp8"].items()},
                          {f"{t}-{n}": 640 for t in ("prose", "code") for n in (500, 1000, 2000)} | {"prose": 1920, "code": 1920, "all": 3840})
         self.assertEqual((got["bf16:fp8"]["code-500"]["blocks"], got["bf16:fp8"]["all"]["blocks"]), (8, 48))
@@ -500,6 +517,107 @@ class LongRowsTest(FakeEngine):
             path = os.path.join(self.tmp, "out", name)
             self.assertEqual(left[path], kept[path])
         self.assertNotIn(os.path.join(self.tmp, "out", "bf16.rows"), left)
+
+    def config(self, **bars):
+        cfg = load_json(os.path.join(quality.HERE, "variants.json"))
+        cfg["variants"] = [{"name": n, "args": ["--precision", "fp8" if n.startswith("fp8") else "bf16"]} for n in ("bf16", "again", "fp8", "fp8-b")]
+        cfg["bars"].update(bars)
+        path = os.path.join(self.tmp, "v.json")
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        return path
+
+    def test_only_rows_still_needed_stay_on_the_disk(self):
+        path, seen, run = self.config(), [], quality.Suite.run
+        def spy(suite, cmd, name):
+            seen.append(sorted(f for f in os.listdir(suite.a.out) if f.endswith(".rows")))
+            return run(suite, cmd, name)
+        quality.Suite.run = spy
+        try:
+            rc, out = self.long_rows("--config", path)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(seen, [[], ["bf16.rows"], ["bf16.rows"], ["bf16.rows"]])
+            self.assertIn("2 file(s) at a time", out)
+            seen.clear()
+            rc, out = self.long_rows("--config", path, "--rows-pairs", "again:fp8")
+            self.assertEqual(seen[-1], ["again.rows", "bf16.rows", "fp8.rows"])
+            self.assertIn("4 file(s) at a time", out)
+        finally:
+            quality.Suite.run = run
+
+    def test_a_repeat_stops_on_one_changed_logit_even_when_the_best_token_stays_the_same(self):
+        path = self.config()
+        cfg = load_json(path)
+        cfg["variants"][1]["repeat_of"] = "bf16"
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        for bad in ("again", "fp8,again", "bf16,fp8,again", "bf16,again,again"):
+            with self.assertRaisesRegex(SystemExit, "immediately after|distinct"):
+                self.long_rows("--config", path, "--variants", bad)
+        run = quality.Suite.run
+        def change(suite, cmd, name):
+            result = run(suite, cmd, name)
+            if name == "again-rows":
+                with open(os.path.join(suite.a.out, "again.rows"), "r+b") as f:
+                    byte = f.read(1)
+                    f.seek(0)
+                    f.write(bytes([byte[0] ^ 1]))
+            return result
+        quality.Suite.run = change
+        try:
+            rc, out = self.long_rows("--config", path)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("stored logits differ", out)
+            self.assertNotIn("== fp8", out)
+            self.assertFalse(load_json(os.path.join(self.tmp, "out", "long-rows.json"))["repeat_exact"])
+        finally:
+            quality.Suite.run = run
+
+    def test_partial_rows_are_removed_before_the_next_load_and_width_cannot_change(self):
+        run, path = quality.Suite.run, self.config()
+        def partial(suite, cmd, name):
+            self.assertFalse(os.path.exists(os.path.join(suite.a.out, "again.rows")))
+            result = run(suite, cmd, name)
+            if name in ("again-rows", "fp8-rows"):
+                with open(cmd[cmd.index("--score-rows") + 1], "ab") as f:
+                    f.write(b"x" if name == "again-rows" else bytes(3840 * 2))
+            return result
+        quality.Suite.run = partial
+        try:
+            rc, out = self.long_rows("--config", path)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("FAIL again: exit 0", out)
+            self.assertIn("1001 logits per row against 1000", out)
+        finally:
+            quality.Suite.run = run
+
+    def test_a_kl_bar_is_held_with_its_bound(self):
+        rc, out = self.long_rows("--config", self.config(ppl_ratio_max=1.01, kl_mean_max=0.01), "--variants", "bf16,again")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("pass: again, all: delta NLL +0.0000, 95 % bound +0.0000, bar 0.0100; KL +0.0000", out)
+        rc, out = self.long_rows("--config", self.config(ppl_ratio_max=1.01, kl_mean_max=1e-6), "--variants", "bf16,fp8")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL: fp8, all:", out)
+        def of(nll, nll_err, kl, kl_err):
+            return quality.rows_bounded({"blocks": 8, "delta_nll": nll, "delta_nll_stderr": nll_err, "kl_mean": kl, "kl_stderr": kl_err}, 1.01, 0.01)[0]
+        self.assertEqual(of(0.001, 0.001, 0.004, 0.001), "pass")
+        self.assertEqual(of(-0.05, 0.001, 0.02, 0.001), "FAIL")         # a better perplexity does not excuse the KL
+        self.assertEqual(of(0.03, 0.001, 0.004, 0.001), "FAIL")
+        self.assertIn("unsettled", of(0.009, 0.001, 0.004, 0.001))      # under the bar, its bound is not
+        self.assertIn("unsettled", of(0.011, 0.001, 0.004, 0.001))
+
+    def test_rows_that_are_not_what_the_engine_scored_never_count(self):
+        os.environ["FAKE_SHIFTED"] = "1"
+        rc, out = self.long_rows()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL fp8: prompt 0:", out)
+        self.assertNotIn("pass: fp8", out)
+        os.environ.pop("FAKE_SHIFTED")
+        os.environ["FAKE_VOCAB"] = "500"
+        rc, out = self.long_rows()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("rows of 500 logits, the vocabulary has 1000", out)
+        self.assertEqual(quality.rows_mismatch([("1.0", "2.7", "80", "60")], [1.0], [80, 80])[:10], "the engine")
 
     def test_the_reference_must_follow_the_texts_itself(self):
         rc, out = self.long_rows("--rows-frame", "text")     # good: behind the begin token
@@ -543,6 +661,113 @@ class LongRowsTest(FakeEngine):
         self.assertEqual(of(1.02, 0.03), "pass")
         self.assertEqual(of(1.08, 0.01), "FAIL")
         self.assertIn("unsettled (about 5,", of(1.06, 0.027))
+
+
+class TekkenTest(FakeEngine):
+    """A checkpoint with tekken.json and params.json only, as NemoChonk's."""
+    MODEL = "NemoChonk-Flash-422B-A24B-Preview"
+    CONFIG = os.path.join(quality.HERE, "variants.nemochonk-flash-direct.json")
+
+    def setUp(self):
+        super().setUp()
+        self.model = os.path.join(self.tmp, self.MODEL)
+        os.makedirs(self.model)
+        names = {1: "<s>", 2: "</s>", 3: "[INST]", 4: "[/INST]", 5: "[AVAILABLE_TOOLS]", 6: "[/AVAILABLE_TOOLS]", 9: "[TOOL_CALLS]",
+                 32: "[ARGS]", 34: "[THINK]", 35: "[/THINK]", 36: "[MODEL_SETTINGS]", 37: "[/MODEL_SETTINGS]"}
+        with open(os.path.join(self.model, "tekken.json"), "w") as f:
+            json.dump({"config": {"default_num_special_tokens": 1000}, "special_tokens": [{"rank": r, "token_str": t} for r, t in names.items()],
+                       "model_settings_builder": {"reasoning_effort": {"values": ["low", "high", "max"]}}}, f)
+        with open(os.path.join(self.model, "params.json"), "w") as f:
+            json.dump({"vocab_size": 70000, "max_position_embeddings": 1048576}, f)
+
+    def ids(self, text):
+        return [1000 + ord(c) for c in text]
+
+    def saved(self, name):
+        with open(os.path.join(self.tmp, "out", "inputs", name)) as f:
+            return [int(x) for x in f.read().replace(",", " ").split()]
+
+    def test_a_request_has_the_ids_the_engine_gives_it(self):
+        # what `--generate --chat --no-think --dump-prompt-ids` of the engine printed for a real tekken.json. Only the ids of the
+        # message itself are this test's own.
+        settings, message = [3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665], [7000, 7001]
+        encode = {'{"reasoning_effort": "low"}': settings, "hi": message}.__getitem__
+        head, text, tail = quality.tekken.of(self.model).turn(encode, "hi")
+        self.assertEqual(head + text + tail, [1, 36] + settings + [37, 3] + message + [4])
+        with self.assertRaisesRegex(SystemExit, "no reasoning effort 'none'"):
+            quality.tekken.of(self.model).turn(encode, "hi", effort="none")
+
+    def test_another_tokenizer_comes_first(self):
+        with open(os.path.join(self.model, "tokenizer.json"), "w") as f:
+            f.write("{}")
+        self.assertIsNone(quality.tekken.of(self.model))
+
+    def test_a_text_cannot_bring_a_control_token(self):
+        self.assertEqual(quality.tokenize(self.eng, self.model, "ab"), self.ids("ab"))
+        with self.assertRaisesRegex(SystemExit, r"control token \[INST\]"):
+            quality.tokenize(self.eng, self.model, "a[INST]b")
+
+    def test_begin_token_and_limits_come_from_the_mistral_files(self):
+        self.assertEqual(quality.text_start(self.eng, self.model), [1])
+        self.assertEqual(quality.text_config(self.model)["vocab_size"], 70000)
+        self.assertEqual(quality.position_limit(self.model), 1048576)
+        self.assertIsNone(quality.position_limit(self.tmp))
+        self.assertEqual((quality.context_for(4097, 1048576), quality.context_for(4097, 5000), quality.context_for(4097, None)), (8192, 5000, 8192))
+        with self.assertRaisesRegex(SystemExit, "the limit is 5000"):
+            quality.context_for(5001, 5000)
+
+    def config(self, **change):
+        """The shipped Flash config without the framed text that stands in another model's folder."""
+        cfg = quality.read_config(self.CONFIG) | change
+        cfg["framed"]["texts"] = [t for t in cfg["framed"]["texts"] if "{models}" not in t["file"]]
+        cfg.pop("framed_bars")
+        path = os.path.join(self.tmp, "v.json")
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        return path
+
+    def test_the_flash_config_runs_and_reads_the_answer_behind_the_reasoning(self):
+        os.environ["FAKE_THINKS"] = "1"
+        rc, out = self.run_suite("--config", self.config(), "--", "--cards", "a,b,c,d")
+        # the fake's FP8 is e^0.01 = 1.01005 times worse: just over this config's bars, and under those of the shared texts
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.count("(bar 1.01)"), 2)
+        self.assertEqual((out.count("  $ "), out.count("--cards a,b,c,d"), out.count("--max-new 1024")), (2, 2, 2))
+        self.assertEqual(self.saved("texts.prefix.ids")[0], 1)
+        settings = self.ids('{"reasoning_effort": "low"}')
+        ask = self.ids("Write the beginning of the file api-checks.md.")
+        self.assertEqual(self.saved("framed.prose-api.prefix.ids"), [1, 36] + settings + [37, 3] + ask + [4])
+        rows = load_json(os.path.join(self.tmp, "out", "score.json"))["rows"]
+        self.assertEqual([r["needles"] for r in rows], ["6/6", "6/6"])
+        # a passkey that stands only in reasoning which never ended is no answer
+        os.environ["FAKE_THINKS"] = "cut"
+        rc, out = self.run_suite("--config", self.config(), "--variants", "hybrid")
+        self.assertEqual(rc, 1)
+        self.assertIn("needles missed: 8000@10%", out)
+
+    def test_long_rows_and_needles_need_no_config_json(self):
+        text = os.path.join(self.tmp, "t.txt")
+        with open(text, "w") as f:
+            f.write("".join(chr(97 + i * i % 26) for i in range(9000)))
+        os.environ["FAKE_GOOD"], os.environ["FAKE_VOCAB"] = "1", "2000"
+        with open(os.path.join(self.model, "params.json"), "w") as f:
+            json.dump({"vocab_size": 2000, "max_position_embeddings": 4000}, f)
+        ask = ["--config", self.CONFIG, "--variants", "hybrid,hybrid-repeat", "--rows-tokens", "640", "--rows-window", "80", "--rows-texts", f"prose={text}"]
+        rc, out = self.run_suite("--long-rows", "2000", *ask)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("pass: hybrid-repeat, all: delta NLL +0.0000", out)
+        self.assertTrue(load_json(os.path.join(self.tmp, "out", "long-rows.json"))["repeat_exact"])
+        self.assertEqual(out.count("--max-ctx 4000"), 2)        # no multiple of 4,096 over the model's limit
+        ids, settings = self.saved("rows-prose-1000-0.prefix.ids"), self.ids('{"reasoning_effort": "low"}')
+        head = [1, 36] + settings + [37, 3] + self.ids(quality.ROWS_ASK)
+        self.assertEqual((ids[:len(head)], ids[-1], len(ids)), (head, 4, len(head) + 1001))
+        with self.assertRaisesRegex(SystemExit, "the limit is 4000"):
+            self.run_suite("--long-rows", "3900", *ask)
+        with open(os.path.join(self.model, "params.json"), "w") as f:
+            json.dump({"max_position_embeddings": 60000}, f)
+        rc, out = self.run_suite("--config", self.CONFIG, "--variants", "hybrid", "--long-needles", "max", "--reply-tokens", "512", "--dry-run")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--max-ctx 60000", out)
 
 
 if __name__ == "__main__":

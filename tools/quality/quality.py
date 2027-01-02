@@ -42,7 +42,9 @@ its template and at 3.1 without template and begin token; and at most 0.3 more t
 the same text should help a model, so a worse score means that the long prompt itself is not read. The report has the perplexity ratio, its standard error between the
 prompts (tokens of one prompt err together), the KL and the share of equal top tokens, against the reference and for every
 --rows-pairs <a>:<b> of two variants (tools/quality/rows.py). A ratio over the bar by less than chance explains is unsettled:
-score more prompts. The rows need disk space for tokens x vocabulary x 2 bytes a variant, and are removed unless --keep-rows
+score more prompts. With "kl_mean_max" among the bars of the config, the one-sided 95 % bounds of both the NLL change and the
+KL have to clear their bars. The rows need disk space for tokens x vocabulary x 2 bytes a variant, for two variants at a time
+(more with --rows-pairs), and are removed unless --keep-rows
 (only those of the run itself: rows that an earlier run kept in --out are refused, not replaced).
 
 This opens the card: run it under the card lock of your site, with nothing else holding the device, by hand.
@@ -50,6 +52,7 @@ This opens the card: run it under the card lock of your site, with nothing else 
 
 import argparse
 import datetime
+import filecmp
 import hashlib
 import json
 import math
@@ -67,6 +70,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import tekken  # noqa: E402
+
 DATA = os.path.join(HERE, "data")
 # The day every request names: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day.
 DAY = "2026-12-24"
@@ -125,12 +131,16 @@ def tokenize(gaudium, model_dir, text):
     m = IDS_RE.search(p.stdout)
     if p.returncode != 0 or not m:
         raise SystemExit(f"quality: --tokenize failed ({p.returncode}): {p.stderr.strip()[-300:]}")
-    return [int(x) for x in m.group(1).split(",") if x.strip()]
+    ids = [int(x) for x in m.group(1).split(",") if x.strip()]
+    form = tekken.of(model_dir)
+    return form.check_data(ids) if form else ids
 
 
 def text_start(gaudium, model_dir):
     """The tokens a text starts with: the begin token of a tokenizer that has one and does not say it adds none.
     `--tokenize` leaves it out, and a model trained with it does not read a text without it."""
+    if form := tekken.of(model_dir):
+        return [form.id("<s>")]
     try:
         with open(os.path.join(model_dir, "tokenizer_config.json"), encoding="utf-8") as f:
             tc = json.load(f)
@@ -157,6 +167,9 @@ def render_text(gaudium, model_dir, ask):
 
 def render_request(gaudium, model_dir, ask):
     """Its token ids."""
+    if form := tekken.of(model_dir):
+        head, text, tail = form.turn(lambda t: tokenize(gaudium, model_dir, t), ask)
+        return head + text + tail
     return tokenize(gaudium, model_dir, render_text(gaudium, model_dir, ask))
 
 
@@ -176,13 +189,36 @@ def read_config(path):
     if isinstance(cfg.get("framed"), str):
         with open(os.path.join(os.path.dirname(os.path.abspath(path)), cfg["framed"]), encoding="utf-8") as f:
             cfg["framed"] = json.load(f)
+    if "framed_bars" in cfg:    # this model's own bars for the shared texts
+        cfg["framed"]["bars"] = cfg["framed_bars"]
     return cfg
 
 
 def text_config(model_dir):
-    with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+    """The text model's configuration: `config.json`, else the `params.json` of a Mistral checkpoint."""
+    path = os.path.join(model_dir, "config.json")
+    if not os.path.exists(path):
+        path = os.path.join(model_dir, "params.json")
+    with open(path, encoding="utf-8") as f:
         c = json.load(f)
     return c.get("text_config") or c
+
+
+def position_limit(model_dir):
+    """The most positions the model's configuration allows, None where it names no limit."""
+    try:
+        tc = text_config(model_dir)
+    except FileNotFoundError:
+        return None
+    return tc.get("max_position_embeddings") or tc.get("model_max_length")
+
+
+def context_for(need, limit):
+    """The context to ask the engine for: `need` positions in steps of 4,096, never over the limit."""
+    if limit and need > limit:
+        raise SystemExit(f"quality: {need} positions are needed, prompt, reply and reserve together; the limit is {limit}")
+    ctx = math.ceil(need / 4096) * 4096
+    return min(ctx, limit) if limit else ctx
 
 
 def long_length(spec, limit):
@@ -287,6 +323,9 @@ class Suite:
             self.common += ["--cache-dir", a.cache_dir]
         # the context of the ppl and agree processes ("scoring_ctx" of the config, for an engine that needs more)
         self.short_ctx = str(cfg.get("scoring_ctx", 4096))
+        # a model that always reasons first needs room for its answer behind that
+        self.gen_tokens = a.gen_tokens or cfg.get("gen_tokens", 256)
+        self.limit = a.max_context or position_limit(self.model_dir)
         self.inp = os.path.join(a.out, "inputs")
         os.makedirs(self.inp, exist_ok=True)
 
@@ -325,8 +364,7 @@ class Suite:
         with open(agree, "w", encoding="utf-8") as f:
             f.write(cfg["agreement_prompt"])
         prep["agree"] = agree
-        longest = max(lengths) + 512
-        prep["max_ctx"] = int(math.ceil(longest / 4096.0) * 4096)
+        prep["max_ctx"] = context_for(max(lengths) + FRAME_TOKENS + self.gen_tokens + CTX_RESERVE, self.limit)
         with open(os.path.join(self.inp, "prepared.json"), "w") as f:
             json.dump(prep, f, indent=1)
         return prep
@@ -430,6 +468,11 @@ class Suite:
             n["reasoning"] = str(n["passkey"]) in reasoning
         return res
 
+    def found(self, needle, reply):
+        """The passkey stands in the reply. One that a Tekken model only names in its reasoning does not count."""
+        form = tekken.of(self.model_dir)
+        return any(contains(form.answer(reply) if form else reply, f) for f in needle["forms"])
+
     def one_load(self, v, prep, ref_stream):
         """The three parts in one engine process: the free prompts, then the agreement prompt and the texts forced."""
         res = {"variant": v["name"], "failures": [], "ppl": []}
@@ -439,7 +482,7 @@ class Suite:
         if ref_stream is not None:
             ref = os.path.join(self.inp, "reference-stream.ids")
             write_ids(ref, ref_stream)
-        cmd = ["--chat", "--no-think", "--max-new", str(self.a.gen_tokens), "--dump-tokens", "--max-ctx", str(prep["max_ctx"]),
+        cmd = ["--chat", "--no-think", "--max-new", str(self.gen_tokens), "--dump-tokens", "--max-ctx", str(prep["max_ctx"]),
                "--prompt-file", prep["agree"]] + [x for t in texts for x in ("--also-prompt-ids-file", t["prefix"])]
         cmd += [x for f in [n["path"] for n in needles] + [prep["agree"]] for x in ("--also-prompt-file", f)]
         # the engine's order of requests: the first, the token-ID ones, the text ones
@@ -458,7 +501,7 @@ class Suite:
             res["failures"].append(f"exit {rc}, {len(streams)} streams, {[n[2] for n in nll]} of {want} tokens scored")
             return res
         res["stream"] = streams[0]
-        res["needles"] = [{"tokens": n["tokens"], "depth": n["depth"], "found": any(contains(s, f) for f in n["forms"])}
+        res["needles"] = [{"tokens": n["tokens"], "depth": n["depth"], "found": self.found(n, s)}
                           for n, s in zip(needles, streams[1 + len(texts):])]
         res["agree"] = {"positions": want[-1], "disagree": forced[-1][1], "agreement": 1 - forced[-1][1] / max(1, want[-1]), "nll": nll[-1][0]}
         res["ppl"] = [{"text": t["name"], "nll": a, "ppl": b, "tokens": n, "top1": top / 100}
@@ -493,7 +536,7 @@ class Suite:
             for path, part in zip(paths, (prefix, forced)):
                 write_ids(path, part)
             inputs.append({"prompt": n, "prefix": paths[0], "rest": paths[1], "forced": forced, "scored": len(forced), "quote_at": quote_at,
-                           "max_ctx": math.ceil((n + len(forced) + CTX_RESERVE) / 4096) * 4096})
+                           "max_ctx": context_for(n + len(forced) + CTX_RESERVE, self.limit)})
         return inputs
 
     def long_part(self, x, nll, forks):
@@ -527,7 +570,7 @@ class Suite:
             return self.one_load(v, prep, ref_stream)
         res = {"variant": v["name"], "failures": []}
         # gen: the agreement prompt, then every needle prompt
-        gen = ["--chat", "--no-think", "--max-new", str(self.a.gen_tokens), "--dump-tokens", "--max-ctx", str(prep["max_ctx"]),
+        gen = ["--chat", "--no-think", "--max-new", str(self.gen_tokens), "--dump-tokens", "--max-ctx", str(prep["max_ctx"]),
                "--prompt-file", prep["agree"]] + [x for n in prep["needles"] for x in ("--also-prompt-file", n["path"])]
         rc, log = self.run(self.engine(v, gen), f"{v['name']}-gen")
         streams = [[int(x) for x in m.split(",") if x.strip()] for m in TOKENS_RE.findall(log)]
@@ -537,8 +580,7 @@ class Suite:
             res["stream"] = streams[0]
             res["needles"] = []
             for n, s in zip(prep["needles"], streams[1:]):
-                found = any(contains(s, f) for f in n["forms"])
-                res["needles"].append({"tokens": n["tokens"], "depth": n["depth"], "found": found})
+                res["needles"].append({"tokens": n["tokens"], "depth": n["depth"], "found": self.found(n, s)})
         # ppl: each text teacher-forced after its prefix
         res["ppl"] = []
         for t in prep["texts"]:
@@ -785,6 +827,9 @@ def rows_frame(a, model_dir):
         return [], []
     if a.rows_frame == "text":
         return text_start(a.gaudium, model_dir), []
+    if form := tekken.of(model_dir):
+        head, ask, tail = form.turn(lambda t: tokenize(a.gaudium, model_dir, t), ROWS_ASK)
+        return head + ask, tail
     mark = "@@THE-TEXT-GOES-HERE@@"
     text = render_text(a.gaudium, model_dir, ROWS_ASK + mark)
     if text.count(mark) != 1:
@@ -816,6 +861,29 @@ def rows_windows(have, length, tokens, window):
     return [(i * last // max(count - 1, 1), min(window, tokens - i * window)) for i in range(count)]
 
 
+def rows_bounded(s, ppl_bar, kl_bar):
+    """The verdict of a config with a KL bar: both means have to clear their bars with the one-sided 95 % bound between
+    prompts, and one that is over its bar with that bound fails."""
+    free = s["blocks"] - 1
+    t = 1.645 + 1.52 / free + 1.7 / free ** 2      # Student's t, from 4 blocks on
+    parts = [("delta NLL", s["delta_nll"], t * s["delta_nll_stderr"], math.log(ppl_bar)), ("KL", s["kl_mean"], t * s["kl_stderr"], kl_bar)]
+    told = "; ".join(f"{name} {mean:+.4f}, 95 % bound {mean + off:+.4f}, bar {bar:.4f}" for name, mean, off, bar in parts)
+    if any(mean - off > bar for _, mean, off, bar in parts):
+        return "FAIL", told
+    return "pass" if all(mean + off <= bar for _, mean, off, bar in parts) else "unsettled (score more prompts)", told
+
+
+def rows_mismatch(printed, stored, counts):
+    """Why the stored rows are not those the engine scored, or None. `printed`: its NLL lines, a prompt each, which it takes
+    from its own rows; `stored`: the same from the file. Rounding FP32 rows to BF16 moves a token by a tenth of a nat or less."""
+    if [int(n) for _, _, n, _ in printed] != counts:
+        return f"the engine reports {[int(n) for _, _, n, _ in printed]} scored tokens, {counts} were asked for"
+    for i, ((nll, *_), mine, n) in enumerate(zip(printed, stored, counts)):
+        if not abs(float(nll) - mine) <= 0.01 + 0.3 / n ** 0.5:
+            return f"prompt {i}: {float(nll):.4f} nats a token from the engine, {mine:.4f} from its stored rows"
+    return None
+
+
 def rows_verdict(s, bar):
     """`s` is a summary of rows.py: over the bar only by what chance explains is neither a pass nor a failure."""
     if s["ppl_ratio"] <= bar:
@@ -831,11 +899,16 @@ def rows_verdict(s, bar):
 
 def run_long_rows(a, cfg, variants):
     import rows
-    suite, bar = Suite(a, cfg), cfg["bars"]["ppl_ratio_max"]
+    suite, bar, kl_bar = Suite(a, cfg), cfg["bars"]["ppl_ratio_max"], cfg["bars"].get("kl_mean_max")
     lengths = sorted({int(x) for x in a.long_rows.split(",")} | {ROWS_NEAR})
     head, tail = rows_frame(a, suite.model_dir)
     pairs = [tuple(p.split(":")) for p in a.rows_pairs.split(",")] if a.rows_pairs else []
     names = [v["name"] for v in variants]
+    if len(set(names)) != len(names):
+        raise SystemExit("quality: --long-rows needs distinct variant names for its row files")
+    for i, v in enumerate(variants):
+        if "repeat_of" in v and (i != 1 or v["repeat_of"] != names[0]):
+            raise SystemExit(f"quality: put {v['name']} immediately after its reference {v['repeat_of']} at the start of --variants")
     if any(len(p) != 2 or not set(p) <= set(names) for p in pairs):
         raise SystemExit(f"quality: --rows-pairs takes <variant>:<variant> of {names}")
     parts = []
@@ -855,12 +928,17 @@ def run_long_rows(a, cfg, variants):
                 parts.append(part)
     forced = [t for p in parts for t in p["forced"]]
     prompt = [i for i, p in enumerate(parts) for _ in p["forced"]]
-    vocab = text_config(suite.model_dir)["vocab_size"]
-    need, free = len(variants) * len(forced) * vocab * 2, shutil.disk_usage(a.out).free
-    print(f"quality: {len(forced)} tokens behind {len(parts)} prompts, {len(variants)} variant(s); rows of {need / 2**30:.0f} GiB")
+    counts = [len(p["forced"]) for p in parts]
+    tc = text_config(suite.model_dir)
+    vocab = tc["vocab_size"]
+    # the reference's rows and those of --rows-pairs stay to the end, any other variant's go once they are compared
+    stay = set(names) if a.keep_rows else {names[0]} | {n for p in pairs for n in p}
+    files = len(stay) + any(n not in stay for n in names)
+    need, free = files * len(forced) * vocab * 2, shutil.disk_usage(a.out).free
+    print(f"quality: {len(forced)} tokens behind {len(parts)} prompts, {len(variants)} variant(s); rows of {need / 2**30:.1f} GiB, {files} file(s) at a time")
     if need > 0.8 * free and not a.dry_run:
         raise SystemExit(f"quality: the rows need {need / 2**30:.0f} GiB; {free / 2**30:.0f} GiB are free in {a.out}")
-    ctx = math.ceil((len(head) + lengths[-1] + len(tail) + a.rows_window + CTX_RESERVE) / 4096) * 4096
+    ctx = context_for(len(head) + lengths[-1] + len(tail) + a.rows_window + CTX_RESERVE, suite.limit)
     cmd = [x for i, p in enumerate(parts) for x in ("--also-prompt-ids-file" if i else "--prompt-ids-file", p["prefix"])]
     cmd += [x for p in parts for x in ("--force-tokens-file", p["rest"])] + ["--max-new", str(a.rows_window), "--max-ctx", str(ctx)]
     path = {n: os.path.join(a.out, n + ".rows") for n in names}
@@ -868,8 +946,23 @@ def run_long_rows(a, cfg, variants):
     if not a.dry_run and (old := sorted(filter(os.path.exists, path.values()))):
         raise SystemExit(f"quality: the rows of an earlier run are in the way: {', '.join(old)}; take another --out, or remove them")
 
-    def told(one, other):
+    def by_prompt(nll):
+        return [float(x) for x in rows.np.bincount(prompt, weights=nll) / rows.np.bincount(prompt)]
+
+    def untrue(name, printed, stored):
+        """The rows of a variant count only if they give the NLL that the engine took from its own rows."""
+        why = rows_mismatch(printed, stored, counts)
+        if why:
+            print(f"FAIL {name}: {why}")
+            failed.add(name)
+        else:
+            out.setdefault("largest_nll_gap_of_stored_rows", {})[name] = max(abs(float(p[0]) - x) for p, x in zip(printed, stored))
+        return why
+
+    def told(one, other, printed=None):
         r = rows.compare(rows.rows(path[one], wide), rows.rows(path[other], wide), forced)
+        if printed is not None and untrue(other, printed, by_prompt(r["nll_b"])):
+            return {}
         at = rows.np.array(prompt)
         cut = lambda of: rows.summary({k: v[of[at]] for k, v in r.items()}, 0.25, at[of[at]])
         groups = {}
@@ -885,19 +978,39 @@ def run_long_rows(a, cfg, variants):
         for v in variants:
             print(f"\n== {v['name']}", flush=True)
             made.append(path[v["name"]])
-            rc, _ = suite.run(suite.engine(v, cmd + ["--score-rows", path[v["name"]]]), f"{v['name']}-rows")
+            rc, log = suite.run(suite.engine(v, cmd + ["--score-rows", path[v["name"]]]), f"{v['name']}-rows")
             if a.dry_run:
                 continue
             size = os.path.getsize(path[v["name"]]) if os.path.exists(path[v["name"]]) else 0
             if rc != 0 or not size or size % (len(forced) * 2):
                 print(f"FAIL {v['name']}: exit {rc}, {size} bytes of rows for {len(forced)} tokens")
                 failed.add(v["name"])
-                if v is variants[0]:
+                if v is variants[0] or "repeat_of" in v:
                     return 1
+                if v["name"] not in stay and os.path.exists(path[v["name"]]):
+                    os.remove(path[v["name"]])
                 continue
-            wide = size // (len(forced) * 2)
+            width = size // (len(forced) * 2)
+            if v is not variants[0] and width != wide:
+                print(f"FAIL {v['name']}: {width} logits per row against {wide} in the reference")
+                return 1
+            wide = width
+            if "repeat_of" in v:
+                # Stream the two files. A single changed logit can disappear in rounded averages.
+                same = filecmp.cmp(path[names[0]], path[v["name"]], shallow=False)
+                out["repeat_exact"] = same
+                if not same:
+                    print(f"FAIL {v['name']}: stored logits differ from {names[0]}, stopping before comparisons")
+                    return 1
+            if wide < (tc.get("unpadded_vocab_size") or vocab):
+                print(f"FAIL {v['name']}: rows of {wide} logits, the vocabulary has {vocab}: no KL can be taken from a part of it")
+                failed.add(v["name"])
+                return 1
+            printed = NLL_RE.findall(log)
             if v is variants[0]:
-                each = rows.np.bincount(prompt, weights=rows.nll(rows.rows(path[v["name"]], wide), forced)) / rows.np.bincount(prompt)
+                each = by_prompt(rows.nll(rows.rows(path[v["name"]], wide), forced))
+                if untrue(v["name"], printed, each):
+                    return 1
                 known = {}
                 for p, x in zip(parts, each):
                     known.setdefault((p["text"], p["length"]), []).append((x, len(p["forced"])))
@@ -910,10 +1023,14 @@ def run_long_rows(a, cfg, variants):
                     print("REFUSED: the reference itself does not follow these texts, so they cannot judge a variant (begin token, template, text?)\n  " + "\n  ".join(unfit))
                     return 1
             if v is not variants[0]:
-                for part, s in told(names[0], v["name"]).items():
-                    verdict = rows_verdict(s, bar)
+                for part, s in told(names[0], v["name"], printed).items():
+                    verdict, why = rows_bounded(s, bar, kl_bar) if kl_bar else (rows_verdict(s, bar), f"perplexity ratio {s['ppl_ratio']:.4f} (bar {bar})")
                     bad |= verdict != "pass"
-                    print(f"{verdict}: {v['name']}, {part}: perplexity ratio {s['ppl_ratio']:.4f} (bar {bar})")
+                    print(f"{verdict}: {v['name']}, {part}: {why}")
+                if "repeat_of" in v and (bad or failed):
+                    return 1
+                if v["name"] not in stay:
+                    os.remove(path[v["name"]])
         for one, other in pairs:
             if not a.dry_run and not {one, other} & failed:
                 told(one, other)
@@ -954,7 +1071,7 @@ def parse(argv):
     ap.add_argument("--variants", help="comma-separated variant names (default: all of the mode; the first is the reference)")
     ap.add_argument("--full", action="store_true", help="the full variants and needle lengths too")
     ap.add_argument("--ppl-tokens", type=int, default=1024, help="tokens scored per text (default 1024)")
-    ap.add_argument("--gen-tokens", type=int, default=256, help="greedy tokens of the agreement prompt (default 256)")
+    ap.add_argument("--gen-tokens", type=int, help="greedy tokens of the agreement and needle prompts (default: the config's gen_tokens, else 256)")
     ap.add_argument("--out", help="output directory (default: quality-out/<UTC time>)")
     ap.add_argument("--build-cache", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--dry-run", action="store_true")

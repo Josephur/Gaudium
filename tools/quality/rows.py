@@ -12,8 +12,8 @@ row it reports, reference against candidate:
   KL            KL(reference || candidate) of the full softmax in nats: mean, median, 99th percentile
   delta NLL     candidate minus reference NLL of the forced tokens, and the perplexity ratio exp(delta) (with --forced)
 
-The standard error of the delta is that between stretches of text, not between tokens: a load that misreads one passage
-errs on many of its tokens at once. `--block` tokens (default 800) are one stretch.
+The standard errors of the KL and the delta are those between stretches of text, not between tokens: a load that misreads
+one passage errs on many of its tokens at once. `--block` tokens (default 800) are one stretch.
 
 `--parts` splits the positions by text, in file order. The result is a Markdown table and, with --json, a file.
 """
@@ -91,27 +91,27 @@ def block_error(d, blocks):
 def summary(r, tie, blocks=None):
     """`blocks`: the stretch of text each position belongs to (default: every BLOCK positions are one)."""
     differ = r["a"] != r["b"]
+    blocks = np.arange(len(differ)) // BLOCK if blocks is None else np.asarray(blocks)
     s = {"positions": len(differ), "same_top": 1 - float(differ.mean()), "differ": int(differ.sum()),
          "ties": int((differ & (r["lead"] <= tie)).sum()), "above_1": int((differ & (r["lead"] > 1)).sum()),
-         "kl_mean": float(r["kl"].mean()), "kl_median": float(np.median(r["kl"])), "kl_p99": float(np.percentile(r["kl"], 99))}
+         "kl_mean": float(r["kl"].mean()), "kl_stderr": block_error(r["kl"], blocks), "kl_median": float(np.median(r["kl"])), "kl_p99": float(np.percentile(r["kl"], 99))}
     if "nll_a" in r:
         d = r["nll_b"] - r["nll_a"]
-        blocks = np.arange(len(d)) // BLOCK if blocks is None else np.asarray(blocks)
         s |= {"nll_ref": float(r["nll_a"].mean()), "delta_nll": float(d.mean()), "ppl_ratio": float(np.exp(d.mean())),
               "blocks": len(np.unique(blocks)), "delta_nll_stderr": block_error(d, blocks)}
     return s
 
 
 def table(parts):
-    head = ["part", "positions", "same top", "differ", "near ties", "lead > 1", "KL mean", "KL median", "KL p99", "reference NLL", "delta NLL (std. error)", "PPL ratio"]
+    head = ["part", "positions", "same top", "differ", "near ties", "lead > 1", "KL mean (std. error)", "KL median", "KL p99", "reference NLL", "delta NLL (std. error)", "PPL ratio"]
     lines = ["| " + " | ".join(head) + " |", "|---" * len(head) + "|"]
     for name, s in parts.items():
         nll = ["–"] * 3
+        error = lambda x: "one stretch" if x is None else f"{x:.4f}"  # noqa: E731
         if "delta_nll" in s:
-            error = "one stretch" if s["delta_nll_stderr"] is None else f"{s['delta_nll_stderr']:.4f}"
-            nll = [f"{s['nll_ref']:.3f}", f"{s['delta_nll']:+.4f} ({error})", f"{s['ppl_ratio']:.4f}"]
+            nll = [f"{s['nll_ref']:.3f}", f"{s['delta_nll']:+.4f} ({error(s['delta_nll_stderr'])})", f"{s['ppl_ratio']:.4f}"]
         lines.append("| " + " | ".join([name, str(s["positions"]), f"{s['same_top']:.1%}", str(s["differ"]), str(s["ties"]), str(s["above_1"]),
-                                         f"{s['kl_mean']:.4f}", f"{s['kl_median']:.4f}", f"{s['kl_p99']:.3f}"] + nll) + " |")
+                                         f"{s['kl_mean']:.4f} ({error(s['kl_stderr'])})", f"{s['kl_median']:.4f}", f"{s['kl_p99']:.3f}"] + nll) + " |")
     return "\n".join(lines)
 
 
