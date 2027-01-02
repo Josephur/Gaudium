@@ -10,6 +10,16 @@ use crate::engine::nemochonk::cards::placement::{
 };
 use crate::engine::nemochonk::runtime::engine::{lookup_max_from_env, validate_lookup_rows};
 
+// TODO(proof #1217): a queue ticket belongs to the one worker's parent,
+// whether the routed NIC is reading or idle.
+fn grant_parent(tag: u64, cards: usize) -> Result<Option<u32>, String> {
+    match (tag, cards) {
+        (0, _) => Ok(None),
+        (1, 1) => direct_owner::queue_parent().map(Some).map_err(|e| e.to_string()),
+        _ => Err("invalid NemoChonk worker grant".into()),
+    }
+}
+
 /// Entry point for `--nemochonk-card-worker <unix-socket-path>`.
 ///
 /// Opens the card assigned by `WorkerOpenSpec` (pinned to its PCI device by the parent via
@@ -17,7 +27,7 @@ use crate::engine::nemochonk::runtime::engine::{lookup_max_from_env, validate_lo
 /// loads this card's contiguous block slice + unified `LaneStatePlan` (including two-sided
 /// `gdp_preps` conv rollback rings), and serves `WorkerCmd` frames over `serve_card_worker`.
 pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
-    // Non-reader stages open their cards without a Lease.
+    // Plain stages have no NIC lease. Every deployment still needs the card gate.
     gaudium_base::before_a_card()?;
     mask_tail_from_env()?;
     crate::engine::nemochonk::experts::activation::from_env()?;
@@ -93,19 +103,15 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         None
     };
 
-    let (expected, probes, parent) = if mode & 4 != 0 {
-        let parent = match r_u64(&mut sock)? {
-            0 => None,
-            1 => Some(direct_owner::queue_parent().map_err(|e| e.to_string())?),
-            _ => return Err("invalid reader grant".into()),
-        };
+    let parent = grant_parent(r_u64(&mut sock)?, open.world_size)?;
+    let (expected, probes) = if mode & 4 != 0 {
         let expected = r_u64(&mut sock)?;
         if expected == 0 { return Err("missing reader reservation".into()); }
         let ask = crate::engine::insight::direct::link::Ask::read(&mut sock).map_err(|e| e.to_string())?;
         let probes = ask.probes.clone();
         ask.configure();
-        (expected, probes, parent)
-    } else { (0, None, None) };
+        (expected, probes)
+    } else { (0, None) };
 
     // Per hop one ring for tiles and one for writing steps, in the order the coordinator sends them.
     let step_slot = step_ring_slot(open.max_slot_bytes, open.tile_rows, open.max_step_rows);
@@ -286,6 +292,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         Ok((backend, shared))
     })();
 
+    drop(nic);
     let (backend, shared) = match open_res {
         Ok(v) => v,
         Err(e) => {
@@ -690,8 +697,8 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
                         let blks: Vec<i32> = tc.block_indices.iter().map(|&b| b as i32).collect();
                         w_i32_vec(&mut sock, &blks)?;
                     }
+                    w_u64(&mut sock, u64::from(grant.is_some()))?;
                     if readers != 0 {
-                        w_u64(&mut sock, u64::from(grant.is_some()))?;
                         w_u64(&mut sock, readers)?;
                         ask.ok_or("missing reader selection")?.write(&mut sock).map_err(|e| e.to_string())?;
                     }
@@ -842,7 +849,16 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
 
 #[cfg(test)]
 mod tests {
-    use super::worker_tiles;
+    use super::{grant_parent, worker_tiles};
+
+    #[test]
+    fn the_worker_grant_is_independent_of_reader_selection() {
+        assert_eq!(grant_parent(0, 1), Ok(None));
+        assert_eq!(grant_parent(0, 4), Ok(None));
+        assert_eq!(grant_parent(1, 1).unwrap(), Some(crate::engine::direct_owner::queue_parent().unwrap()));
+        assert!(grant_parent(1, 4).is_err());
+        assert!(grant_parent(2, 1).is_err());
+    }
 
     #[test]
     fn lane_command_worker_receives_only_the_wide_multi_lane_settings() {

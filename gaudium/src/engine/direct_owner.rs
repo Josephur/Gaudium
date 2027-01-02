@@ -351,7 +351,7 @@ pub(crate) enum NemoArea {
     /// The workers start on a profile with the common area, whatever this process itself runs on.
     Common,
     /// The workers can start on a copy of this profile with the wide area
-    /// ([`super::qwen4::direct::nic_profile::Wide::of_reports`]), if the plan with it fits
+    /// ([`super::shared::nic_profile::Wide::of_reports`] or [`super::shared::nic_profile::Wide::of`]), if the plan with it fits
     /// ([`CommandArea::choose`]); `sram_b` records whether common-area fallback preserves an
     /// inherited `SramB` profile against `GAUDIUM_DIRECT_STOCK_CONFIG`.
     Offered { root: PathBuf, sram_b: bool },
