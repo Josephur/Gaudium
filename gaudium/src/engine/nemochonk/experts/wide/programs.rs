@@ -25,6 +25,21 @@ impl WideMoeSchedule {
         r_post_mixer: Span,
         r_out: Span,
     ) -> Result<Vec<Node>, String> {
+        self.emit_program_as(prog_idx, launcher, cfg, w, r_block_in, r_post_mixer, r_out, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_program_as(
+        &self,
+        prog_idx: usize,
+        launcher: &dyn KernelLauncher,
+        cfg: &MoeBlockConfig,
+        w: &MoeWeightSpans,
+        r_block_in: Span,
+        r_post_mixer: Span,
+        r_out: Span,
+        forced_routes: bool,
+    ) -> Result<Vec<Node>, String> {
         if r_post_mixer.overlaps(r_out) {
             return Err("WideMoeSchedule requires disjoint r_post_mixer and r_out".into());
         }
@@ -32,6 +47,16 @@ impl WideMoeSchedule {
             .subprogs
             .get(prog_idx)
             .ok_or_else(|| format!("prog_idx {prog_idx} >= {}", self.subprogs.len()))?;
+        if forced_routes
+            && !matches!(
+                sub,
+                SubProg::V2Pre | SubProg::V2RouteCopy { .. } | SubProg::V2Chunk(_) | SubProg::V2Post
+            )
+        {
+            return Err(format!(
+                "forced V2 replay does not support sub-program variant at index {prog_idx}"
+            ));
+        }
         let mut nodes = Vec::new();
         match sub {
             SubProg::Chain { first, end, .. } => {
@@ -203,14 +228,25 @@ impl WideMoeSchedule {
                 self.emit_residual(launcher, cfg, w, r_post_mixer, r_out, done, &mut nodes)?;
             }
             SubProg::V2Pre => {
-                self.emit_v2_pre_only(launcher, cfg, w, r_block_in, &mut nodes)?;
+                self.emit_v2_pre_only(launcher, cfg, w, r_block_in, forced_routes, &mut nodes)?;
             }
             SubProg::V2RouteCopy { word_off, copy_bytes } => {
                 self.emit_v2_route_copy(*word_off, *copy_bytes, &mut nodes)?;
             }
             SubProg::V2Chunk(chunk) => {
                 let residuals = [r_block_in, r_post_mixer, r_out];
-                self.emit_v2_chunk(launcher, cfg, w, residuals, *chunk, None, &mut Default::default(), &mut nodes)?;
+                self.emit_v2_chunk_with_prev_as(
+                    launcher,
+                    cfg,
+                    w,
+                    residuals,
+                    *chunk,
+                    None,
+                    &mut Default::default(),
+                    &mut None,
+                    forced_routes,
+                    &mut nodes,
+                )?;
             }
             SubProg::V2Post => {
                 let steps = V2Steps::of(self, launcher, cfg, w)?;
