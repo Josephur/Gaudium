@@ -51,6 +51,17 @@ def expert_build(line):
     return record
 
 
+def automatic_rows(session):
+    """Widths at which a prompt may use routed H64 while ordinary H32 stays static."""
+    scope = session.get("v2_compact_scope")
+    if scope not in ("auto_wide_read", "auto_narrow_read"):
+        return set()
+    widths = {4096} if scope == "auto_wide_read" else set()
+    if session.get("v2_narrow_h64") == "true":
+        widths.add(1024)
+    return widths
+
+
 def stage(rows, need):
     # A cache hit references an owner. Only what the owner returns counts as a release.
     warm = {}
@@ -73,9 +84,14 @@ def stage(rows, need):
     routed = counters["executed_routed"]
     static = counters["executed_static_wide"]
     problems = []
-    if need == "compact" and (not routed or static or session["v2_compact"] != "true"):
+    # The ordinary 32-row switch stays off for automatically routed prompt tiles.
+    # Check the loaded capability and the builds separately from the execution counts.
+    widths = automatic_rows(session)
+    h64 = session["v2_compact_128"] == "true"
+    ordinary = session["v2_compact"] == "true"
+    if need == "compact" and (not routed or static or not (ordinary or (widths and h64))):
         problems.append("expected routed experts on every wide tile")
-    if need == "mixed" and (not routed or not static or session["v2_compact_128"] != "true"):
+    if need == "mixed" and (not routed or not static or not h64):
         problems.append("expected both routed and static wide experts")
     if need == "static" and (routed or not static):
         problems.append("expected static experts on every wide tile")
@@ -90,10 +106,17 @@ def stage(rows, need):
     floors = [int(fields(line)["free_pages"]) for kind in ("prewarm_prefill", "cache", "prefill_cache", "packed-cache", "mtp-cache")
               for line in rows[kind] if "free_pages=" in line]
     builds = [expert_build(line) for line in rows["expert_build"]]
+    if session.get("v2_compact_scope", "").startswith("auto_"):
+        routed_builds = [b for b in builds if b["routed"]]
+        if ordinary or (routed and not routed_builds):
+            problems.append("automatic routing disagrees with the session or lacks a routed build")
+        if any(b["operation"] != "Reading" or b["T"] not in widths or b["slot_rows"] != 64
+               for b in routed_builds):
+            problems.append("routed build outside the automatic prompt scope")
     # Builds are observed before insertion. They may overlap the entry that will be
     # replaced, so never use their sum as a cache total.
     for build in builds:
-        if build["routed"] and build["slot_rows"] >= 64 and session["v2_compact_128"] != "true":
+        if build["routed"] and build["slot_rows"] >= 64 and not h64:
             problems.append("routed H64 without both 128-row controllers")
             break
     floors.extend(b["free"] for b in builds)
