@@ -1516,7 +1516,8 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
             );
         }
         (Some(m), _) => m,
-        (None, Some(_)) => RouteCaptureMode::Full,
+        (None, Some(_)) if replay_path.is_none() => RouteCaptureMode::Full,
+        (None, Some(_)) => RouteCaptureMode::Counts,
         (None, None) => RouteCaptureMode::Counts,
     };
     let blocks = blocks.unwrap_or_else(|| vec![11, 12, 13, 17, 27, 30]);
@@ -1988,6 +1989,10 @@ mod tests {
         assert_eq!(parse_route_census_cli_spec("blocks=13,rows=1024").unwrap().mode, RouteCaptureMode::Counts);
         assert_eq!(parse_route_census_cli_spec("blocks=13,rows=1024,out=/o").unwrap().mode, RouteCaptureMode::Full);
 
+        assert_eq!(
+            parse_route_census_cli_spec("blocks=13,rows=1024,out=/o,replay=/o/r.json").unwrap().mode,
+            RouteCaptureMode::Counts
+        );
         assert!(parse_route_census_cli_spec("mode=full,blocks=13,rows=1024").unwrap_err().contains("requires out="));
         assert!(parse_route_census_cli_spec("bogus=1").unwrap_err().contains("unknown"));
         assert!(parse_route_census_cli_spec("slot_h=128").unwrap_err().contains("unsupported slot_h"));

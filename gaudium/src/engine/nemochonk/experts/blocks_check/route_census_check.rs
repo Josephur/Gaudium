@@ -518,14 +518,11 @@ pub fn run_v2_route_census(
     let buffer_bytes: u64 = 10_240 << 20;
     let arena_bytes: u64 = buffer_bytes + (400 << 20);
     let config = direct_owner::routed_config(arena_bytes, 0)?;
-    let raw_session = if g2cf_exec::runtime::dag_sram_b_preflight().is_ok() {
-        DagSession::open_compact_mme_sram_b(config)
-            .map_err(|e| format!("open compact sram-b session: {e}"))?
+    let mut session = if g2cf_exec::runtime::dag_sram_b_preflight().is_ok() {
+        routes::opened(DagSession::open_compact_mme_sram_b(config).map_err(|e| format!("open compact sram-b session: {e}"))?)
     } else {
-        DagSession::open_compact_mme_reports(config)
-            .map_err(|e| format!("open compact reports session: {e}"))?
-    };
-    let mut session = routes::opened(raw_session).map_err(|e| format!("routes::opened: {e}"))?;
+        routes::opened(DagSession::open_compact_mme_reports(config).map_err(|e| format!("open compact reports session: {e}"))?)
+    }.map_err(|e| format!("routes::opened: {e}"))?;
 
     let res = (|| -> Result<(), String> {
         session.set_mme_report_limit(MME_REPORT_LIMIT).map_err(|e| format!("{e}"))?;
@@ -715,7 +712,7 @@ pub fn run_v2_route_census(
                     ));
                 }
 
-                // Poison ALL writable scratch, compact route words, and output BEFORE launching.
+                // Clear the HBM scratch, route words and output. The SRAM banks are filled by the program.
                 poison_v2_trial_state(&mut session, buf, &bump, routes_opt.as_ref(), &sched, s_out)?;
 
                 let mut dags = Vec::with_capacity(sched.program_count());
@@ -745,7 +742,7 @@ pub fn run_v2_route_census(
                         block_idx: blk_idx,
                         checkpoint_layer: blk.ffn_ckpt_layer,
                         rows: t,
-                        valid_rows: cli.valid_rows.unwrap_or(t),
+                        valid_rows: replay_dump.as_ref().map_or_else(|| cli.valid_rows.unwrap_or(t), |(dump, _)| dump.meta.valid_rows),
                         num_experts: cfg.num_experts,
                         top_k: cfg.top_k,
                         slot_rows: vp.slot_rows,
@@ -958,7 +955,10 @@ pub fn run_v2_route_census(
                             .map_err(|e| format!("write census.jsonl: {e}"))?;
                         writeln!(f, "{rec}").map_err(|e| format!("write replay record: {e}"))?;
                     }
-                    if status == "mismatch" {
+                    if !routes_match {
+                        return Err(format!("forced replay cannot verify different routes at block {blk_idx} T={t}"));
+                    }
+                    if !verified {
                         return Err(format!(
                             "forced replay MISMATCH on matching routes: blk={blk_idx:02} T={t} diffs={diffs} first_diff={first_diff:?} dump_out_match={dump_out_match} routed_sha={} forced_sha={} dump_sha={}",
                             snap.meta.output_sha256,
