@@ -43,6 +43,7 @@ fn left_out(key: &str) -> Option<&'static str> {
         | "GAUDIUM_NEMO_PREWARM" | "GAUDIUM_NEMO_PROFILE" | "GAUDIUM_NEMO_STEP_TIMELINE" => "separate NemoChonk stage launcher",
         "GAUDIUM_NEMO_WIDE_COMMANDS" => "parent chooses the command area, its NemoChonk stage workers start on that profile",
         "GAUDIUM_CIRCUIT_BREAKER_TEST_NAN" => "retired",
+        "GAUDIUM_NEMO_MIXER_TIMING" => "NemoChonk stage workers inherit it, no other worker reads it",
         "GAUDIUM_MG_DRAFT_DEBUG" | "GAUDIUM_MG_KERNELS" | "GAUDIUM_MG_FP8_TRACE" | "GAUDIUM_MG_LANE_PAGES"
         | "GAUDIUM_MG_PF_PAIR" | "GAUDIUM_MG_PF_PROF" | "GAUDIUM_MG_TIMING" | "GAUDIUM_PAGES_BENCH"
         | "GAUDIUM_PAGES_BENCH_DENSE" => "Muse worker inherits the environment",

@@ -208,6 +208,22 @@ impl LiveCardSession {
         let _ = self.sram_guard.mark_drained(ticket);
         res
     }
+
+    /// [`Self::run_sequence_guarded`] for the mixers of a prompt tile under the mixer timing: the same
+    /// programs in the same order, with the time each one took.
+    pub(super) fn run_mixers_timed(
+        &mut self,
+        program_name: &str,
+        sram_ranges: &[SramRange],
+        marked: bool,
+        dags: &[&PreparedDag],
+    ) -> Result<Vec<mixer_timing::ProgramTime>, String> {
+        let ticket = self.sram_guard.begin_submit(program_name, sram_ranges)?;
+        let res = mixer_timing::run(&mut self.session, dags, marked).map_err(|e| format!("{program_name}: {e}"));
+        let _ = self.sram_guard.mark_drained(ticket);
+        res
+    }
+
     pub fn upload_span(&mut self, dst: Span, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() as u64 != dst.bytes() {
             return Err(format!(

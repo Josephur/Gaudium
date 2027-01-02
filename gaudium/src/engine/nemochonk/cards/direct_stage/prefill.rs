@@ -1630,6 +1630,7 @@ impl DirectStageBackend {
         let key = select_prompt(key, valid_rows, |k| self.prefill_cache.contains(k));
         let is_first_stage = self.arena.rank == 0;
         let is_last_stage = self.arena.rank + 1 == self.arena.world_size;
+        let mut times = mixer_timing::TileTimes::begin(self.arena.rank, lane, cur_pos, sub_rows, valid_rows, key.ctx_bucket);
         if !self.ensure_prefill_program(key)? {
             return Ok(false);
         }
@@ -1661,6 +1662,9 @@ impl DirectStageBackend {
             )
         };
         self.upload_bytes(ctrl_slab, &ctrl_bytes)?;
+        if let Some(t) = &mut times {
+            t.ready();
+        }
 
         // Interleave consecutive cached PreparedDags (`run_sequence_streamed`) with shared
         // lane- & ctx_bucket-independent `run_cached_wide_moe` steps.
@@ -1679,11 +1683,8 @@ impl DirectStageBackend {
                             .take_while(|s| !matches!(s, CachedPrefillStep::WideMoe(_)))
                             .count();
                         let keys = cur_pos + u64::from(valid_rows);
-                        let refs: Vec<&PreparedDag> = prog
-                            .sequence(&prog.steps[step_idx..end], keys)
-                            .into_iter()
-                            .map(|dag| prog.dag_ref(dag))
-                            .collect();
+                        let order = prog.sequence(&prog.steps[step_idx..end], keys);
+                        let refs: Vec<&PreparedDag> = order.iter().map(|&dag| prog.dag_ref(dag)).collect();
                         let t_run = Instant::now();
                         {
                             let mut guard =
@@ -1696,12 +1697,18 @@ impl DirectStageBackend {
                             } else {
                                 Vec::new()
                             };
-                            live.run_sequence_guarded(
-                                &format!("cached_prefill_plain_s{}_T{sub_rows}", self.arena.rank),
-                                &sparse_sram,
-                                true,
-                                &refs,
-                            )?;
+                            let name = format!("cached_prefill_plain_s{}_T{sub_rows}", self.arena.rank);
+                            match &mut times {
+                                None => live.run_sequence_guarded(&name, &sparse_sram, true, &refs)?,
+                                Some(t) => {
+                                    let ran = live.run_mixers_timed(&name, &sparse_sram, t.marked(), &refs)?;
+                                    let experts = match prog.steps.get(end) {
+                                        Some(CachedPrefillStep::WideMoe(wm)) => Some(wm.block_idx),
+                                        _ => None,
+                                    };
+                                    t.sequence(experts, t_run, order.iter().map(|&dag| prog.roles(dag)).collect(), ran);
+                                }
+                            }
                         }
                         self.step_profile.run_us += t_run.elapsed().as_secs_f64() * 1e6;
                         self.step_profile.dag_count += refs.len() as u32;
@@ -1722,6 +1729,7 @@ impl DirectStageBackend {
                 let mp_clone = mp.clone();
                 let fsl_copy = *fsl;
                 let run_before = self.step_profile.run_us;
+                let t_experts = times.is_some().then(Instant::now);
                 if self.served_route_capture.is_some() {
                     self.active_served_tile = Some(route_capture::ActiveServedTile { cur_pos, valid_rows });
                 }
@@ -1741,17 +1749,28 @@ impl DirectStageBackend {
                     self.active_served_tile = None;
                 }
                 wm_res?;
+                if let (Some(t), Some(since)) = (&mut times, t_experts) {
+                    t.experts(since);
+                }
                 self.step_profile.moe_us += (self.step_profile.run_us - run_before).max(0.0);
                 step_idx += 1;
             }
             if step_idx < step_count {
                 // Everything the tile holds now lies in its scratch and its lane. A step may have
                 // pushed the program out of the cache; the same key gives the same addresses.
+                let t_between = times.is_some().then(Instant::now);
                 self.let_steps_in(between)?;
+                if let (Some(t), Some(since)) = (&mut times, t_between) {
+                    t.between(since);
+                }
                 if !self.ensure_prefill_program(key)? {
                     return Err("cannot replace a prompt program during execution".into());
                 }
             }
+        }
+
+        if let Some(t) = times {
+            t.end();
         }
 
         for slot in &mut self.lane_states[lane].conv_slot {
