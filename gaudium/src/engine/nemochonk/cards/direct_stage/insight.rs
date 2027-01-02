@@ -854,7 +854,9 @@ impl Observations {
             });
             let len = prompt.len();
             if let Some(nic) = self.nic.as_mut().filter(|_| tap.is_some()) {
+                let timer = b.profile_enabled.then(|| (std::time::Instant::now(), b.step_profile()));
                 nic.mirror(b, lane, 0, len)?;
+                let copied = timer.map(|(t, p)| (t, p, t.elapsed().as_secs_f64() * 1e6));
                 match &mut nic.readers {
                     Readers::Single(t) => {
                         t.begin(tap.clone(), len, InPlace::default())?;
@@ -877,6 +879,19 @@ impl Observations {
                             t.told(s, e, OWN);
                         }
                     }
+                }
+                if let Some((t, before, copy_us)) = copied {
+                    let after = b.step_profile();
+                    let prep = after.prepare_us - before.prepare_us;
+                    let run = after.run_us - before.run_us;
+                    let release = after.release_us - before.release_us;
+                    let read = after.download_us - before.download_us;
+                    let up = after.upload_us - before.upload_us;
+                    let tap_us = t.elapsed().as_secs_f64() * 1e6 - copy_us;
+                    eprintln!(
+                        "[PROFILE readers] id={id} lane={lane} pos={} rows={} copy_us={copy_us:.2} tap_us={tap_us:.2} prep_us={prep:.2} run_us={run:.2} release_us={release:.2} d2h_us={read:.2} h2d_us={up:.2}",
+                        0, len,
+                    );
                 }
             }
             *slot = Some(Request {
@@ -913,7 +928,9 @@ impl Observations {
                     return Err("unsolicited observation layers".into());
                 }
                 if let Some(nic) = self.nic.as_mut().filter(|_| r.tap.is_some()) {
+                    let timer = b.profile_enabled.then(|| (std::time::Instant::now(), b.step_profile()));
                     nic.mirror(b, lane, pos, n)?;
+                    let copied = timer.map(|(t, p)| (t, p, t.elapsed().as_secs_f64() * 1e6));
                     let mut guard = session()?;
                     nic.commit(
                         &mut guard.as_mut().ok_or("closed session")?.session,
@@ -921,6 +938,19 @@ impl Observations {
                         r,
                         n,
                     )?;
+                    if let Some((t, before, copy_us)) = copied {
+                        let after = b.step_profile();
+                        let prep = after.prepare_us - before.prepare_us;
+                        let run = after.run_us - before.run_us;
+                        let release = after.release_us - before.release_us;
+                        let read = after.download_us - before.download_us;
+                        let up = after.upload_us - before.upload_us;
+                        let tap_us = t.elapsed().as_secs_f64() * 1e6 - copy_us;
+                        eprintln!(
+                            "[PROFILE readers] id={id} lane={lane} pos={} rows={} copy_us={copy_us:.2} tap_us={tap_us:.2} prep_us={prep:.2} run_us={run:.2} release_us={release:.2} d2h_us={read:.2} h2d_us={up:.2}",
+                            pos, n,
+                        );
+                    }
                 }
                 r.capture(lane, b.spec.dim as usize, &inputs, &outputs)?;
                 r.pos += n as u64;
