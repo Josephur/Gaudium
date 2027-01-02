@@ -29,7 +29,7 @@ pub(super) fn parse_v2_overlap(value: Option<&str>) -> Result<bool, String> {
 
 /// The setting of this process. The memory plan and the programs both ask here, so they agree.
 // TODO(proof #1217): the value never changes while a process runs.
-pub(super) fn v2_overlap() -> Result<bool, String> {
+pub(crate) fn v2_overlap() -> Result<bool, String> {
     static SET: OnceLock<Result<bool, String>> = OnceLock::new();
     SET.get_or_init(|| {
         let value = std::env::var_os(V2_OVERLAP_ENV);

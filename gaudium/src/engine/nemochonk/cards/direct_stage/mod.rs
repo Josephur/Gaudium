@@ -28,6 +28,7 @@ mod prefill_chain;
 mod prefill_room;
 mod reclaim;
 mod ref_check;
+mod route_capture;
 mod session;
 mod wire;
 #[cfg(test)]
@@ -744,6 +745,10 @@ pub struct DirectStageBackend {
     take_head_lists: bool,
     /// Rows of the steps that ran inside the running tile, for its profile line.
     steps_in_tile: Vec<u32>,
+    /// Optional single-shot served prefill route capture (`GAUDIUM_NEMO_SERVED_ROUTE_CAPTURE`).
+    served_route_capture: Option<Box<route_capture::ServedRouteCapture>>,
+    /// Coordinates of the currently executing prefill tile when `served_route_capture` is active.
+    active_served_tile: Option<route_capture::ActiveServedTile>,
     /// Detached control prefill donors kept for Rapid selective DAG reuse on kernel-only edits (#1314).
     #[cfg(feature = "rapid-stage")]
     rapid_prefill_donors: Vec<Arc<CachedPrefillFixed>>,
