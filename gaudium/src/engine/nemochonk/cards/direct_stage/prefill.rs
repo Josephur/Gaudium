@@ -48,7 +48,7 @@ const BESIDE_SPARE_PAGES: usize = 512;
 
 /// Query under the session lock. Staging a kernel or a different live width
 /// can cost more than the planning estimate, even at the same tile height.
-fn secondary_room(session: &DagSession, pages: usize) -> bool {
+pub(super) fn secondary_room(session: &DagSession, pages: usize) -> bool {
     crate::decisions::v2_moe_secondary_fits(
         session.free_command_pages() as u64,
         pages as u64,

@@ -21,27 +21,41 @@ pub(super) fn hot_shapes(lanes: usize, buckets: &[u32], max_width: u32) -> impl 
     })
 }
 
-// Keep all lengths for the common writing and verification steps. Widths used
-// only on a partial proposal are cheaper to prepare on demand than the experts.
+// For file experts, make room for both prompt widths before preparing the
+// shorter verification steps at the end of a reply.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmSet {
+    All,
+    Steady,
+    Partial,
+}
+
 fn warm_shapes(
-    lanes: usize, buckets: &[u32], max_width: u32, steady: bool,
+    lanes: usize, buckets: &[u32], max_width: u32, set: WarmSet,
 ) -> impl Iterator<Item = (usize, u32, u32)> + '_ {
-    hot_shapes(lanes, buckets, max_width)
-        .filter(move |&(_, _, width)| !steady || matches!(width, 1 | 4))
+    hot_shapes(lanes, buckets, max_width).filter(move |&(_, _, width)| match set {
+        WarmSet::All => true,
+        WarmSet::Steady => matches!(width, 1 | 4),
+        WarmSet::Partial => matches!(width, 2 | 3),
+    })
 }
 
 #[test]
 fn file_experts_keep_steady_steps_in_every_warm_bucket() {
     let buckets = [512, 2048, 8192, 32768];
-    let steps = warm_shapes(1, &buckets, 5, true).collect::<Vec<_>>();
+    let steps = warm_shapes(1, &buckets, 5, WarmSet::Steady).collect::<Vec<_>>();
     assert_eq!(steps.len(), 8);
     for bucket in buckets {
         for width in [1, 4] {
             assert!(steps.contains(&(0, bucket, width)));
         }
     }
-    assert_eq!(warm_shapes(1, &buckets, 5, false).count(), 20);
-    assert_eq!(warm_shapes(1, &buckets, 1, true).count(), 4);
+    assert_eq!(warm_shapes(1, &buckets, 5, WarmSet::All).count(), 20);
+    assert_eq!(warm_shapes(1, &buckets, 1, WarmSet::Steady).count(), 4);
+    let rest = warm_shapes(1, &buckets, 5, WarmSet::Partial).collect::<Vec<_>>();
+    assert_eq!(rest.len(), 8);
+    assert!(rest.iter().all(|s| !steps.contains(s) && matches!(s.2, 2 | 3)));
+    assert_eq!(warm_shapes(1, &buckets, 1, WarmSet::Partial).count(), 0);
 }
 
 #[test]
@@ -75,6 +89,16 @@ impl DirectStageBackend {
     /// Beyond one packed group, leave room for actual packed keys and prompt tiles.
     /// Warm only the primary lane's steady decode and verify widths in each bucket.
     pub fn prewarm_hot_decode_programs(&mut self) -> Result<usize, String> {
+        let short = prefill_room::decode_set_short(self.prefill_pool_pin, self.prefill_options.tiles.pool_pages);
+        let limited = short || self.prefill_options.resident_tail != 0;
+        self.warm_decode_set(if limited { WarmSet::Steady } else { WarmSet::All })
+    }
+
+    pub(in crate::engine::nemochonk::cards::direct_stage) fn prewarm_partial_steps(&mut self) -> Result<usize, String> {
+        self.warm_decode_set(WarmSet::Partial)
+    }
+
+    fn warm_decode_set(&mut self, set: WarmSet) -> Result<usize, String> {
         let t0 = Instant::now();
         let base = self.arena_base()?;
         let is_last_stage = self.arena.rank + 1 == self.arena.world_size;
@@ -98,8 +122,13 @@ impl DirectStageBackend {
         }
 
         let mut compiled_count = 0usize;
-        let steady = short || self.prefill_options.resident_tail != 0;
-        'outer: for (lane, ctx_bucket, sub_rows) in warm_shapes(self.arena.lanes, &buckets, max_width, steady) {
+        let partial = set == WarmSet::Partial;
+        // Long cached conversations see a cold partial step on the first
+        // short reply. Fill those buckets first with the remaining pages.
+        if partial {
+            buckets.reverse();
+        }
+        'outer: for (lane, ctx_bucket, sub_rows) in warm_shapes(self.arena.lanes, &buckets, max_width, set) {
             if self.decode_cache.stats().entries >= self.decode_cache.capacity() {
                 break 'outer;
             }
@@ -149,6 +178,12 @@ impl DirectStageBackend {
                 Err(PrepareError::Full(_)) => break 'outer,
                 Err(e) => return Err(e.message()),
             };
+            // TODO(proof #1217): a partial step may keep only pages above the
+            // compile reserve. Release its complete binding on a shortfall.
+            if partial && !super::super::prefill::secondary_room(&live.session, MIN_FREE_CMD_PAGES_FOR_COMPILE) {
+                prog.release(&mut live.session).map_err(|e| e.to_string())?;
+                break 'outer;
+            }
             let v2_counts = prog.v2_moe_counts;
             let gone = Released::default();
             let kept = self
@@ -163,7 +198,7 @@ impl DirectStageBackend {
         // Prime is context independent. Warm the primary lane's MTP chain
         // in each trunk bucket before reserving entries for other lanes.
         let mut mtp_compiled = 0usize;
-        if self.arena.mtp.is_some() && self.mtp_dsa_geom.is_some() && !buckets.is_empty() {
+        if !partial && self.arena.mtp.is_some() && self.mtp_dsa_geom.is_some() && !buckets.is_empty() {
             let mtp_bucket = buckets[0];
             let mtp_specs = [
                 (
@@ -216,8 +251,9 @@ impl DirectStageBackend {
                 live.session.free_command_pages(),
             )
         };
+        let label = if partial { "prewarm partial" } else { "prewarm" };
         write_stage_stderr_line(&format!(
-            "[prewarm stage {}] compiled {compiled_count} trunk + {mtp_compiled} mtp programs (lanes={} max_width={max_width} buckets={buckets:?}) in {:.1}ms | cmd_pages={used_pages} free_pages={free_pages}\n",
+            "[{label} stage {}] compiled {compiled_count} trunk + {mtp_compiled} mtp programs (lanes={} max_width={max_width} buckets={buckets:?}) in {:.1}ms | cmd_pages={used_pages} free_pages={free_pages}\n",
             self.arena.rank,
             self.arena.lanes,
             t0.elapsed().as_secs_f64() * 1e3,

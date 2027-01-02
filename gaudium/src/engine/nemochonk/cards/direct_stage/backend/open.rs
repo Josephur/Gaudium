@@ -802,6 +802,9 @@ impl DirectStageBackend {
             if !prompt_first {
                 self.prewarm_hot_prefill_programs()?;
             }
+            if self.prefill_options.resident_tail != 0 {
+                self.with_step_memory(Self::prewarm_partial_steps)?;
+            }
         }
         // The prewarmed load's planned SRAM peak, for the dashboard's SRAM bar.
         // Later requests prepare more programs into the same session; the bar
