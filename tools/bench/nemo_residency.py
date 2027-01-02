@@ -30,6 +30,12 @@ def unique(rows, what):
 def expert_build(line):
     data = fields(line)
     record = numbers(line, "block T dags pages free table_free table_extent")
+    # The pool can shrink when another kernel window is staged. A later
+    # snapshot cannot be used to check the capacity of this allocation.
+    if "total" in data:
+        record.update(numbers(line, "total"))
+        if record["free"] + record["pages"] > record["total"]:
+            raise ValueError("expert build outside the current command pool")
     if not record["T"] or not record["dags"] or not record["pages"]:
         raise ValueError("empty expert build")
     if record["table_extent"] > record["table_free"]:
@@ -112,7 +118,7 @@ def stage(rows, need):
             raise ValueError("unexpected pool snapshots or order")
         if before["table_total"] != after["table_total"] or before["table_free"] > after["table_free"]:
             raise ValueError("run table changed capacity or lost space at release")
-        if any(b["table_free"] > before["table_total"] or b["free"] + b["pages"] > before["total"] for b in builds):
+        if any(b["table_free"] > before["table_total"] for b in builds):
             raise ValueError("expert build outside the session capacity")
         if before["total"] != after["total"]:
             raise ValueError("command capacity changed during release")

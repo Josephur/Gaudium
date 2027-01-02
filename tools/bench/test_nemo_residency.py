@@ -7,7 +7,7 @@ from nemo_residency import analyze
 
 LOAD = """[stage 0] session=compact-mme-reports (v2_compact=true, v2_compact_128=true)
 [PROFILE prewarm_prefill stage 0] lane=0 T=1024 ctx_bucket=2048 built=true cmd_pages=30 free_pages=64
-[PROFILE expert_build stage 0] warm=true block=13 T=1024 class=Reading slot_rows=64 waves=332 live=7168 routed=true dags=4 pages=12 free=52 table_free=30 table_extent=16
+[PROFILE expert_build stage 0] warm=true block=13 T=1024 class=Reading slot_rows=64 waves=332 live=7168 routed=true dags=4 pages=12 free=52 total=100 table_free=30 table_extent=16
 [PROFILE cache_close stage 0] wide=80/1/0 prefill=99/1/0 decode=4/1/1 mtp=0/0/0 (hits/misses/evictions)
 [stage 0] v2_moe_prefill: compiled_routed=1 executed_routed=80 executed_static_wide=0 executed_static_short=1
 [PROFILE command_pool stage 0] event=close used=60 free=40 total=100 windows=15 table_free=24 table_total=80 table_extent=20
@@ -42,6 +42,13 @@ class Residency(unittest.TestCase):
         row, = analyze(LOAD.replace("prefill=29", "prefill=28").splitlines(), 1)
         self.assertEqual(row["unaccounted_pages"], 1)
         self.assertTrue(row["problems"])
+
+    def test_build_uses_its_own_capacity_before_kernel_staging(self):
+        early = LOAD.replace("free=52 total=100", "free=101 total=114")
+        row, = analyze(early.splitlines(), 1, require_pool=True)
+        self.assertFalse(row["problems"])
+        self.assertEqual(row["expert_builds"][0]["total"], 114)
+        self.assertEqual(row["pools"]["close"]["total"], 100)
 
     def test_failed_prewarm_and_replacement_peak(self):
         build = next(s for s in LOAD.splitlines() if "expert_build" in s)

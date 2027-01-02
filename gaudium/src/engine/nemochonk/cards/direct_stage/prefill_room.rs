@@ -30,10 +30,11 @@ pub(super) fn record_wide_build(
         .map_or((0, 0, 0), |(plan, _, _)| (plan.slot_rows, plan.n_waves, plan.d_exp_live));
     let routed = schedule.has_v2_compact();
     write_stage_stderr_line(&format!(
-        "[PROFILE expert_build stage {rank}] warm={warm} block={} T={} class={:?} slot_rows={slot_rows} routed={routed} waves={waves} live={live} dags={} pages={} free={} table_free={} table_extent={}\n",
+        "[PROFILE expert_build stage {rank}] warm={warm} block={} T={} class={:?} slot_rows={slot_rows} routed={routed} waves={waves} live={live} dags={} pages={} free={} total={} table_free={} table_extent={}\n",
         key.block_idx, key.sub_rows, key.expert_class, dags.len(),
         dags.iter().map(PreparedDag::command_pages).sum::<usize>(),
-        session.free_command_pages(), session.free_compact_table_runs(), session.largest_compact_table_runs(),
+        session.free_command_pages(), session.total_command_pages(),
+        session.free_compact_table_runs(), session.largest_compact_table_runs(),
     ));
 }
 
