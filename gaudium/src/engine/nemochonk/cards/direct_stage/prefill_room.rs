@@ -8,6 +8,35 @@ use crate::engine::nemochonk::cards::prefill_cache::{
 use crate::engine::nemochonk::runtime::engine::{NEMOCHONK_TILE_ROWS, SUPPORTED_PREFILL_TILE_ROWS};
 use std::sync::Arc;
 
+/// A point in the session's actual command and run-table allocations. The allocator counts
+/// shared owners once. Kernel windows reduce the available pool as more code is staged.
+pub(super) fn record_pool(rank: usize, event: &str, session: &DagSession) {
+    let footprint = session.command_footprint();
+    write_stage_stderr_line(&format!(
+        "[PROFILE command_pool stage {rank}] event={event} used={} free={} total={} windows={} table_free={} table_total={} table_extent={}\n",
+        footprint.command_pages, session.free_command_pages(), session.total_command_pages(),
+        footprint.kernel_windows, session.free_compact_table_runs(), session.total_compact_table_runs(),
+        session.largest_compact_table_runs(),
+    ));
+}
+
+/// Report a completed group *before* inserting it. At this point it can still coexist with
+/// a displaced entry, or be rolled back together with its peers on a secondary width.
+pub(super) fn record_wide_build(
+    rank: usize, key: WideMoeCacheKey, warm: bool, dags: &[PreparedDag], session: &DagSession,
+    schedule: &crate::engine::nemochonk::experts::wide::WideMoeSchedule,
+) {
+    let (slot_rows, waves, live) = schedule.v2.as_ref()
+        .map_or((0, 0, 0), |(plan, _, _)| (plan.slot_rows, plan.n_waves, plan.d_exp_live));
+    let routed = schedule.has_v2_compact();
+    write_stage_stderr_line(&format!(
+        "[PROFILE expert_build stage {rank}] warm={warm} block={} T={} class={:?} slot_rows={slot_rows} routed={routed} waves={waves} live={live} dags={} pages={} free={} table_free={} table_extent={}\n",
+        key.block_idx, key.sub_rows, key.expert_class, dags.len(),
+        dags.iter().map(PreparedDag::command_pages).sum::<usize>(),
+        session.free_command_pages(), session.free_compact_table_runs(), session.largest_compact_table_runs(),
+    ));
+}
+
 /// What a stage holds besides experts and prompt programs while two tile widths are resident: the
 /// session, the drafter and the first decode programs.
 const BESIDE_RESERVE_PAGES: u64 = POOL_PIN_DECODE_RESERVE_PAGES + 4_096;

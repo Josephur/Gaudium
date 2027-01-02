@@ -911,6 +911,9 @@ impl DirectStageBackend {
                 if let Err(e) = built {
                     return Err(undone(e, release(session, dags)));
                 }
+                if self.profile_enabled {
+                    prefill_room::record_wide_build(self.arena.rank, key, true, &dags, session, &sched);
+                }
                 Ok(dags)
             },
             |session, dags| release(session, dags),
@@ -1118,7 +1121,12 @@ impl DirectStageBackend {
                     .map_err(|e| format!("verify WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"))
             });
             match built {
-                Ok(()) => Ok((dags, v2_kind)),
+                Ok(()) => {
+                    if self.profile_enabled {
+                        prefill_room::record_wide_build(self.arena.rank, key, false, &dags, session, &sched);
+                    }
+                    Ok((dags, v2_kind))
+                }
                 Err(e) => Err(undone(e, release(session, dags))),
             }
         };

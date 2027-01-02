@@ -1935,6 +1935,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `live_phases.py`: Check that one engine process was seen in every required phase, also in phases shorter than the dashboard's interval
 - `max_context.py`: Ask a served model the longest prompt its context takes, without drafts and with them, and judge the replies
 - `needle.py`: Run a reproducible Qwen4 needle grid, or replay its chat fixtures
+- `nemo_residency.py`: Reconcile a Direct NemoChonk load's command pages, table space and executed expert paths
 - `q4_direct_pair.py`: Check completed Qwen4 Direct-SCAL logs in ABBA or ABBA BAAB order
 - `q4_direct_profile.py`: Check and summarize consecutive Qwen4 K=0 decode rows from --profile-steps
 
