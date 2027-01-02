@@ -289,6 +289,23 @@ fn mirror_rows(
 }
 
 impl Nic {
+    // The planning calculation covers the rounded byte count. Confirm the
+    // actual bound cache still describes that one contiguous BF16 key group.
+    fn live_span(
+        p: &DirectPlan, arena: &StageArenaPlan, backing: Span, lane: usize, unit: usize, bytes: u64,
+    ) -> Result<Span, String> {
+        let state = DirectStageBackend::bind_lane_at(arena, backing, lane)?;
+        let block = state.sparse.iter().find(|b| b.block_idx == unit).ok_or("no radar cache")?;
+        let cache = block.cache;
+        if cache.kv_scale.is_some() || block.offsets.k_row_bytes != KEY
+            || u64::from(arena.lane_state.context_len) != p.max_ctx()
+            || bytes / KEY > u64::from(cache.max_len)
+        {
+            return Err("incompatible live radar cache".into());
+        }
+        cache.k_cache.subspan(0, bytes).map_err(|e| e.to_string())
+    }
+
     fn bind(
         p: DirectPlan,
         arena: &StageArenaPlan,
@@ -319,13 +336,7 @@ impl Nic {
         if let Some(unit) = radar {
             for lane in 0..p.lanes() {
                 if let Some(buf) = live_keys {
-                    let state = DirectStageBackend::bind_lane_at(arena, buf.span(), lane as usize)?;
-                    let cache = state.sparse.iter().find(|b| b.block_idx == unit)
-                        .ok_or("no radar cache")?.cache;
-                    if cache.kv_scale.is_some() || layout.key / KEY > u64::from(cache.max_len) {
-                        return Err("incompatible live radar cache".into());
-                    }
-                    keys.push(cache.k_cache.subspan(0, layout.key).map_err(|e| e.to_string())?);
+                    keys.push(Self::live_span(&p, arena, buf.span(), lane as usize, unit, layout.key)?);
                 } else {
                     keys.push(take(layout.key)?);
                 }
@@ -379,7 +390,7 @@ impl Nic {
         };
         let key = *self.planes.keys.get(lane).ok_or("no radar lane")?;
         let end = start.checked_add(rows as u64).ok_or("radar row overflow")?;
-        if end > key.bytes() / KEY / self.planes.groups {
+        if end > u64::from(b.arena.lane_state.context_len) || end > key.bytes() / KEY / self.planes.groups {
             return Err("radar rows exceed view".into());
         }
         if self.planes.live_keys.is_some() {
@@ -1171,6 +1182,22 @@ mod tests {
                 let split = plan_placement_in(&req, Some(w), None).unwrap();
                 let stage = &split.stages[0];
                 let arena = StageArenaPlan::plan_with_formats(&spec, &split, stage, state, 64, 2, 8, &formats).unwrap();
+                let backing = g2cf_exec::arena::Arena::hbm(0x1001_6000_8000_0000, arena.total_hbm_bytes)
+                    .unwrap().backing();
+                let unit = plan.radar_unit().unwrap() as usize;
+                let size = sizes(&plan, KvCacheFormat::Bf16).unwrap();
+                let mut bound = Vec::new();
+                for lane in 0..lanes as usize {
+                    let span = Nic::live_span(&plan, &arena, backing, lane, unit, size.key).unwrap();
+                    assert_eq!(span.bytes(), size.key);
+                    bound.push((span, None));
+                }
+                plan.check_key_spans(&bound).unwrap();
+                for pair in bound.windows(2) {
+                    assert!(pair[0].0.address() + size.key <= pair[1].0.address());
+                }
+                assert!(Nic::live_span(&plan, &arena, backing, lanes as usize, unit, size.key).is_err());
+                assert!(Nic::live_span(&plan, &arena, backing, 0, unit, size.key + KEY).is_err());
                 let kept = req.residual.bytes_for_rows(8).unwrap() * spec.blocks.len() as u64 + w.owner_row_bytes * 8;
                 let mut ordinary = req.blocks.iter().map(|b| b.bytes.step_scratch).max().unwrap()
                     .max(req.final_head.step_scratch);
