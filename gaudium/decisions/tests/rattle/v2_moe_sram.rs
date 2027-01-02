@@ -5,6 +5,26 @@ use gaudium_decisions as v;
 use gaudium_rattle::safety::v2_moe_sram as rt;
 
 #[test]
+fn v2_moe_secondary_reserves_match_rattle() {
+    let edges = [0, 1, 511, 512, 513, 2048, u64::MAX - 1, u64::MAX];
+    for free in edges {
+        for pages in edges {
+            for total in edges {
+                for extent in edges {
+                    for runs in edges {
+                        assert_eq!(
+                            v::v2_moe_secondary_fits(free, pages, total, extent, runs),
+                            rt::secondary_fits(free, pages, total, extent, runs),
+                            "free={free} pages={pages} total={total} extent={extent} runs={runs}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn v2_moe_sram_decisions_match_rattle() {
     let (mut d, mut seen) = (Dice(0x1527), Reached::default());
     for _ in 0..60_000 {

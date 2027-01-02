@@ -78,8 +78,10 @@ const fn gdp_pages(heads: usize, halves: bool) -> u64 {
     }
 }
 
-/// The pages of a stage that runs tiles of `rows` up to a context of `ctx`.
-// TODO(proof #1217): at least the pages the planned programs take, on both models from 8K to 1M.
+/// Planning charges for a stage running tiles of `rows` up to a context of `ctx`.
+/// These estimates can fall short of actual usage (#1659). The allocator checks
+/// every bind. A secondary expert group must also leave its reserve at commit.
+// TODO(proof #1217): the stage sums and products fit u64 for supported plans.
 pub(crate) fn stage_pages(
     spec: &NemoChonkSpec,
     blocks: Range<usize>,
