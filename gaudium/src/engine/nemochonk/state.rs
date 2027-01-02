@@ -698,7 +698,47 @@ pub struct BoundGdpBlock {
     pub slots: u32,
 }
 
+/// Mutable rows that the first step after a checkpoint may read.
+pub(super) struct GdpCheckpointSpans {
+    pub state: Span,
+    pub conv: Span,
+    pub kp: Option<Span>,
+    pub p: Option<Span>,
+}
+
 impl BoundGdpBlock {
+    /// A completed chunk advances the matrix slot. Inside the chunk the grid
+    /// kernel also resumes its pending columns from that same slot. After a
+    /// rollback the convolution ring follows its own recorded cursor.
+    pub(super) fn checkpoint(&self, pos: u64, conv_slot: u32) -> Result<GdpCheckpointSpans> {
+        let slots = u64::from(self.slots);
+        let (slot, rows) = crate::decisions::kv_chunk_slot(pos, slots, u64::from(GDP_CHUNK_TOKENS))
+            .ok_or("unsupported GDP checkpoint slot count")?;
+        if self.state_slot_bytes == 0
+            || self.state_slot_bytes.checked_mul(slots) != Some(self.state.bytes())
+            || self.conv_slot_bytes == 0 || !self.conv.bytes().is_multiple_of(self.conv_slot_bytes)
+            || self.kp.is_some() != self.p.is_some()
+        {
+            return Err("inconsistent GDP checkpoint layout".into());
+        }
+        let pending = |grid: Option<Span>| -> Result<Option<Span>> {
+            let Some(span) = grid else { return Ok(None) };
+            if rows == 0 {
+                return Ok(None);
+            }
+            let (offset, bytes) = crate::decisions::kv_slot_span(slot, slots, span.bytes())
+                .ok_or("invalid GDP pending grid extent")?;
+            Ok(Some(span.subspan(offset, bytes)?))
+        };
+        Ok(GdpCheckpointSpans {
+            state: self.state_slot(slot as u32)?,
+            conv: self.conv_slot(conv_slot)?,
+            kp: pending(self.kp)?,
+            p: pending(self.p)?,
+        })
+    }
+
+
     /// Active recurrent matrix `S` span for slot `slot` (`0` or `1`).
     pub fn state_slot(&self, slot: u32) -> Result<Span> {
         if slot >= self.slots {

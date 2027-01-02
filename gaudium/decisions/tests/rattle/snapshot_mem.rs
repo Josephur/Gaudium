@@ -38,6 +38,104 @@ fn append_only_rows_keep_their_error_reasons() {
     }
 }
 
+#[test]
+fn chunk_slot_and_slot_span_are_the_same() {
+    let pos_edges = [
+        0u64, 1, 15, 16, 17, 31, 32, 33, 10_143, 10_144, 13_216, 13_262, u64::MAX - 1, u64::MAX,
+    ];
+    for pos in pos_edges {
+        for slots in [0u64, 1, 2, 3, u64::MAX] {
+            for chunk in [0u64, 1, 16, 32, u64::MAX] {
+                let got = alike(
+                    || v::kv_chunk_slot(pos, slots, chunk),
+                    || mem::chunk_slot(pos, slots, chunk),
+                );
+                if chunk > 0 && (slots == 1 || slots == 2) {
+                    let (slot, pending) = got.expect("valid chunk_slot");
+                    assert_eq!(slot, if slots == 1 { 0 } else { (pos / chunk) % 2 });
+                    assert_eq!(pending, pos % chunk);
+                    assert!(slot < slots && pending < chunk);
+                } else {
+                    assert_eq!(got, None);
+                }
+            }
+        }
+    }
+
+    for slots in [0u64, 1, 2, 3, 16, u64::MAX] {
+        for slot in [0u64, 1, 2, 15, 16, u64::MAX] {
+            for bytes in [0u64, 1, 2, 16, 128, 129, 256, u64::MAX - 1, u64::MAX] {
+                let got = alike(
+                    || v::kv_slot_span(slot, slots, bytes),
+                    || mem::slot_span(slot, slots, bytes),
+                );
+                if slots > 0 && slot < slots && bytes > 0 && bytes % slots == 0 {
+                    let (off, len) = got.expect("valid slot_span");
+                    assert_eq!(len, bytes / slots);
+                    assert_eq!(u128::from(off), u128::from(slot) * u128::from(len));
+                    assert!(u128::from(off) + u128::from(len) <= u128::from(bytes));
+                } else {
+                    assert_eq!(got, None);
+                }
+            }
+        }
+    }
+
+    let (mut d, mut seen) = (Dice(0x1682), Reached::default());
+    for _ in 0..100_000 {
+        let slots = [0u64, 1, 2, 3, num(&mut d)][d.below(5)];
+        let chunk = [0u64, 1, 16, 32, num(&mut d)][d.below(5)];
+        let raw_pos = num(&mut d);
+        let pos = if chunk > 0 && d.below(3) == 0 {
+            raw_pos.wrapping_mul(chunk)
+        } else {
+            raw_pos
+        };
+        let cs = alike(
+            || v::kv_chunk_slot(pos, slots, chunk),
+            || mem::chunk_slot(pos, slots, chunk),
+        );
+        seen.note("chunk aligned", cs.is_some_and(|(_, p)| p == 0));
+        seen.note("chunk partial", cs.is_some_and(|(_, p)| p > 0));
+        seen.note("chunk refused", cs.is_none());
+        if let Some((slot, pending)) = cs {
+            assert!(slot < slots && pending < chunk);
+            assert_eq!(pending, pos % chunk);
+        }
+
+        let s_slots = [0u64, 1, 2, 16, (d.below(32) as u64), num(&mut d)][d.below(6)];
+        let slot = if s_slots > 0 && d.below(3) != 0 {
+            d.below(s_slots.min(64) as usize) as u64
+        } else {
+            near(&mut d, s_slots)
+        };
+        let each = [0u64, 64, 198 << 10, 768 << 10, num(&mut d)][d.below(5)];
+        let bytes = if d.below(2) == 0 {
+            s_slots.wrapping_mul(each)
+        } else {
+            near(&mut d, s_slots.wrapping_mul(each))
+        };
+        let sp = alike(
+            || v::kv_slot_span(slot, s_slots, bytes),
+            || mem::slot_span(slot, s_slots, bytes),
+        );
+        seen.note("slot span valid", sp.is_some());
+        seen.note("slot span refused", sp.is_none());
+        if let Some((off, len)) = sp {
+            assert!(len > 0 && s_slots > 0 && slot < s_slots);
+            assert_eq!(u128::from(s_slots) * u128::from(len), u128::from(bytes));
+            assert_eq!(u128::from(off), u128::from(slot) * u128::from(len));
+            assert!(u128::from(off) + u128::from(len) <= u128::from(bytes));
+            if slot + 1 < s_slots {
+                let (next_off, next_len) = mem::slot_span(slot + 1, s_slots, bytes).unwrap();
+                assert_eq!(off + len, next_off);
+                assert_eq!(len, next_len);
+            }
+        }
+    }
+    seen.each_at_least(5_000);
+}
+
 /// In the order of the numbers that Rattle gives them, which is that of the ledger.
 const KINDS: [HbmCat; 5] = [CatWeights, CatKv, CatCheckpoints, CatScratch, CatOther];
 

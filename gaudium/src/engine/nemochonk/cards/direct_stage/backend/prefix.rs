@@ -63,7 +63,10 @@ impl Layout {
             (Field::Slots, bound.gdp.len() as u64 * 4),
             (Field::Hidden, hidden as u64 * 2),
         ];
-        for (i, g) in bound.gdp.iter().enumerate() {
+        for (i, block) in bound.gdp.iter().enumerate() {
+            // All ring slots have the same size. The import reads their actual
+            // indices from Slots before writing the first convolution byte.
+            let g = block.checkpoint(u64::from(pos), 0).map_err(|e| e.to_string())?;
             fields.push((Field::State(i, g.state), g.state.bytes()));
             fields.push((Field::Conv(i, g.conv), g.conv.bytes()));
             if let Some(s) = g.kp {
@@ -318,10 +321,13 @@ fn copy_part(
                             *dst = u16::from_le_bytes(raw.try_into().unwrap());
                         }
                     }
-                    _ => io.write_to_card(
-                        region(base, field.span().unwrap(), from, input.len())?,
-                        input,
-                    )?,
+                    _ => {
+                        let target = match field {
+                            Field::Conv(i, _) => bound.gdp[i].conv_slot(st.conv_slot[i]).map_err(|e| e.to_string())?,
+                            _ => field.span().ok_or("missing prefix field")?,
+                        };
+                        io.write_to_card(region(base, target, from, input.len())?, input)?;
+                    }
                 }
                 Ok(())
             })?;
@@ -384,13 +390,7 @@ mod tests {
                             let recurrent = bound
                                 .gdp
                                 .iter()
-                                .map(|g| {
-                                    g.state.bytes()
-                                        + g.conv.bytes()
-                                        + g.kp.unwrap().bytes()
-                                        + g.p.unwrap().bytes()
-                                        + 4
-                                })
+                                .map(|g| g.state_slot_bytes + g.conv_slot_bytes + 4)
                                 .sum::<u64>();
                             assert_eq!(
                                 layout.total,
@@ -425,6 +425,49 @@ mod tests {
                         }
                         assert!(Layout::new(&bound, pos, pos, plan.dim as usize).is_err());
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cache_ram_saves_only_the_live_slots_across_chunk_boundaries() {
+        for spec in [nano_spec_for_tests(), flash_spec_for_tests()] {
+            for drafted in [false, true] {
+                let cfg = StateLayoutConfig::from_spec(&spec, 4096, 2, drafted);
+                let plan = LaneStatePlan::plan(&spec, &cfg).unwrap();
+                let backing = Arena::hbm(0x1001_6000_8000_0000, plan.total_lanes_bytes.next_multiple_of(4096)).unwrap().backing();
+                let bound = plan.bind_lane(plan.lane_span(backing, 1).unwrap()).unwrap();
+                assert!(!bound.gdp.is_empty());
+                for g in &bound.gdp {
+                    let slots = u64::from(g.slots);
+                    let conv = g.conv_total_slots() - 1;
+                    assert!(g.checkpoint(16, conv + 1).is_err());
+                    for pos in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
+                        let saved = g.checkpoint(pos, conv).unwrap();
+                        let index = (pos / 16) % slots;
+                        assert_eq!(saved.state, g.state_slot(index as u32).unwrap());
+                        assert_eq!(saved.conv, g.conv_slot(conv).unwrap());
+                        for (grid, active) in [(g.kp, saved.kp), (g.p, saved.p)] {
+                            let grid = grid.unwrap();
+                            let stride = grid.bytes() / slots;
+                            let want = (pos % 16 != 0).then(|| grid.subspan(index * stride, stride).unwrap());
+                            assert_eq!(active, want);
+                        }
+                    }
+                }
+                // The fixed header can grow or shrink. Only append-only rows
+                // carry over when the next prompt lands on the opposite side.
+                for (a, b) in [(16, 17), (31, 32), (32, 47), (47, 48), (49, 63)] {
+                    let old = Layout::new(&bound, a, a - 1, plan.dim as usize).unwrap();
+                    let mut new = Layout::new(&bound, b, b - 1, plan.dim as usize).unwrap();
+                    let (before, after) = (old.total - old.rows_bytes, new.total - new.rows_bytes);
+                    assert_eq!(before.cmp(&after), (a % 16 != 0).cmp(&(b % 16 != 0)));
+                    let total = new.total;
+                    let delta = new.delta(&old).unwrap();
+                    assert_eq!(delta[..8], before.to_le_bytes());
+                    assert_eq!(delta[8..16], after.to_le_bytes());
+                    assert_eq!(new.total + old.rows_bytes, total);
                 }
             }
         }
@@ -518,10 +561,10 @@ mod tests {
             32,
             LaneGdpCheckpoint {
                 conv_slot: vec![1],
-                gdp_state: vec![vec![1; 128]],
-                gdp_conv: vec![vec![2; 128]],
-                gdp_kp: vec![Some(vec![3; 128])],
-                gdp_p: vec![Some(vec![4; 128])],
+                gdp_state: vec![vec![1; 64]],
+                gdp_conv: vec![vec![2; 64]],
+                gdp_kp: vec![None],
+                gdp_p: vec![None],
                 mtp_h_base: 29,
                 mtp_h: vec![11, 12, 13, 14, 15, 16],
             },
@@ -595,9 +638,10 @@ mod tests {
         assert_eq!((st.pos, st.mtp_pos, st.pending_mtp_h_base), (32, 30, 30));
         assert_eq!(st.conv_slot, [1]);
         assert_eq!(st.pending_mtp_h, [13, 14, 15, 16]);
-        for (i, field) in io.0[..512].chunks_exact(128).enumerate() {
-            assert!(field.iter().all(|&b| b == i as u8 + 1));
-        }
+        assert_eq!(io.0[..64], [1; 64]);
+        assert_eq!(io.0[64..192], [0; 128]);
+        assert_eq!(io.0[192..256], [2; 64]);
+        assert_eq!(io.0[256..512], [0; 256]);
         assert!(io.0[512..512 + PREFIX_CHUNK].iter().all(|&b| b == 9));
         assert!(io.0[512 + PREFIX_CHUNK..].iter().all(|&b| b == 0));
         assert!(region(span(0), span(128), 0, 1).is_err());

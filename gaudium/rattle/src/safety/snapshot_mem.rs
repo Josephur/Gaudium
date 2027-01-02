@@ -15,6 +15,14 @@ struct Rows {
     len: u64,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct ChunkSlot {
+    ok: bool,
+    slot: u64,
+    pending: u64,
+}
+
 /// The bytes of each kind, in the order of `HbmLedger`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +61,8 @@ extern "C" {
     fn gr_safety_kv_row_bytes(heads: u64, width: u64, elem: u64) -> Num;
     fn gr_safety_range_inside(off: u64, len: u64, bytes: u64) -> bool;
     fn gr_safety_rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64, out: &mut Rows);
+    fn gr_safety_chunk_slot(pos: u64, slots: u64, chunk: u64, out: &mut ChunkSlot);
+    fn gr_safety_slot_span(slot: u64, slots: u64, bytes: u64, out: &mut Rows);
     fn gr_safety_code_slots_left(total: u64, control: u64) -> u64;
     fn gr_safety_piece_len(done: u64, len: u64, piece: u64) -> u64;
 }
@@ -184,6 +194,22 @@ pub fn range_inside(off: u64, len: u64, bytes: u64) -> bool {
 pub fn rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64) -> Option<(u64, u64)> {
     let mut rows = Rows::default();
     unsafe { gr_safety_rows_span(start, count, row_bytes, bytes, &mut rows) };
+    rows.ok.then_some((rows.off, rows.len))
+}
+
+/// As `kv_chunk_slot`: live alternating slot and intra-chunk pending row count.
+#[inline]
+pub fn chunk_slot(pos: u64, slots: u64, chunk: u64) -> Option<(u64, u64)> {
+    let mut out = ChunkSlot::default();
+    unsafe { gr_safety_chunk_slot(pos, slots, chunk, &mut out) };
+    out.ok.then_some((out.slot, out.pending))
+}
+
+/// As `kv_slot_span`: offset and length of one slot in an evenly partitioned buffer.
+#[inline]
+pub fn slot_span(slot: u64, slots: u64, bytes: u64) -> Option<(u64, u64)> {
+    let mut rows = Rows::default();
+    unsafe { gr_safety_slot_span(slot, slots, bytes, &mut rows) };
     rows.ok.then_some((rows.off, rows.len))
 }
 

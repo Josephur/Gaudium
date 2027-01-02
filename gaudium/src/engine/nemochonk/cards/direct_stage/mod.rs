@@ -580,8 +580,8 @@ struct GdpRollbackSnap {
 }
 
 /// Host-RAM snapshot of one lane's hosted GDP recurrent & conv states at prompt position `pos`.
-/// Takes ~14 MiB of host RAM per Flash stage and **0 extra HBM**; Sparse MQA KV/indexer caches
-/// are append-only by position and need no copy to rewind back to `pos`.
+/// Only the live matrix and convolution slots survive, plus pending grid columns
+/// inside a chunk. Sparse KV and indexer rows are append-only on this lane.
 #[derive(Clone, Debug)]
 struct LaneGdpCheckpoint {
     conv_slot: Vec<u32>,

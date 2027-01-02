@@ -61,7 +61,7 @@ impl Host {
         cluster: &CardCluster,
     ) -> Self {
         let mut h = Sha256::new();
-        h.update_str("NemoChonk READ snapshot v3");
+        h.update_str("NemoChonk READ snapshot v4");
         h.update_str(checkpoint);
         h.update_str(&format!("{formats:?}"));
         for m in &cluster.members {
@@ -87,7 +87,7 @@ impl Host {
         let layout = h.clone().finalize_hex();
         let disk = disk.map(|config| {
             let key = Key(vec![
-                ("engine", "NemoChonk READ v3".into()),
+                ("engine", "NemoChonk READ v4".into()),
                 ("pipeline", layout),
             ]);
             let store = Store::new(config, key).exact_rows();

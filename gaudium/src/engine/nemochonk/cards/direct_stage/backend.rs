@@ -574,13 +574,21 @@ impl CardStageBackend for DirectStageBackend {
                 self.arena.rank, self.lane_states[lane].pos
             ));
         }
+        if self.lane_states[lane].rollback_snap.is_some() {
+            return Err("cannot checkpoint a lane with unresolved draft rows".into());
+        }
         let bound = self.bound_lane(lane)?;
         let n_gdp = bound.gdp.len();
         let mut gdp_state = Vec::with_capacity(n_gdp);
         let mut gdp_conv = Vec::with_capacity(n_gdp);
         let mut gdp_kp = Vec::with_capacity(n_gdp);
         let mut gdp_p = Vec::with_capacity(n_gdp);
-        for g in &bound.gdp {
+        let conv_slot = self.lane_states[lane].conv_slot.clone();
+        if conv_slot.len() != n_gdp {
+            return Err("checkpoint convolution cursor count mismatch".into());
+        }
+        for (block, &slot) in bound.gdp.iter().zip(&conv_slot) {
+            let g = block.checkpoint(pos, slot).map_err(|e| e.to_string())?;
             gdp_state.push(self.download_bytes(g.state)?);
             gdp_conv.push(self.download_bytes(g.conv)?);
             gdp_kp.push(match g.kp {
@@ -594,7 +602,6 @@ impl CardStageBackend for DirectStageBackend {
         }
         let dim = self.spec.dim as usize;
         let st = &self.lane_states[lane];
-        let conv_slot = st.conv_slot.clone();
         // (a tile leaves at most its own rows; without a drafter they would grow with the prompt)
         let (base, held) = (st.pending_mtp_h_base, st.pending_mtp_h.len() / dim);
         let keep = held.min(self.arena.border_rows as usize + 1);
@@ -636,10 +643,16 @@ impl CardStageBackend for DirectStageBackend {
                 )
             })?;
         let bound = self.bound_lane(lane)?;
-        if bound.gdp.len() != ckpt.gdp_state.len() {
+        if [ckpt.gdp_state.len(), ckpt.gdp_conv.len(), ckpt.gdp_kp.len(), ckpt.gdp_p.len(), ckpt.conv_slot.len()]
+            .into_iter().any(|n| n != bound.gdp.len())
+        {
             return Err("restore_lane_checkpoint GDP block count mismatch".into());
         }
-        for (i, g) in bound.gdp.iter().enumerate() {
+        for (i, block) in bound.gdp.iter().enumerate() {
+            let g = block.checkpoint(pos, ckpt.conv_slot[i]).map_err(|e| e.to_string())?;
+            if g.kp.is_some() != ckpt.gdp_kp[i].is_some() || g.p.is_some() != ckpt.gdp_p[i].is_some() {
+                return Err("checkpoint pending grid mismatch".into());
+            }
             self.upload_bytes(g.state, &ckpt.gdp_state[i])?;
             self.upload_bytes(g.conv, &ckpt.gdp_conv[i])?;
             if let (Some(span), Some(bytes)) = (g.kp, ckpt.gdp_kp[i].as_ref()) {
