@@ -152,6 +152,10 @@ pub(super) fn print_tail() {
          \x20                       Only the launch order changes (token-identical). It holds\n\
          \x20                       for one-row steps, drafter blocks, the rows that check drafts and the\n\
          \x20                       steps several lanes share, not for prompt programs.\n\
+         \x20 GAUDIUM_NEMO_STEP_TIMELINE  1 = record one lane's synchronous decode steps on a shared\n\
+         \x20                       host clock. Do not set GAUDIUM_DIRECT_STEP_PROF with it. At close,\n\
+         \x20                       stderr receives up to 16,384 events per source and rank, with\n\
+         \x20                       a count of dropped events. See docs/measurements/step-timeline.md.\n\
          \x20 GAUDIUM_DIRECT_STEP_PROF  first,count = print the device and host time of Muse\n\
          \x20                       Glimmer Direct decode submissions first..first+count (one-row\n\
          \x20                       steps, block passes and drafter programs, counted together)\n\

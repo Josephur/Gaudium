@@ -788,6 +788,9 @@ impl CardStageBackend for DirectStageBackend {
                         gone.note(vision.release(&mut live.session).map_err(Into::into));
                     }
                     // Count actual owner releases so shared prompt DAGs are charged just once.
+                    if self.profile_enabled {
+                        prefill_room::record_pool(self.arena.rank, "close", &live.session);
+                    }
                     let before = live.session.free_command_pages();
                     #[cfg(feature = "rapid-stage")]
                     for donor in self.rapid_prefill_donors.drain(..) {
@@ -815,6 +818,9 @@ impl CardStageBackend for DirectStageBackend {
                     self.wide_moe_cache.release_all(|dags| gone.note(release(&mut live.session, dags)));
                     self.mtp_cache
                         .release_all(|prog| gone.note(prog.release(&mut live.session)));
+                    if self.profile_enabled {
+                        prefill_room::record_pool(self.arena.rank, "released", &live.session);
+                    }
                     gone.ended()
                 },
                 write_stage_stderr_line,

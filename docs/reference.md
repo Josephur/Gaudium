@@ -1571,6 +1571,10 @@ Engine environment variables:
                         Only the launch order changes (token-identical). It holds
                         for one-row steps, drafter blocks, the rows that check drafts and the
                         steps several lanes share, not for prompt programs.
+  GAUDIUM_NEMO_STEP_TIMELINE  1 = record one lane's synchronous decode steps on a shared
+                        host clock. Do not set GAUDIUM_DIRECT_STEP_PROF with it. At close,
+                        stderr receives up to 16,384 events per source and rank, with
+                        a count of dropped events. See docs/measurements/step-timeline.md.
   GAUDIUM_DIRECT_STEP_PROF  first,count = print the device and host time of Muse
                         Glimmer Direct decode submissions first..first+count (one-row
                         steps, block passes and drafter programs, counted together)

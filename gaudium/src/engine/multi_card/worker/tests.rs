@@ -113,6 +113,7 @@ fn a_tile_never_overtakes_an_earlier_command_on_its_lane() {
         gone: None,
         last_step: None,
         log: CardLog::default(),
+        trace: None,
         prefix_frames: Default::default(),
     };
     let tile = |lane| WorkerCmd::RunTile {

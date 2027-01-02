@@ -84,15 +84,23 @@ mod clamp {
 }
 
 /// Calling thread's CPU time in nanoseconds (`CLOCK_THREAD_CPUTIME_ID`), or 0 on error.
-#[allow(unsafe_code)]
 pub fn thread_cpu_ns() -> u64 {
-    const CLOCK_THREAD_CPUTIME_ID: std::ffi::c_int = 3;
+    clock_ns(3) // CLOCK_THREAD_CPUTIME_ID
+}
+
+/// Nanoseconds on the host's monotonic clock, shared by processes on this host. Zero on error.
+pub fn monotonic_ns() -> u64 {
+    clock_ns(1) // CLOCK_MONOTONIC
+}
+
+#[allow(unsafe_code)]
+fn clock_ns(clock: std::ffi::c_int) -> u64 {
     unsafe extern "C" {
         fn clock_gettime(clk: std::ffi::c_int, ts: *mut std::ffi::c_void) -> std::ffi::c_int;
     }
     let mut ts = [0i64; 2];
-    // SAFETY: a timespec-sized output for the calling thread's CPU clock.
-    if unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, ts.as_mut_ptr() as *mut std::ffi::c_void) } != 0 {
+    // SAFETY: a timespec-sized output for the requested clock.
+    if unsafe { clock_gettime(clock, ts.as_mut_ptr() as *mut std::ffi::c_void) } != 0 {
         return 0;
     }
     ts[0] as u64 * 1_000_000_000 + ts[1] as u64
