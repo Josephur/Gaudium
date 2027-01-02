@@ -25,8 +25,11 @@ pub(in crate::engine::nemochonk::cards) use program::{
     active_kernel_pin, has_active_replacements, note_reused_kernels,
 };
 pub(super) use program::{
-    bound_kernel, note_cached_kernels, pinned_kernel, record_kernels, CacheKey,
+    bound_kernel, note_cached_kernels, note_uncached_kernels, pinned_kernel, record_kernels,
+    try_record_kernels, CacheKey,
 };
+#[cfg(test)]
+pub(super) use program::{finish_sample0, install_test_target};
 use program::{hex, Pool};
 use std::cell::RefCell;
 use std::time::{SystemTime, UNIX_EPOCH};
