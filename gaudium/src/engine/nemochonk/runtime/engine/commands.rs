@@ -191,22 +191,23 @@ fn lanes_measured(
 
 /// Whether this load is eligible for the measured four-card single-lane Flash wide route (`#1245`)
 /// before considering whether the active command area holds two resident widths. Requires four
-/// cards, one lane, no reader, `GAUDIUM_NEMO_WIDE_COMMANDS` unset, active built-in MTP
+/// cards, one lane, `GAUDIUM_NEMO_WIDE_COMMANDS` unset, active built-in MTP
 /// (`mtp == true`), full FP8 draft head, BF16 KV, FP8 trunk and MTP indexers, static V2 FP8
 /// hybrid experts, no prompt store / prefix checkpoints, and no explicit tile overrides.
+/// Reader images are checked before this point. The command area and its
+/// fallback account for the reader independently of this format decision.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn flash_single_wide_eligible(
     cfg: &Qwen3Config,
     spec: &NemoChonkSpec,
     cards: usize,
-    reader: bool,
     mtp: bool,
     kv: KvCacheFormat,
     indexer: Option<IndexerCacheFormat>,
     formats: &StageFormats,
 ) -> Result<bool, String> {
     let get = |key: &str| std::env::var_os(key).map(|s| s.to_string_lossy().into_owned());
-    flash_single_wide_eligible_with(cfg, spec, cards, reader, mtp, kv, indexer, formats, get)
+    flash_single_wide_eligible_with(cfg, spec, cards, mtp, kv, indexer, formats, get)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -214,7 +215,6 @@ fn flash_single_wide_eligible_with(
     cfg: &Qwen3Config,
     spec: &NemoChonkSpec,
     cards: usize,
-    reader: bool,
     mtp: bool,
     kv: KvCacheFormat,
     indexer: Option<IndexerCacheFormat>,
@@ -223,7 +223,6 @@ fn flash_single_wide_eligible_with(
 ) -> Result<bool, String> {
     if cards != 4
         || cfg.lanes != 1
-        || reader
         || get(crate::engine::direct_owner::NEMO_WIDE).is_some()
     {
         return Ok(false);
@@ -1262,7 +1261,6 @@ mod tests {
                 &fcfg,
                 &flash,
                 4,
-                false,
                 true,
                 KvCacheFormat::Bf16,
                 None,
@@ -1279,7 +1277,6 @@ mod tests {
             &flash,
             4,
             false,
-            false,
             KvCacheFormat::Bf16,
             None,
             &formats,
@@ -1292,7 +1289,6 @@ mod tests {
             &fcfg,
             &flash,
             4,
-            false,
             true,
             KvCacheFormat::Bf16,
             None,
@@ -1306,7 +1302,6 @@ mod tests {
             &fcfg,
             &flash,
             4,
-            false,
             true,
             KvCacheFormat::Bf16,
             None,

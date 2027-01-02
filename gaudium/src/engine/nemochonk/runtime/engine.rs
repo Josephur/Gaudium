@@ -1543,7 +1543,6 @@ pub(crate) fn place_load(
         cfg,
         &nc_spec,
         cards.len(),
-        readers.is_some(),
         use_builtin_mtp,
         kv_format,
         indexer_format,

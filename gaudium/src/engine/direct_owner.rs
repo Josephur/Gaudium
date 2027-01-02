@@ -363,12 +363,13 @@ const fn accepts_sram_b_staged(cards: usize, lanes: usize) -> bool {
 
 /// [`NemoArea`] of a load of `lanes` lanes on `cards` cards, with (`reader`) or without a reader
 /// on the routed NIC images, in weight and K/V formats the wide tiles were measured with
-/// (`measured`) or others. No file is touched.
+/// (`measured`) or others.
 ///
 /// The engine offers the wide area where the switch is unset, one card serves one to four lanes
 /// or four cards serve one or more lanes in the formats measured for that layout,
-/// no reader runs, and the workers start on a staged profile: the one named for them, else this process's own with the
-/// Reports image (or SramB on four cards). A process on a wide patch of its own keeps it for its workers as before.
+/// and the workers start on the named profile or this process's own Reports image (or SramB on four cards).
+/// A reader needs the named NIC profile on the single-lane four-card layout.
+/// A process on a wide patch of its own keeps it for its workers as before.
 // TODO(proof #1217): a worker that is started on a named profile is never planned with
 // the pages of another one; the wide area is offered only with the profile its copy is made of.
 pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool) -> Result<NemoArea, String> {
@@ -394,8 +395,8 @@ pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool
 /// [`nemo_area`] by the switch, the profile named for the workers, whether this process is on a
 /// wide patch of its own (`own`), the G2R1 Reports (`reports`) or SramB (`sram_b`) profile it was
 /// started on, the reader, the cards, the lanes and the formats.
-// TODO(proof #1217): unset, the switch offers the wide area to no load with a reader,
-// unmeasured formats, zero/five-plus lanes on one card, unmeasured card counts, or zero lanes across four cards.
+// TODO(proof #1217): only measured layouts can get an offer. Readers require a
+// named NIC deployment, four cards and one lane. The staged copy is checked again at open.
 #[allow(clippy::too_many_arguments)]
 fn nemo_area_of(
     switch: Option<&std::ffi::OsStr>,
@@ -409,7 +410,10 @@ fn nemo_area_of(
     measured: bool,
 ) -> Result<NemoArea, String> {
     let layout = (cards == 1 && (1..=4).contains(&lanes)) || (cards == 4 && lanes > 0);
-    let eligible = layout && !reader && measured;
+    // insight::select already checked both images. This test only chooses
+    // which deployment to offer. Wide::of and the worker verify the copy.
+    let eligible = layout && measured && (!reader || (cards == 4 && lanes == 1
+        && named.as_deref().is_some_and(super::shared::nic_profile::holds_nic)));
     let offers = match switch {
         None => eligible,
         Some(word) if word == "0" => false,
@@ -438,6 +442,29 @@ fn nemo_area_of(
             None => NemoArea::Inherited,
         },
     })
+}
+
+#[test]
+fn a_reader_can_only_widen_the_named_nic_on_the_measured_flash_layout() {
+    let dir = super::shared::private_dir::PrivateDir::new("gaudium-nemo-reader").unwrap();
+    let root = dir.path().to_path_buf();
+    let images = root.join("images");
+    std::fs::create_dir(&images).unwrap();
+    let area = |switch: Option<&str>, cards, lanes, measured| nemo_area_of(
+        switch.map(std::ffi::OsStr::new), Some(root.clone()), false,
+        || None, || None, true, cards, lanes, measured,
+    );
+    assert_eq!(area(None, 4, 1, true), Ok(NemoArea::Common));
+    std::fs::write(images.join(crate::engine::insight::direct::profile::NAME), []).unwrap();
+    assert_eq!(area(None, 4, 1, true), Ok(NemoArea::Offered { root: root.clone(), sram_b: false }));
+    // An offer alone cannot authenticate or open these placeholder images.
+    assert!(super::shared::nic_profile::Wide::of(&root).is_err());
+    assert_eq!(area(Some("0"), 4, 1, true), Ok(NemoArea::Common));
+    assert!(area(Some("1"), 4, 1, true).is_err());
+    assert_eq!(area(None, 4, 1, false), Ok(NemoArea::Common));
+    for (cards, lanes) in [(1, 1), (2, 1), (4, 0), (4, 2), (4, 16), (8, 1)] {
+        assert_eq!(area(None, cards, lanes, true), Ok(NemoArea::Common));
+    }
 }
 
 #[test]
