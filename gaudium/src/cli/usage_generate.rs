@@ -555,6 +555,11 @@ pub(super) fn print_tail() {
          \x20                       MXFP4/expert/residual kernels on one leased card (mode: kernels).\n\
          \x20                       wide-v2-compare:<flash_dir>:<ref_root> compares packed and\n\
          \x20                       expanded FP8 expert blocks and reloads using <model> for Nano.\n\
+         \x20                       v2-route-census:<spec> captures, validates and optionally\n\
+         \x20                       replays drained V2 routing tables (one card; keys: flash,\n\
+         \x20                       ref, blocks, rows, slot_h, dispatch, mode, replay, out,\n\
+         \x20                       experiment, valid_rows; forced replay requires BF16\n\
+         \x20                       latent/shared and packed V2 weights).\n\
          \x20 --q3-direct-batch     Run standalone Qwen3 / Qwen3.8 Direct-SCAL batched generation.\n\
          \x20 --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.\n\
          \x20                       Both require --model <dir>, --kernels <dir> and --h6 <file>.\n\

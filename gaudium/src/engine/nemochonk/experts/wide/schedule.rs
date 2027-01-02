@@ -689,6 +689,16 @@ impl WideMoeSchedule {
         self.v2_compact.is_some()
     }
 
+    /// Read-only view of the compact V2 route-words span and layout for drained diagnostics.
+    /// Returns `(source_span, total_route_words, c_waves, w1_cols, w2_cols)` where `source_span`
+    /// points to `staged_routes` when multi-chunk route staging is active or `routed_span`
+    /// otherwise. Zero effect on normal execution.
+    pub(crate) fn v2_compact_route_info(&self) -> Option<(Span, u32, u32, u32, u32)> {
+        let vc = self.v2_compact?;
+        let src = vc.staged_routes.unwrap_or(self.routed_span);
+        Some((src, vc.total_route_words, vc.c_waves, vc.w1_cols, vc.w2_cols))
+    }
+
     /// The shared expert runs in a program without weight banks: neither with the only chunk nor
     /// beside paired ones.
     pub(crate) fn v2_posts_alone(&self) -> bool {
