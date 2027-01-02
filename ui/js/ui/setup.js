@@ -43,7 +43,7 @@ function Registration({ initial, cancel, apply, pending, folders }) {
       <datalist id="draft-choices">${folders.map(path => html`<option value=${path} />`)}</datalist></div>
     </details>
     <small>For Direct text serving, use a supported Safetensors checkpoint folder. Direct GGUF text loading is pending.
-      Weight precision defaults to Auto. Gaudium checks the files and settings before restarting to load the model.</small>
+      Each part keeps its checkpoint format unless you choose a conversion. Gaudium checks the files and settings before restarting to load the model.</small>
     <div class="setup-load"><button class="btn" disabled=${!!pending} onClick=${cancel}>Cancel</button>
       <button class="btn primary" disabled=${!!pending || !form.id.trim() || !form.path.trim() || !!split.error}
         onClick=${() => apply({ ...form, id:form.id.trim(), context:Number(form.context), parallel:split.slots })}>Add and load</button></div>

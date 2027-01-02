@@ -1,7 +1,7 @@
 // Unit tests of the model description helpers the readout's model panel reads (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { modelDesc, placementOf, expertsSplit, engineStatus } from '../js/lib/model.js';
+import { modelDesc, precisionShort, readoutFormats, placementOf, expertsSplit, engineStatus } from '../js/lib/model.js';
 
 const moe = (placement) => modelDesc({ model_desc: { name: 'm', moe: { experts: 128, top_k: 8, placement } } });
 
@@ -56,4 +56,27 @@ test('engineStatus follows a model switch from the release of the old model to t
   assert.equal(engineStatus({ state: 'loading' }, null, 'A', 0).chip, 'loading A');
   assert.equal(engineStatus({ state: 'parked' }, null, 'A', 0).phase, 'parked');
   assert.match(engineStatus({ state: 'failed' }, null, 'A', 0).placeholder, /A failed to load/);
+});
+
+test('the chat distinguishes the same dense weights with checkpoint or converted experts', () => {
+  const describe = (experts, draft) => modelDesc({}, { info: { model_desc: { precision: {
+    weights: 'BF16 dense + ' + experts + ' experts', dense: 'BF16', experts, formats: { 'draft-head': draft },
+  } } } });
+  const file = describe('MXFP4', 'bf16');
+  const hybrid = describe('FP8', 'fp8');
+  assert.equal(precisionShort(file, 'bf16'), 'BF16/MXFP4');
+  assert.equal(precisionShort(hybrid, 'hybrid-moe-fp8'), 'BF16/FP8');
+  const saved = readoutFormats(file);
+  assert.deepEqual(saved, { weights: 'BF16 dense · MXFP4 experts', mtp: 'BF16 head' });
+  assert.deepEqual(readoutFormats(hybrid), { weights: 'BF16 dense · FP8 experts', mtp: 'FP8 head' });
+  assert.equal(readoutFormats(describe('FP8', 'fp8-groups')).mtp, 'grouped FP8 head');
+  file.precision.experts = 'FP8';
+  assert.equal(saved.weights, 'BF16 dense · MXFP4 experts');
+});
+
+test('old descriptions still use the main GGUF type, explicit MTP head or engine fallback', () => {
+  const gguf = modelDesc({ model_desc: { precision: { weights: 'GGUF BF16 1.0 %, IQ3_S 60.4 %, Q4_K 38.6 %', mtp: 'Q8_0' } } });
+  assert.deepEqual(readoutFormats(gguf, 'fp8'), { weights: 'IQ3_S · FP8', mtp: 'Q8_0 head' });
+  assert.deepEqual(readoutFormats(modelDesc(null), 'bf16'), { weights: 'bf16', mtp: '' });
+  assert.equal(readoutFormats(modelDesc({model_desc: {precision: {weights: 'BF16', dense: 'BF16'}}})).weights, 'BF16');
 });

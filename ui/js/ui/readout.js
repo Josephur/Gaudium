@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { methodInfo, familyAt, familyName, fmt1, fmt2, fmtInt, fmtMs, fmtPct, fmtGBs, reuseSource, noStepRecord } from '../lib/stats.js';
 import { HBM_SPEC, hbmLine, stepParts, splitBasis } from '../lib/profile.js';
 import { queueLine, busyInfo, telemetryLine } from '../lib/card.js';
-import { placementOf, isSpeculative, mtpHeadLabel } from '../lib/model.js';
+import { placementOf, isSpeculative } from '../lib/model.js';
 
 const HBM_BEST = 2240;   // GB/s: the best measured on this card (docs/profiling.md)
 
@@ -88,9 +88,9 @@ function Num({ k, v, unit, hero }) {
   return html`<div class=${cx('ro-num', hero && 'hero')}><div class="k">${k}</div><div class="v">${v}${unit ? html`<small>${unit}</small>` : null}</div></div>`;
 }
 
-function MethodHead({ info, switchStep, desc, spec }) {
+function MethodHead({ info, switchStep, formats, spec }) {
   const sw = switchStep != null && switchStep >= 0;
-  const head = spec && info.family === 'mtp' && desc ? mtpHeadLabel(desc) : '';
+  const head = spec && info.family === 'mtp' && formats ? formats.mtp : '';
   if (info.auto) {
     return html`<span class="meth"><span class="dot df"></span>DFlash2</span>
       ${sw ? html`<span class="arrow">→</span><span class="sw"><span class="dot mtp"></span>MTP tree from step ${switchStep + 1}</span>` : html`<span class="notice">auto: switches to the MTP tree if DFlash2 drops below 3.5 tokens/step over 8 steps</span>`}`;
@@ -142,7 +142,7 @@ export function ModelPanel({ desc, sec, mode }) {
 // tool: an optional control at the end of the head (the dock's collapse toggle). cover: optional content laid over the body
 // (the wait for the card or the prefill) while the box keeps its size: the numbers sit under it until the first token.
 // desc: the model description (lib/model.js modelDesc), sec: this request's sections (requestSections); both optional.
-export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note, precision, phase, themeKey, mock, tool, cover, desc, sec, telemetry }) {
+export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note, formats, phase, themeKey, mock, tool, cover, desc, sec, telemetry }) {
   const tl = mode === 'live' ? telemetryLine(telemetry) : null;
   const spec = isSpeculative(info, st, sec);
   const hostRows = sec && sec.moe && sec.moe.hostWork ? sec.moe.hostRowsPerStep : null;
@@ -154,10 +154,10 @@ export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note
   // live: the legend's line is there from the start (dashes until the profile arrives), so the box does not grow when it lands
   const legend = parts || (mode === 'live' ? [['verify', null, 'var(--seg1)'], ['drafts', null, 'var(--seg2)'], ['readout', null, 'var(--seg3)'], ['other', null, 'var(--seg4)']] : null);
   const samp = sampling || {};
-  const right = [precision, samp.greedy === false || Number(samp.temperature) > 0 ? `T ${samp.temperature === '' || samp.temperature == null ? '(server default)' : samp.temperature}` : 'greedy', samp.seed != null && samp.seed !== '' ? `seed ${samp.seed}` : (samp.greedy === false ? 'random seed' : null), mock ? 'mock replay' : null].filter(Boolean).join(' · ');
+  const right = [formats?.weights, samp.greedy === false || Number(samp.temperature) > 0 ? `T ${samp.temperature === '' || samp.temperature == null ? '(server default)' : samp.temperature}` : 'greedy', samp.seed != null && samp.seed !== '' ? `seed ${samp.seed}` : (samp.greedy === false ? 'random seed' : null), mock ? 'mock replay' : null].filter(Boolean).join(' · ');
   return html`<section class=${cx('readout', mode === 'past' ? 'past' : 'live', cover && 'covered')} aria-label="Engine readout">
     <div class="ro-head">
-      <${MethodHead} info=${info} switchStep=${switchStep} desc=${desc} spec=${spec} />
+      <${MethodHead} info=${info} switchStep=${switchStep} formats=${formats} spec=${spec} />
       <span class="right">${phase ? html`<span class="ro-phase">${phase}</span> · ` : null}${right}</span>${tool || null}
     </div>
     <div class="ro-nums">

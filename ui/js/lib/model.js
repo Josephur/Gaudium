@@ -16,6 +16,7 @@ export function modelDesc(hello, engine) {
   const p = m && m.placement && typeof m.placement === 'object' ? m.placement : null;
   const f = d.features && typeof d.features === 'object' ? d.features : {};
   const pr = d.precision && typeof d.precision === 'object' ? d.precision : {};
+  const head = pr.formats?.['draft-head'];
   return {
     known,
     name: d.name || (hello && hello.model) || '',
@@ -24,7 +25,10 @@ export function modelDesc(hello, engine) {
     layers: d.layers || null,
     attention: d.attention || null,
     nCtx: d.n_ctx || (hello && hello.n_ctx) || 0,
-    precision: { weights: pr.weights || '', kv: pr.kv || '', mtp: pr.mtp || '' },
+    precision: {
+      weights: pr.weights || '', kv: pr.kv || '', dense: pr.dense || '', experts: pr.experts || '',
+      mtp: pr.mtp || (head === 'fp8-groups' ? 'grouped FP8' : typeof head === 'string' ? head.toUpperCase() : ''),
+    },
     drafters: Array.isArray(d.drafters) ? d.drafters : [],
     moe: m ? {
       experts: m.experts || 0, topK: m.top_k || 0, width: m.expert_width || 0, form: m.form || '', w8Layers: m.w8_layers || 0,
@@ -59,14 +63,21 @@ export function hasDrafter(desc, fam) {   // fam: 'df' | 'ds' | 'mtp' (stats.js 
 // The name of the 'df' family for this engine (stats.setDfName): "DFlash" when it loaded the DFlash block drafter (--drafter dflash),
 // else "DFlash2" (its dflash2 drafter, or a description that does not say)
 export function dfFamilyName(desc) { return desc && desc.known && desc.drafters.includes('dflash') && !desc.drafters.includes('dflash2') ? 'DFlash' : 'DFlash2'; }
-// "Q8_0 head" for an MTP method when the description names the head's precision
-export function mtpHeadLabel(desc) { return desc.precision.mtp ? `${desc.precision.mtp} head` : ''; }
+// Save these two labels with each pass. Another model or different formats may be active when it is reopened.
+export function readoutFormats(desc, fallback = '') {
+  const { dense, experts, mtp } = desc.precision;
+  return {
+    weights: dense && experts ? `${dense} dense · ${experts} experts` : precisionShort(desc, fallback),
+    mtp: mtp ? `${mtp} head` : '',
+  };
+}
 
 // A short precision tag for the readout's head: GGUF weights -> their main type ("IQ4_XS"), else the first word ("bf16", "fp8g")
 // The engine's precision (`fallback`, e.g. "fp8g") says how the dense weights run; the description says what the file holds.
 // A GGUF share list ("BF16 0.0 %, IQ3_S 61.4 %, ...") names its largest type, not its first; an FP8 engine adds "FP8".
 export function precisionShort(desc, fallback = '') {
-  const w = desc.precision.weights;
+  const { weights: w, dense, experts } = desc.precision;
+  if (dense && experts) return `${dense}/${experts}`;
   const eng = fallback ? String(fallback).split(' ')[0] : '';
   const fp8 = /^fp8/i.test(eng);
   if (!w) return eng;

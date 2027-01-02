@@ -132,7 +132,7 @@ a { color: var(--link); }
   cursor: pointer; font-size: var(--t-s); color: var(--fg2); max-width: 46vw; }
 .cardpill:hover { color: var(--fg); }
 .cardpill .label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cardpill .mono { color: var(--muted); }
+.cardpill .mono { color: var(--muted); white-space: nowrap; }
 .pulse { animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
 
@@ -284,6 +284,7 @@ a { color: var(--link); }
 .ro-head .meth { display: inline-flex; align-items: center; gap: 6px; color: var(--fg); font-weight: 600; }
 .ro-head .arrow { color: var(--muted); }
 .ro-head .sw { display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px; border-radius: 10px; background: var(--sunk); color: var(--fg); font-weight: 600; }
+.readout.past .ro-head .right { white-space: normal; }
 .ro-head .right { margin-left: auto; color: var(--muted); font-weight: 400; font-size: var(--t-xs); white-space: nowrap; }
 .ro-passes { display: inline-flex; gap: 2px; padding: 2px; border-radius: 10px; background: var(--sunk); }
 .ro-pass { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: var(--t-xs); padding: 1px 8px; border-radius: 8px; cursor: pointer; font-variant-numeric: tabular-nums; }
