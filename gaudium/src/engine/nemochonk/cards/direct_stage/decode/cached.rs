@@ -499,11 +499,10 @@ impl DirectStageBackend {
             let hidden = (self.spec.dim as usize).checked_mul(2).ok_or("hidden width overflow")?;
             let stride = hidden.checked_mul(self.spec.wide_residual.num_residuals as usize).ok_or("residual width overflow")?;
             let obs = self.observations.as_mut().ok_or("missing stage reader")?;
-            let (query, unit) = outputs.unpack(&region, &border, stride, hidden, |block, row| obs.retain(lane, block, row))?;
-            if let Some(unit) = unit {
-                if !obs.radar(lane, unit) {
-                    return Err("unexpected query for observation lane".into());
-                }
+            let query = outputs.unpack(&region, &border, stride, hidden, obs.query_unit(lane), |block, row| {
+                obs.retain(lane, block, row)
+            })?;
+            if !query.is_empty() {
                 obs.query(lane, query);
             }
         }

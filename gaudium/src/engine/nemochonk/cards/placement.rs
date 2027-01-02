@@ -888,10 +888,19 @@ pub(super) fn describe_prefill(
         let join = super::lossless::join_bytes(spec, formats)?;
         for block in &mut desc.blocks {
             block.bytes.tile_scratch = add(block.bytes.peak_scratch().max(16 << 20), join)?;
+            // One lane shares its arena between reading and writing. The loader
+            // splits off the join after placement, even when reader planes make
+            // the step the larger of the two. Other lanes use a separate step arena.
+            if lanes == 1 {
+                block.bytes.step_scratch = add(block.bytes.step_scratch.max(16 << 20), join)?;
+            }
         }
         for boundary in [&mut desc.vision, &mut desc.final_head, &mut desc.drafter] {
             if boundary.peak_scratch() > 0 {
                 boundary.tile_scratch = add(boundary.peak_scratch(), join)?;
+                if lanes == 1 {
+                    boundary.step_scratch = add(boundary.step_scratch, join)?;
+                }
             }
         }
     }

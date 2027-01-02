@@ -412,7 +412,12 @@ impl Nic {
             r.stage_row(i, &p.hidden, p.query, &mut self.row)?;
             match &mut self.readers {
                 Readers::Single(t) => t.before_buffered_row(i != 0)?,
-                Readers::Many(t) => t.told(s, LaneEvent::Runs, OWN),
+                Readers::Many(t) => {
+                    if i != 0 {
+                        t.before_buffered_row();
+                    }
+                    t.told(s, LaneEvent::Runs, OWN);
+                }
             }
             direct_load::upload(s, p.buf, 0, &self.row).map_err(|e| e.to_string())?;
             let pos = r.pos as usize + i;
@@ -770,7 +775,7 @@ impl Observations {
     // Only the outer request owns the proposed rows. A fragmented step may
     // append several segments but a second step must wait for Commit or End.
     pub(super) fn check_proposal(&self, lane: usize, pos: u64) -> Result<(), String> {
-        if let Some(r) = self.lanes.get(lane).and_then(Option::as_ref).filter(|r| r.tapped) {
+        if let Some(r) = self.lanes.get(lane).and_then(Option::as_ref).filter(|r| r.tapped || r.writer.is_some()) {
             if r.pos != pos || !r.hidden.is_empty() || !r.query.is_empty() {
                 return Err("observation proposal overlaps an unresolved step".into());
             }
@@ -792,12 +797,12 @@ impl Observations {
             r.hidden.entry(unit).or_default().extend_from_slice(bytes);
         }
     }
+    pub(super) fn query_unit(&self, lane: usize) -> Option<usize> {
+        self.lanes.get(lane)?.as_ref().filter(|r| r.tapped)?;
+        self.nic.as_ref()?.planes.radar
+    }
     pub(super) fn radar(&self, lane: usize, unit: usize) -> bool {
-        self.lanes[lane].as_ref().is_some_and(|r| r.tapped)
-            && self
-                .nic
-                .as_ref()
-                .is_some_and(|n| n.planes.radar == Some(unit))
+        self.query_unit(lane) == Some(unit)
     }
     pub(super) fn query(&mut self, lane: usize, bytes: &[u8]) {
         if let Some(r) = &mut self.lanes[lane] {
@@ -964,6 +969,27 @@ mod tests {
     use crate::engine::nemochonk::cards::{pci::parse_pci_list, placement::plan_placement_in};
 
     #[test]
+    fn step_readers_reject_an_unresolved_proposal_only_in_its_own_lane() {
+        let mut obs = Observations {
+            share: None, nic: None, capture: None, sequence: 0, hbm: 0,
+            lanes: vec![None, Some(Request {
+                tapped: true, id: 9, pos: 512, tap: None, writer: None,
+                hidden: BTreeMap::new(), query: Vec::new(),
+            })],
+        };
+        assert!(obs.check_proposal(1, 511).is_err());
+        obs.check_proposal(1, 512).unwrap();
+        obs.retain(1, 3, &[5, 6]);
+        assert!(obs.check_proposal(1, 512).is_err());
+        obs.check_proposal(0, 512).unwrap();
+        obs.lanes[1].as_mut().unwrap().hidden.clear();
+        obs.query(1, &[7, 8]);
+        assert!(obs.check_proposal(1, 512).is_err());
+        obs.lanes[1] = None;
+        obs.check_proposal(1, 0).unwrap();
+    }
+
+    #[test]
     fn step_readers_stage_only_committed_rows_in_layer_order() {
         let base = g2cf_exec::arena::Arena::hbm(0x1001_6080_0000_0000, 1024).unwrap().backing();
         let layers = BTreeMap::from([(4, base.subspan(0, 128).unwrap()), (10, base.subspan(128, 128).unwrap())]);
@@ -1038,6 +1064,50 @@ mod tests {
                 );
                 let w = workspace(Some(&plan)).unwrap().unwrap();
                 assert_eq!((w.block, w.bytes), (reader_unit(&plan), n));
+            }
+        }
+    }
+
+    #[test]
+    fn step_readers_fit_the_bound_writing_area_after_the_packed_join_is_split_off() {
+        use crate::engine::nemochonk::cards::stage_loader::{FormatVars, StageFormats};
+        let spec = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
+        let ctx = 16_384;
+        for lanes in [1, 2] {
+            let plan = DirectPlan::planned_lanes(
+                reader_model(&spec).unwrap(), ctx,
+                direct::Lanes { count: lanes, rows: 1 }, true, false, true,
+            ).unwrap();
+            let w = workspace(Some(&plan)).unwrap().unwrap();
+            let state = spec.default_state_opts(ctx, lanes);
+            let opts = SpecPlacementOpts {
+                state, max_step_rows: 8, tile_rows: 64, prefix_slots: 0,
+                include_vision: false, include_mtp: false, kernel_code_bytes_per_card: 16 << 20,
+                border_buffers: 2,
+            };
+            for vars in [
+                FormatVars::default(),
+                FormatVars { moe_v2: Some("1"), ..Default::default() },
+                FormatVars { lbf16_trunk: Some("1"), ..Default::default() },
+            ] {
+                let formats = StageFormats::resolve(&spec, vars).unwrap();
+                let cards = parse_pci_list("01:00.0").unwrap().into_iter().map(CardBudget::test_hl225).collect();
+                let req = PlacementRequest::from_spec_with_formats(&spec, opts, cards, &formats).unwrap();
+                let split = plan_placement_in(&req, Some(w), None).unwrap();
+                let stage = &split.stages[0];
+                let arena = StageArenaPlan::plan_with_formats(&spec, &split, stage, state, 64, 2, 8, &formats).unwrap();
+                let kept = req.residual.bytes_for_rows(8).unwrap() * spec.blocks.len() as u64 + w.owner_row_bytes * 8;
+                let mut ordinary = req.blocks.iter().map(|b| b.bytes.step_scratch).max().unwrap()
+                    .max(req.final_head.step_scratch);
+                let area = if lanes == 1 {
+                    assert!(arena.step_mem.is_none());
+                    ordinary -= arena.packed_join.map_or(0, |s| s.bytes);
+                    arena.scratch
+                } else {
+                    arena.step_mem.as_ref().unwrap().scratch
+                };
+                assert!(area.bytes >= ordinary.max(16 << 20) + kept);
+                assert_eq!(arena.packed_join.is_some(), formats.lbf16_trunk);
             }
         }
     }

@@ -87,9 +87,11 @@ impl ReaderOutputs {
         border: &[u8],
         row_bytes: usize,
         hidden_bytes: usize,
+        query_unit: Option<usize>,
         mut retain: impl FnMut(usize, &[u8]),
-    ) -> Result<(&'a [u8], Option<usize>), String> {
-        if region.len() as u64 != self.region.map_or(0, |sp| sp.bytes())
+    ) -> Result<&'a [u8], String> {
+        if query_unit != self.query.map(|(unit, _)| unit)
+            || region.len() as u64 != self.region.map_or(0, |sp| sp.bytes())
             || border.len() as u64 != self.border.map_or(0, |(_, sp)| sp.bytes())
             || hidden_bytes == 0 || hidden_bytes > row_bytes || !(self.per_block as usize).is_multiple_of(row_bytes)
         {
@@ -106,7 +108,7 @@ impl ReaderOutputs {
                 retain(unit, &row[..hidden_bytes]);
             }
         }
-        Ok((query, self.query.map(|(unit, _)| unit)))
+        Ok(query)
     }
 }
 
@@ -135,17 +137,20 @@ mod tests {
         let data: Vec<u8> = (0..10).flat_map(|v| [v; 64]).collect();
         let border: Vec<u8> = (10..14).flat_map(|v| [v; 64]).collect();
         let mut seen = vec![];
-        let (q, unit) = out.unpack(&data, &border, 64, 16, |layer, row| {
+        let q = out.unpack(&data, &border, 64, 16, Some(9), |layer, row| {
             assert_eq!(row.len(), 16);
             seen.push((layer, row[0]));
         }).unwrap();
         assert_eq!(seen, [(8,0),(8,1),(8,2),(8,3),(9,4),(9,5),(9,6),(9,7),(10,10),(10,11),(10,12),(10,13)]);
-        assert_eq!((q, unit), (&data[512..], Some(9)));
+        assert_eq!(q, &data[512..]);
+        for unit in [None, Some(8)] {
+            assert!(out.unpack(&data, &border, 64, 16, unit, |_, _| panic!("partial proposal")).is_err());
+        }
         for (raw, tail, stride, dim) in [
             (&data[..639], &border[..], 64, 16), (&data[..], &border[..255], 64, 16),
             (&data[..], &border[..], 0, 0), (&data[..], &border[..], 64, 65),
         ] {
-            assert!(out.unpack(raw, tail, stride, dim, |_, _| panic!("accepted invalid row")).is_err());
+            assert!(out.unpack(raw, tail, stride, dim, Some(9), |_, _| panic!("accepted invalid row")).is_err());
         }
     }
 

@@ -155,7 +155,7 @@ impl DirectStageBackend {
         if rows == 0 {
             return Ok(LaneRowsOutput::default());
         }
-        if expert_class == ExpertClass::Writing && self.arena.step_readers.is_some() {
+        if expert_class == ExpertClass::Writing {
             if let Some(obs) = &self.observations {
                 obs.check_proposal(lane, start_pos)?;
             }

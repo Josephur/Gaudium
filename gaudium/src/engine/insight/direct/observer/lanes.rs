@@ -1070,6 +1070,21 @@ impl LaneObserver {
 }
 
 impl<P> LaneObserver<P> {
+    /// Some callers publish several already-computed rows consecutively.
+    /// There is no compute gap for the reader between them. Allow one short
+    /// handoff, only when the previous watched row still owns the copy.
+    /// A full queue or timeout leaves the lease intact. The next sample
+    /// reports busy if the reader is still using the buffer.
+    pub(crate) fn before_buffered_row(&mut self) {
+        if self.copies.held != Some(true) || Arc::get_mut(&mut self.copies.lease).is_some() {
+            return;
+        }
+        let (tx, rx) = sync_channel(1);
+        if self.records.tx.try_send(Told::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_millis(1));
+        }
+    }
+
     /// What the counted programs took since the last call. Behind a step the drafter made the drafts of
     /// the next one: they are kept for the lanes that had rows there.
     // TODO(proof #1217): drafts made behind a step count once, in the next step of each lane that
@@ -1559,6 +1574,7 @@ mod tests {
             o.hears_with_watch(LaneEvent::Runs, StepPlanes::Shared(EACH), watched, &mut None, |_, _| { copy_runs += 1; Ok(()) }).unwrap();
             let row = [Stepped { lane: 0, pos: 4 + i, rows: 1, reply: true }];
             o.hears_with_watch(LaneEvent::Wrote(&row), StepPlanes::Shared(EACH), watched, &mut None, |_, _| { copy_runs += 1; Ok(()) }).unwrap();
+            o.before_buffered_row();
             // Wait deterministically for the worker to process this step and drop its Copied lease.
             assert_eq!(step_rx.recv_timeout(Duration::from_secs(5)).unwrap(), (i + 1) as u64);
         }
