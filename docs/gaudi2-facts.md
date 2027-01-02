@@ -430,3 +430,47 @@ Rules:
 - **What to do:** Check the address prefix, entry count and alignment with the SDK validator. For the window check, compute `offset = address & 0x0fff_ffff` and the byte length of the entire table with checked arithmetic. Require `length <= 0x1000_0000 - offset`. If it crosses the end, move the table to an aligned span that fits. Keep its window mapping stable until the ARC finishes reading it. Apply this limit only to objects read through this window.
 - **Numbers:** At offset `0x0fff_ffe0`, a single 32-byte entry ends exactly at the boundary and fits. Two such entries would cross the boundary by 32 bytes.
 - **Source:** [Gaudi 2 ARC region definitions](https://codebrowser.dev/linux/linux/drivers/accel/habanalabs/include/gaudi2/arc/gaudi2_arc_common_packets.h.html#139) (`arc_regions_t`, B). G2CFirm-SDK `0b5d0ef`, `crates/g2cf-proto/src/mme_indirect.rs`, `validate_hbm_table_window` and `validate_hbm_table_window_bounds_and_prefix`.
+
+
+### [G2-042] Reading measured HBM traffic across several cards
+- **Category:** memory
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2027-01-02
+- **Fact:** The HL-225 has six HBM stacks with two controllers each. In a counted profile Gaudium samples two controllers per card and scales their combined byte count by six. Each card measures its own interval. The displayed aggregate rate adds the card rates. The estimate assumes balanced traffic across controllers.
+- **What to do:** Check the profile basis. For counted traffic, divide the reported GB/s by the matching `peak_gbps`. Use `prefill.gbps` for the running prompt average and `prefill.hbm` for the latest prompt window. `hbm` describes the latest reply window while running and the whole reply after completion. Keep these wall-time rates separate from engine-active bandwidth and modeled traffic. Check `card_gbps` for imbalance.
+- **Numbers:** The meter samples units 102 and 112 at 1,024 bytes per counted request. Four cards have a combined peak of 4 × 2,450 = 9,800 GB/s. A measured 1,895.1 GB/s prompt average used 19.34% of that peak. The reply measured 177.9 + 163.4 + 177.0 + 322.1 = 840.4 GB/s across the same four cards.
+- **Source:** [Four-card measurements](https://github.com/Josephur/Gaudium/issues/1651) (A), [meter](../gaudium/base/src/card_meter.rs) and [profile aggregation](../gaudium/card/src/live_profile/timeline.rs). [Controller numbering](https://github.com/torvalds/linux/blob/master/drivers/accel/habanalabs/include/gaudi2/gaudi2_coresight.h#L938-L949) and [Intel Gaudi 2 architecture, p. 6](https://cdrdv2-public.intel.com/839363/Intel-Gaudi2-AI-Accelerators-whitepaper.pdf#page=6) (B).
+
+
+### [G2-043] TPC FP8-143 conversions at exponent 15
+- **Category:** tpc-isa
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2027-01-02
+- **Fact:** At bias 7 the tested TPC scalar FP8-143 load and conversion to FP32 and the vector conversion through BF16 agreed on all 256 byte patterns. Sign aside, exponent 15 with a zero fraction produced infinity. Any other fraction at that exponent produced NaN. A checkpoint using the finite-only E4M3FN convention can give those same bytes different meanings.
+- **What to do:** Check the source encoding before binding FP8 storage. A byte copy of a finite E4M3FN value above 240 can produce a nonfinite operand. Test both signs, zeros, subnormals and the full top exponent. These results cover the two observed arithmetic paths with a positive-zero accumulator. They do not establish an intermediate zero sign or NaN payload.
+- **Numbers:** `0x77` is 240, `0x78` and `0xf8` yielded the two infinities, and `0x79`–`0x7f` and `0xf9`–`0xff` yielded NaNs. With unit weights and scale, testing the high term and the residual scaled by 1/16 gave 393,216 matching BF16 stores, including the deliberately injected nonfinite cases.
+- **Source:** [HL-225 byte sweep and control results](https://github.com/Josephur/Gaudium/issues/1667) (A), `v2_comb_2row_gaudi2.o` with digest prefix `83a4267dd18e`. [Intel Gaudi 2 FP8 encoding notes](https://docs.habana.ai/en/latest/PyTorch/Reference/Debugging_Guide/Model_Troubleshooting.html?highlight=fnuz) (B).
+
+
+### [G2-044] Checking FP32 corrections behind a BF16 store
+- **Category:** correctness
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2027-01-02
+- **Fact:** Two TPC computations can store identical BF16 values even when their FP32 results differ. In a controlled weighted sum, two extra terms exposed a low-bit error using the unchanged BF16 store.
+- **What to do:** Compute a scalar FP32 reference. Round it to BF16, subtract that part in FP32, then round the residual to BF16. On the card, compare the original sum, the sum minus the first reference part, and the sum minus both parts. Keep subtraction order fixed and compare all three stores with reference stores. Include a changed coefficient and a wrong lane as controls. Check that all residuals are representable for the chosen cases.
+- **Numbers:** Across 131,072 finite test values, flipping one low weight bit changed 0 first stores, 0 first residuals and 4 second residuals. Reading the adjacent lane changed 1,727, 2,005 and 2,048 respectively. This test gives no guarantee for arbitrary underflow, nonfinite values or reassociated operations.
+- **Source:** [On-card precision challenge and negative controls](https://github.com/Josephur/Gaudium/issues/1667) (A), `v2_comb_2row_gaudi2.o` with digest prefix `83a4267dd18e`.
+
+
+### [G2-045] Masked rows can still consume expert work
+- **Category:** scheduling
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2027-01-02
+- **Fact:** A valid-row mask on the output did not prevent padded rows from reaching the router and correction kernel in a measured TPC pipeline. The useful route histogram and the physical slot map therefore predicted different amounts of work.
+- **What to do:** Measure useful work from valid rows and executed work from the full route map. Reconcile the difference per expert before attributing a mismatch to the kernel. Verify the mask and the useful outputs independently. See G2-038 for tensor bounds.
+- **Numbers:** Of 1,024 physical rows, 1,015 were valid. The valid routes accounted for 17,046 correction-group hits. Each of the nine padded rows selected two affected experts with 12 and 5 groups. The additional 9 × (12 + 5) = 153 hits accounted for all 17,199 physical hits.
+- **Source:** [HL-225 masked-tail replay and slot counts](https://github.com/Josephur/Gaudium/issues/1667) (A).
