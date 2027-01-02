@@ -5,6 +5,31 @@ use super::prefill_room::{prepared_lengths, Keep};
 use super::super::lossless::programs::compile_cached_prefill_program;
 use crate::engine::multi_card::program_cache::ensure_idle_for_eviction;
 
+// The packed head runs after the prompt program. Like the compiled head it
+// consumes the final live row even when the program rounded up to a wider tile.
+// TODO(proof #1217): the row ends at valid_rows * 2 * dim, inside the hidden plane.
+fn last_prompt_row(hidden: Span, valid_rows: u32, dim: u64) -> Result<Span, String> {
+    let last = valid_rows.checked_sub(1).ok_or("no live prompt rows")?;
+    let row = dim.checked_mul(2).filter(|&bytes| bytes > 0).ok_or("invalid hidden width")?;
+    let (offset, bytes) = crate::decisions::kv_rows_span(u64::from(last), 1, row, hidden.bytes())?;
+    hidden.subspan(offset, bytes).map_err(|e| e.to_string())
+}
+
+#[test]
+fn packed_prompt_head_reads_only_the_last_live_hidden_row() {
+    let dim = 4096;
+    let row = 2 * dim;
+    let plane = g2cf_exec::arena::Arena::hbm(0x1001_60fa_0000_0000, 64 * row).unwrap().backing();
+    for valid in [1, 17, 46, 63, 64] {
+        let live = last_prompt_row(plane, valid, dim).unwrap();
+        assert_eq!(live.address(), plane.address() + u64::from(valid - 1) * row);
+        assert_eq!(live.bytes(), row);
+    }
+    for (valid, width) in [(0, dim), (65, dim), (1, 0), (1, u64::MAX), (3, u64::MAX / 2)] {
+        assert!(last_prompt_row(plane, valid, width).is_err());
+    }
+}
+
 /// Extra command pages generally kept beyond the compile watermark after the prompt programs of a lane
 /// behind the first are built at load: what the automatic tile width leaves for all other programs.
 /// The decode, draft and packed programs of the first requests come later and must not displace
@@ -1802,11 +1827,9 @@ impl DirectStageBackend {
                 last_row_h = Some(h_bf16);
             }
             if self.arena.formats.lbf16_head && want_last_row_head {
-                let row = 2 * self.spec.dim;
-                let h = all_hidden
-                    .ok_or("missing LBF16 hidden rows")?
-                    .subspan(u64::from(sub_rows - 1) * row, row)
-                    .map_err(|e| e.to_string())?;
+                let h = last_prompt_row(
+                    all_hidden.ok_or("missing LBF16 hidden rows")?, valid_rows, self.spec.dim,
+                )?;
                 let (ids, scores) = self.run_plain_lm_head(h, 1, block_work)?;
                 out.argmax_tokens.extend(ids);
                 if self.return_head_logits_f32 {
