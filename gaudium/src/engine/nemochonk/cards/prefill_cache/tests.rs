@@ -76,7 +76,7 @@ impl PinnedLauncher for HostPinnedLauncher<'_> {
 }
 
 #[test]
-fn masked_prefill_defaults_only_to_one_lane_of_one_card_with_v2_experts() {
+fn masked_prefill_defaults_only_to_measured_single_lane_loads() {
     let v2 = StageFormats { v2_experts: true, ..StageFormats::BF16 };
     let checked = StageFormats { lbf16_trunk: true, ..v2 };
     for (cards, lanes, rows, formats, want) in [
@@ -85,7 +85,14 @@ fn masked_prefill_defaults_only_to_one_lane_of_one_card_with_v2_experts() {
         (4, 1, 1024, v2, false),
         (4, 1, 2048, v2, false),
         (1, 1, 2048, v2, false),
-        (1, 1, 1024, StageFormats::BF16, false),
+        (1, 1, 1024, StageFormats::BF16, true),
+        (1, 1, 512, StageFormats::BF16, false),
+        (1, 2, 1024, StageFormats::BF16, false),
+        (4, 1, 1024, StageFormats::BF16, false),
+        (1, 1, 1024, StageFormats { lbf16_head: true, ..StageFormats::BF16 }, false),
+        (1, 1, 1024, StageFormats { lbf16_drafter: true, ..StageFormats::BF16 }, false),
+        (1, 1, 1024, StageFormats { lbf16_trunk: true, ..StageFormats::BF16 }, false),
+        (1, 1, 1024, StageFormats { mtp_v2_experts: true, ..StageFormats::BF16 }, false),
         (1, 1, 1024, checked, false),
     ] {
         let auto = PrefillOptions::automatic_mask(cards, lanes, rows, &formats, TileOptions::default());
@@ -129,6 +136,7 @@ fn prefill_options_validate_explicit_mask_and_other_settings() {
     let defaults = PrefillOptions {
         split_scan: false,
         mask_tail: false,
+        resident_tail: false,
         wave_order: WaveOrder::Listed,
         dag_order: PrefillDagOrder::Listed,
         head_pingpong: false,

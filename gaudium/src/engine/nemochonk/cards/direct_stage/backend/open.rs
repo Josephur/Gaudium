@@ -787,9 +787,7 @@ impl DirectStageBackend {
 
         // Pre-warm hot decode & wide-prefill programs at load time (parallel across all N cards)
         // so both the first prompt tiles (2K/8K/32K) and first user token pay 0 ms compile overhead.
-        let prewarm_enabled = !self.bypass_decode_cache
-            && std::env::var("GAUDIUM_NEMO_PREWARM")
-                .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
+        let prewarm_enabled = !self.bypass_decode_cache && PrefillOptions::prewarm_enabled();
         #[cfg(feature = "rapid-stage")]
         super::super::rapid::opened("prewarm", &u8::from(prewarm_enabled));
         if prewarm_enabled {

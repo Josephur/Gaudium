@@ -107,3 +107,55 @@ fn where_a_prompt_goes_on_is_the_same() {
     }
     seen.each_at_least(500);
 }
+
+#[test]
+fn physical_width_matches_rattle() {
+    let edges = [0, 1, 16, 17, 45, 64, 129, 1023, 1024, 1025, u64::MAX - 1, u64::MAX];
+    for real in edges {
+        for cap in edges {
+            for canon in edges {
+                for res in edges {
+                    let got = alike(
+                        || v::pc_physical_width(real, cap, canon, res),
+                        || reuse::physical_width(real, cap, canon, res),
+                    );
+                    if real <= canon && canon <= cap {
+                        assert!(real <= got && got <= cap);
+                    }
+                }
+            }
+        }
+    }
+    let (mut d, mut seen) = (Dice(0x1684), Reached::default());
+    for _ in 0..60_000 {
+        let cap = if d.below(4) == 0 { num(&mut d) } else { [0, 64, 512, 1024, 4096][d.below(5)] };
+        let real = if d.below(8) == 0 { 0 } else { near(&mut d, cap) };
+        let canon = if real <= cap {
+            let span = cap - real;
+            match span.checked_add(1) {
+                Some(n) => real + d.next() % n,
+                None => d.next(),
+            }
+        } else {
+            num(&mut d)
+        };
+        let res = match d.below(5) {
+            0 => 0,
+            1 => cap,
+            2 => near(&mut d, real),
+            3 => near(&mut d, cap),
+            _ => num(&mut d),
+        };
+        let got = alike(
+            || v::pc_physical_width(real, cap, canon, res),
+            || reuse::physical_width(real, cap, canon, res),
+        );
+        let takes_resident = real > 0 && res > 0 && res >= real && res <= cap;
+        seen.note("resident width chosen", takes_resident && got == res);
+        seen.note("zero real fallback", real == 0 && got == canon);
+        seen.note("zero resident fallback", real > 0 && res == 0 && got == canon);
+        seen.note("too-narrow resident fallback", real > 0 && res > 0 && res < real && got == canon);
+        seen.note("over-capacity resident fallback", real > 0 && res > cap && got == canon);
+    }
+    seen.each_at_least(500);
+}

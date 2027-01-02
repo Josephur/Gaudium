@@ -2262,9 +2262,12 @@ Generate options:
                         prompt pieces; the score rounding stays the same), default 0,
                         GAUDIUM_NEMO_PREFILL_MASK_TAIL=0|1 to run a partial prompt in one
                         padded wide tile with masked state and cache writes (default on
-                        for one card, one lane and V2 FP8 experts outside the exact tile
-                        path, with 1,024-row tiles or with wider tiles of the engine's own
-                        choice that keep 1,024 rows resident for the rest, otherwise off. When
+                        for one card with one lane outside the exact tile path. V2 FP8 experts
+                        use it for 1,024 rows or automatic wider tiles that keep 1,024 rows
+                        resident. BF16 with checkpoint experts and unpacked weights uses
+                        it for prewarmed 1,024-row tiles with PREFILL_BUCKETS unset, reusing
+                        the full width above 32 rows. Otherwise off. Explicit 1 keeps the
+                        canonical padded widths. Use 0 to disable padding. When
                         enabled it overrides PREFILL_BUCKETS and reads up to 16 rows as steps),
                         GAUDIUM_NEMO_PREFILL_BUCKETS=0|1 to split non-1,024 prompt tails into
                         canonical cached tile widths (512..=1) and prewarm them under

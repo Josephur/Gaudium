@@ -843,9 +843,12 @@ pub(super) fn print_tail() {
          \x20                       prompt pieces; the score rounding stays the same), default 0,\n\
          \x20                       GAUDIUM_NEMO_PREFILL_MASK_TAIL=0|1 to run a partial prompt in one\n\
          \x20                       padded wide tile with masked state and cache writes (default on\n\
-         \x20                       for one card, one lane and V2 FP8 experts outside the exact tile\n\
-         \x20                       path, with 1,024-row tiles or with wider tiles of the engine's own\n\
-         \x20                       choice that keep 1,024 rows resident for the rest, otherwise off. When\n\
+         \x20                       for one card with one lane outside the exact tile path. V2 FP8 experts\n\
+         \x20                       use it for 1,024 rows or automatic wider tiles that keep 1,024 rows\n\
+         \x20                       resident. BF16 with checkpoint experts and unpacked weights uses\n\
+         \x20                       it for prewarmed 1,024-row tiles with PREFILL_BUCKETS unset, reusing\n\
+         \x20                       the full width above 32 rows. Otherwise off. Explicit 1 keeps the\n\
+         \x20                       canonical padded widths. Use 0 to disable padding. When\n\
          \x20                       enabled it overrides PREFILL_BUCKETS and reads up to 16 rows as steps),\n\
          \x20                       GAUDIUM_NEMO_PREFILL_BUCKETS=0|1 to split non-1,024 prompt tails into\n\
          \x20                       canonical cached tile widths (512..=1) and prewarm them under\n\

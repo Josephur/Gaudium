@@ -1,5 +1,5 @@
 //! What a prompt program may do differently. Every setting keeps each bit of the result.
-use crate::engine::nemochonk::runtime::scheduler::{parse_mask_tail, MASK_TAIL_ENV};
+use crate::engine::nemochonk::runtime::scheduler::{parse_mask_tail, MASK_TAIL_ENV, PREFILL_BUCKETS_ENV};
 
 use super::super::stage_loader::StageFormats;
 use super::layout::PrefillDagKind;
@@ -22,6 +22,8 @@ pub(crate) struct PrefillOptions {
     /// ([`StreamSplit`](crate::engine::nemochonk::sparse::StreamSplit)).
     pub split_scan: bool,
     pub mask_tail: bool,
+    /// Use the prepared full width instead of compiling a series of shorter expert programs.
+    pub resident_tail: bool,
     pub wave_order: WaveOrder,
     /// [`PrefillDagOrder::Time`] reorders every program, not only the attention waves.
     pub dag_order: PrefillDagOrder,
@@ -37,19 +39,36 @@ impl PrefillOptions {
         Self::from_env_with_default(false)
     }
 
-    // TODO(proof #1217): only a single lane on one card with V2 experts defaults to
-    // masking: with 1,024 rows, or with a wider tile the engine takes by itself (up to 4,096 rows)
-    // that keeps 1,024 rows resident for the rest of a prompt. No such load builds a program for
-    // the last rows of a prompt. The scheduler and each worker use the same formats and tiles.
+    // TODO(proof #1217): the coordinator and every stage agree on the masked suffix.
+    // Wider V2 tiles need a resident narrow program. With checkpoint experts
+    // the one measured width is already the full width of the load.
     pub(super) fn automatic_mask(cards: usize, lanes: usize, rows: u32, formats: &StageFormats, tiles: TileOptions) -> bool {
-        let measured = rows == 1024 || (rows <= tiles.auto_chain_rows(cards) && tiles.rest_rows(rows).is_some());
-        cards == 1 && lanes == 1 && measured && formats.v2_experts && !formats.checked_tiles(rows)
+        if cards != 1 || lanes != 1 || formats.checked_tiles(rows) {
+            return false;
+        }
+        if formats.v2_experts {
+            return rows == 1024 || (rows <= tiles.auto_chain_rows(cards) && tiles.rest_rows(rows).is_some());
+        }
+        rows == 1024 && formats.runs_bf16() && !formats.lbf16_head && !formats.lbf16_drafter
     }
 
     pub(crate) fn for_load(cards: usize, lanes: usize, rows: u32, formats: &StageFormats) -> Result<Self, String> {
-        // (the tiles of the load first: they say whether the rest of a prompt has a resident width)
-        let tiles = Self::from_env_with_default(false)?.tiles;
-        Self::from_env_with_default(Self::automatic_mask(cards, lanes, rows, formats, tiles))
+        let mut options = Self::from_env_with_default(false)?;
+        let automatic = Self::automatic_mask(cards, lanes, rows, formats, options.tiles);
+        if automatic && std::env::var_os(MASK_TAIL_ENV).is_none() {
+            if formats.v2_experts {
+                options.mask_tail = true;
+            } else if std::env::var_os(PREFILL_BUCKETS_ENV).is_none() && Self::prewarm_enabled() {
+                options.mask_tail = true;
+                options.resident_tail = true;
+            }
+        }
+        Ok(options)
+    }
+
+    pub(crate) fn prewarm_enabled() -> bool {
+        std::env::var("GAUDIUM_NEMO_PREWARM")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
     }
 
     fn from_env_with_default(automatic: bool) -> Result<Self, String> {
@@ -91,7 +110,7 @@ impl PrefillOptions {
         let dag_order = PrefillDagOrder::parse(get(DAG_ORDER_ENV).as_deref())?
             .with_schedule(Schedule::parse(get(SCHED_ENV).as_deref().map(OsStr::new))?);
         let mask_tail = parse_mask_tail(get(MASK_TAIL_ENV).as_deref(), automatic)?;
-        Ok(Self { split_scan, mask_tail, wave_order, dag_order, head_pingpong, tiles: TileOptions::parse_in(&get, area)? })
+        Ok(Self { split_scan, mask_tail, resident_tail: false, wave_order, dag_order, head_pingpong, tiles: TileOptions::parse_in(&get, area)? })
     }
 
     /// Leave an explicit prefill policy alone when only the writing schedule was automatic.

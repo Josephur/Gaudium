@@ -1367,7 +1367,7 @@ impl DirectStageBackend {
     // TODO(proof #1217): padding fits the same border bank and never applies to a writing step.
     pub(super) fn prompt_width(&self, rows: u32, offset: u32, class: ExpertClass) -> u32 {
         if self.prefill_options.mask_tail && class == ExpertClass::Reading && rows > 16 {
-            masked_width(rows, self.arena.border_rows.saturating_sub(offset))
+            tail_width(rows, self.arena.border_rows.saturating_sub(offset), self.prefill_options.resident_tail)
         } else {
             rows
         }
@@ -1871,6 +1871,35 @@ impl DirectStageBackend {
         }
         Ok(true)
     }
+}
+
+// The 64, 128, 256 and 512 row expert programs compete with the hot
+// 1,024-row program for command pages. Keep the cheap 32-row case.
+fn tail_width(rows: u32, capacity: u32, resident: bool) -> u32 {
+    let canonical = masked_width(rows, capacity);
+    let full = if resident && rows > 32 { PREFILL_MIXER_CHUNK_ROWS } else { 0 };
+    crate::decisions::pc_physical_width(
+        u64::from(rows),
+        u64::from(capacity),
+        u64::from(canonical),
+        u64::from(full),
+    ) as u32
+}
+
+#[test]
+fn masked_prefill_file_experts_reuse_the_warm_width_inside_the_border() {
+    for rows in 1..=1024 {
+        assert_eq!(tail_width(rows, 1024, false), masked_width(rows, 1024));
+        assert_eq!(tail_width(rows, 1024, true), match rows {
+            1..=16 => rows,
+            17..=32 => 32,
+            _ => 1024,
+        });
+        assert_eq!(tail_width(rows, rows, true), rows);
+        assert_eq!(tail_width(rows, 1023, true), masked_width(rows, 1023));
+    }
+    assert_eq!(tail_width(0, 1024, true), 0);
+    assert_eq!(tail_width(1025, 4096, true), 1025);
 }
 
 // TODO(proof #1217): a canonical bucket covers all real rows without crossing a border.

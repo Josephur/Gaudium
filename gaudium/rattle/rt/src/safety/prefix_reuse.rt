@@ -225,6 +225,50 @@ pub(crate) fn may_evict(pins: u64, busy: bool, target: bool) -> bool
     pins == 0 && !busy && !target
 }
 
+/// `pc_physical_width`: physical prompt-tile width for `real_rows` live rows within `capacity`
+/// available physical rows. Takes the caller-chosen `resident` width when `real_rows > 0`,
+/// `resident > 0`, and `real_rows <= resident <= capacity`; otherwise falls back to `canonical`.
+///
+/// Assumptions: `contains_real` and `fits_capacity` assume the caller's canonical width satisfies
+/// `real_rows <= canonical <= capacity`; `resident` (or `0` for none) is chosen by the caller.
+pub(crate) fn physical_width(
+    real_rows: u64,
+    capacity: u64,
+    canonical: u64,
+    resident: u64,
+) -> u64
+    ensures contains_real {
+        real_rows ≤ canonical → canonical ≤ capacity → real_rows ≤ result
+    }
+    ensures fits_capacity {
+        real_rows ≤ canonical → canonical ≤ capacity → result ≤ capacity
+    }
+    ensures chooses_resident {
+        0 < real_rows → 0 < resident → real_rows ≤ resident → resident ≤ capacity →
+        result ≡ resident
+    }
+    ensures canonical_fallback {
+        ((real_rows ≡ 0) ⊎ (resident ≡ 0) ⊎ (resident < real_rows) ⊎ (capacity < resident)) →
+        result ≡ canonical
+    }
+    ensures zero_real_keeps_canonical {
+        real_rows ≡ 0 → result ≡ canonical
+    }
+    ensures zero_resident_keeps_canonical {
+        resident ≡ 0 → result ≡ canonical
+    }
+    ensures resident_only_when_valid {
+        result ≢ canonical →
+        (result ≡ resident) × (0 < real_rows) × (0 < resident) × (real_rows ≤ resident) × (resident ≤ capacity)
+    }
+{
+    if real_rows > 0 && resident > 0 && resident >= real_rows && resident <= capacity {
+        resident
+    } else {
+        canonical
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_reuse_retain(s: Slot, cap: u64, tile: u64) -> Slot {
     retain(s, cap, tile)
@@ -303,4 +347,14 @@ pub extern "C" fn gr_reuse_may_restore(readable: bool, best: u64, offered: u64, 
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_reuse_may_evict(pins: u64, busy: bool, target: bool) -> bool {
     may_evict(pins, busy, target)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reuse_physical_width(
+    real_rows: u64,
+    capacity: u64,
+    canonical: u64,
+    resident: u64,
+) -> u64 {
+    physical_width(real_rows, capacity, canonical, resident)
 }

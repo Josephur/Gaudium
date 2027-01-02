@@ -327,3 +327,54 @@ pub fn pc_ring_after(prev_from: u64, resume: u64, written_end: u64, ring_rows: u
         __rb_n0 @ 1_u64..=u64::MAX => { let r = __rb_n0 - 1_u64; pc_ring_from(prev_from, resume, written_end, (1_u64).checked_add(r).expect("a number past 64 bits")) },
     }
 }
+
+/// Physical prompt-tile width for `real_rows` live rows within `capacity` available physical rows:
+/// chooses the caller-supplied `resident` width when `real_rows > 0`, `resident > 0`, and
+/// `real_rows <= resident <= capacity`; otherwise falls back to `canonical`.
+///
+/// Assumptions: `real_rows <= canonical <= capacity` holds for the caller's canonical width, and
+/// the caller chooses `resident` (or `0` when no resident width is desired).
+#[inline]
+pub const fn pc_physical_width(
+    real_rows: u64,
+    capacity: u64,
+    canonical: u64,
+    resident: u64,
+) -> u64 {
+    if real_rows > 0 && resident > 0 && resident >= real_rows && resident <= capacity {
+        resident
+    } else {
+        canonical
+    }
+}
+
+#[test]
+fn physical_width_selects_resident_only_when_live_and_in_capacity() {
+    assert_eq!(pc_physical_width(45, 1024, 64, 1024), 1024);
+    assert_eq!(pc_physical_width(1, 1024, 1, 1024), 1024);
+    assert_eq!(pc_physical_width(1024, 1024, 1024, 1024), 1024);
+    assert_eq!(pc_physical_width(45, 1024, 64, 0), 64);
+    assert_eq!(pc_physical_width(0, 1024, 0, 1024), 0);
+    assert_eq!(pc_physical_width(0, 1024, 64, 1024), 64);
+    assert_eq!(pc_physical_width(46, 1024, 64, 45), 64);
+    assert_eq!(pc_physical_width(45, 512, 64, 1024), 64);
+    assert_eq!(pc_physical_width(u64::MAX, u64::MAX, u64::MAX, u64::MAX), u64::MAX);
+    let edges = [0, 1, 16, 45, 64, 1023, 1024, u64::MAX];
+    for real in edges {
+        for cap in edges {
+            for canon in edges {
+                for res in edges {
+                    let got = pc_physical_width(real, cap, canon, res);
+                    if real <= canon && canon <= cap {
+                        assert!(real <= got && got <= cap);
+                    }
+                    if real == 0 || res == 0 || res < real || res > cap {
+                        assert_eq!(got, canon);
+                    } else {
+                        assert_eq!(got, res);
+                    }
+                }
+            }
+        }
+    }
+}

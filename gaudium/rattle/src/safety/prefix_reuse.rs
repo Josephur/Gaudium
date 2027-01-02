@@ -27,6 +27,7 @@ extern "C" {
     fn gr_reuse_restore_from(shared: u64, tile: u64, held: u64) -> u64;
     fn gr_reuse_may_restore(readable: bool, best: u64, offered: u64, at: u64) -> bool;
     fn gr_reuse_may_evict(pins: u64, busy: bool, target: bool) -> bool;
+    fn gr_reuse_physical_width(real_rows: u64, capacity: u64, canonical: u64, resident: u64) -> u64;
 }
 
 // SAFETY, for every call of this file: the library takes plain numbers, keeps nothing and never panics.
@@ -125,4 +126,10 @@ pub fn may_restore(readable: bool, best: u64, offered: u64, at: u64) -> bool {
 #[inline]
 pub fn may_evict(pins: u64, busy: bool, target: bool) -> bool {
     unsafe { gr_reuse_may_evict(pins, busy, target) }
+}
+
+/// As `pc_physical_width`.
+#[inline]
+pub fn physical_width(real_rows: u64, capacity: u64, canonical: u64, resident: u64) -> u64 {
+    unsafe { gr_reuse_physical_width(real_rows, capacity, canonical, resident) }
 }
