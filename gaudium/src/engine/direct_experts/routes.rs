@@ -355,6 +355,11 @@ impl Routes {
         }
     }
 
+    /// Backing buffer when opened on a live device session (read-only diagnostic downloads).
+    pub(crate) fn buffer(&self) -> Option<ResidentBuffer> {
+        self.buffer
+    }
+
     /// As many bytes where no plan and no session has any.
     pub(crate) fn stand_in(&self) -> Result<Span> {
         Ok(Arena::hbm(0x1001_60f0_0000_0000, self.storage.map_or(ROUTE_ARENA, |s| s.bytes()))?.backing())

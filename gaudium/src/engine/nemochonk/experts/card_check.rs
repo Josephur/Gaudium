@@ -263,9 +263,12 @@ pub fn run_card_check(
     if let Some(rest) = mode.strip_prefix("wide-v2-diag:") {
         return super::blocks_check::run_wide_v2_diag(kernels_dir, model_dir, rest, h6_path);
     }
+    if let Some(rest) = mode.strip_prefix("v2-route-census:") {
+        return super::blocks_check::run_v2_route_census(kernels_dir, model_dir, rest, h6_path);
+    }
     if mode != "kernels" {
         return Err(format!(
-            "unknown --nc-direct-check mode '{mode}' (supported: kernels, blocks:<ref_dir>, mxfp4-qual:<flash_dir>, wide-qual:<flash_dir>:<ref_root>[:<bit_ref>], wide-qual-sram-b:<flash_dir>:<ref_root>[:<bit_ref>], wide-live:<flash_dir>:<ref_root>, wide-v2:<flash_dir>:<ref_root>, wide-v2-compare:<flash_dir>:<ref_root>, wide-v2-diag:<flash_dir>:<ref_root>)"
+            "unknown --nc-direct-check mode '{mode}' (supported: kernels, blocks:<ref_dir>, mxfp4-qual:<flash_dir>, wide-qual:<flash_dir>:<ref_root>[:<bit_ref>], wide-qual-sram-b:<flash_dir>:<ref_root>[:<bit_ref>], wide-live:<flash_dir>:<ref_root>, wide-v2:<flash_dir>:<ref_root>, wide-v2-compare:<flash_dir>:<ref_root>, wide-v2-diag:<flash_dir>:<ref_root>, v2-route-census:<spec>)"
         ));
     }
     let _grant = direct_owner::acquire(None)?;

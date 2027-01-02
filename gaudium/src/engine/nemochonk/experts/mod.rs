@@ -7,6 +7,7 @@ pub mod card_check;
 pub mod dense;
 pub(crate) mod direct_kernels;
 pub mod moe;
+pub mod route_census;
 pub mod weights;
 pub mod wide;
 

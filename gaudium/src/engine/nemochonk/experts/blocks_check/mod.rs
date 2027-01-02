@@ -53,6 +53,7 @@ mod bit_identity;
 mod block3;
 mod check_blocks;
 mod common;
+mod route_census_check;
 mod split_pool;
 mod wide_live_qual;
 mod wide_qual;
@@ -60,6 +61,7 @@ mod wide_v2_diag;
 mod wide_v2_qual;
 
 pub use check_blocks::run_blocks_check;
+pub use route_census_check::run_v2_route_census;
 pub use wide_live_qual::run_wide_live_qual;
 pub use wide_qual::run_wide_qual;
 pub use wide_v2_diag::run_wide_v2_diag;

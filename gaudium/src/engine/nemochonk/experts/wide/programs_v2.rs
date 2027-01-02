@@ -35,7 +35,7 @@ impl WideMoeSchedule {
         prev_bank_readers: &mut [Vec<usize>; 2],
         nodes: &mut Vec<Node>,
     ) -> Result<V2JoinedOutput, String> {
-        self.emit_v2_chunk_with_prev(
+        self.emit_v2_chunk_with_prev_as(
             launcher,
             cfg,
             w,
@@ -44,6 +44,7 @@ impl WideMoeSchedule {
             joined,
             prev_bank_readers,
             &mut None,
+            false,
             nodes,
         )
     }
@@ -54,11 +55,39 @@ impl WideMoeSchedule {
         launcher: &dyn KernelLauncher,
         cfg: &MoeBlockConfig,
         w: &MoeWeightSpans,
+        residuals: [Span; 3],
+        chunk: V2ChunkPart,
+        joined: Option<&V2JoinedInput>,
+        prev_bank_readers: &mut [Vec<usize>; 2],
+        prev_compact_mme: &mut Option<usize>,
+        nodes: &mut Vec<Node>,
+    ) -> Result<V2JoinedOutput, String> {
+        self.emit_v2_chunk_with_prev_as(
+            launcher,
+            cfg,
+            w,
+            residuals,
+            chunk,
+            joined,
+            prev_bank_readers,
+            prev_compact_mme,
+            false,
+            nodes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_v2_chunk_with_prev_as(
+        &self,
+        launcher: &dyn KernelLauncher,
+        cfg: &MoeBlockConfig,
+        w: &MoeWeightSpans,
         [r_block_in, r_post_mixer, r_out]: [Span; 3],
         chunk: V2ChunkPart,
         joined: Option<&V2JoinedInput>,
         prev_bank_readers: &mut [Vec<usize>; 2],
         prev_compact_mme: &mut Option<usize>,
+        forced_routes: bool,
         nodes: &mut Vec<Node>,
     ) -> Result<V2JoinedOutput, String> {
         let steps = V2Steps::of(self, launcher, cfg, w)?;
@@ -71,8 +100,13 @@ impl WideMoeSchedule {
                     steps.read_shortcut(r_block_in, after, nodes)?
                 }
             };
-            let [router, mut down] = steps.router_and_down(h_shortcut, &read, nodes)?;
-            let plan = steps.route(router, nodes)?;
+            let (plan, mut down) = if forced_routes {
+                let down = steps.down_only(h_shortcut, &read, nodes)?;
+                (steps.plan_slots(Vec::new(), nodes)?, down)
+            } else {
+                let [router, down] = steps.router_and_down(h_shortcut, &read, nodes)?;
+                (steps.route(router, nodes)?, down)
+            };
             let plan = steps.place(plan, nodes)?;
             down.push(plan);
             planned = Some(plan);
@@ -142,12 +176,18 @@ impl WideMoeSchedule {
         cfg: &MoeBlockConfig,
         w: &MoeWeightSpans,
         r_block_in: Span,
+        forced_routes: bool,
         nodes: &mut Vec<Node>,
     ) -> Result<(), String> {
         let steps = V2Steps::of(self, launcher, cfg, w)?;
         let (h_shortcut, read) = steps.read_shortcut(r_block_in, Vec::new(), nodes)?;
-        let [router, mut down] = steps.router_and_down(h_shortcut, &read, nodes)?;
-        let plan = steps.route(router, nodes)?;
+        let (plan, mut down) = if forced_routes {
+            let down = steps.down_only(h_shortcut, &read, nodes)?;
+            (steps.plan_slots(Vec::new(), nodes)?, down)
+        } else {
+            let [router, down] = steps.router_and_down(h_shortcut, &read, nodes)?;
+            (steps.route(router, nodes)?, down)
+        };
         let plan = steps.place(plan, nodes)?;
         down.push(plan);
         let _ = steps.split(down, nodes)?;
