@@ -512,6 +512,14 @@ pub struct ServedRouteCaptureSpec {
     pub experiment: String,
 }
 
+fn activation_limit(raw: &str) -> Result<u64, String> {
+    let limit = raw.parse::<u64>().map_err(|_| format!("invalid max_bytes {raw:?}"))?;
+    if limit < SERVED_ACT_HEADER_BYTES as u64 {
+        return Err(format!("max_bytes {limit} must be >= {SERVED_ACT_HEADER_BYTES}"));
+    }
+    Ok(limit)
+}
+
 /// Parses `GAUDIUM_NEMO_SERVED_ROUTE_CAPTURE` (`key=val,key=val`).
 pub fn parse_served_route_capture_spec(spec: &str) -> Result<ServedRouteCaptureSpec, String> {
     let mut rank: Option<usize> = None;
@@ -589,17 +597,7 @@ pub fn parse_served_route_capture_spec(spec: &str) -> Result<ServedRouteCaptureS
                 });
             }
             "out" => out_dir = Some(PathBuf::from(v)),
-            "max_bytes" => {
-                let b = v
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid max_bytes {v:?} in {SERVED_ROUTE_CAPTURE_ENV}"))?;
-                if b < SERVED_ACT_HEADER_BYTES as u64 {
-                    return Err(format!(
-                        "max_bytes {b} must be >= {SERVED_ACT_HEADER_BYTES} in {SERVED_ROUTE_CAPTURE_ENV}"
-                    ));
-                }
-                max_bytes = b;
-            }
+            "max_bytes" => max_bytes = activation_limit(v)?,
             "experiment" => {
                 if v.contains('\n') || v.contains('\r') {
                     return Err("experiment label must not contain newlines".into());
@@ -2057,6 +2055,7 @@ pub struct RouteCensusCliSpec {
     pub flash_dir: Option<PathBuf>,
     pub ref_dir: Option<PathBuf>,
     pub inputs_path: Option<PathBuf>,
+    pub max_bytes: u64,
     pub blocks: Vec<usize>,
     pub rows: Vec<u32>,
     pub slot_h: u32,
@@ -2073,6 +2072,7 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
     let mut flash_dir = None;
     let mut ref_dir = None;
     let mut inputs_path = None;
+    let mut max_bytes = None;
     let mut blocks: Option<Vec<usize>> = None;
     let mut rows: Option<Vec<u32>> = None;
     let mut slot_h = 32u32;
@@ -2101,6 +2101,7 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
                 "flash" => flash_dir = Some(PathBuf::from(v)),
                 "ref" => ref_dir = Some(PathBuf::from(v)),
                 "inputs" => inputs_path = Some(PathBuf::from(v)),
+                "max_bytes" => max_bytes = Some(activation_limit(v)?),
                 "blocks" => {
                     let mut list = Vec::new();
                     for item in v.split(';') {
@@ -2191,6 +2192,9 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
             }
         }
     }
+    if max_bytes.is_some() && inputs_path.is_none() {
+        return Err("max_bytes requires inputs=<bundle>".into());
+    }
     if inputs_path.is_some() && ref_dir.is_some() {
         return Err("inputs=<bundle> and ref=<dir> are mutually exclusive".into());
     }
@@ -2209,6 +2213,7 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
         flash_dir,
         ref_dir,
         inputs_path,
+        max_bytes: max_bytes.unwrap_or(DEFAULT_SERVED_ACT_MAX_BYTES),
         blocks,
         rows,
         slot_h,
@@ -2669,6 +2674,12 @@ mod tests {
         .expect("valid replay+inputs spec");
         assert_eq!(with_inputs.inputs_path, Some(PathBuf::from("/tmp/a.bin")));
         assert_eq!(with_inputs.ref_dir, None);
+        assert_eq!(with_inputs.max_bytes, DEFAULT_SERVED_ACT_MAX_BYTES);
+        let input = "inputs=/tmp/a.bin,replay=/tmp/r.json,blocks=13,rows=8192,slot_h=64";
+        let raised = parse_route_census_cli_spec(&format!("{input},max_bytes=1073741824")).unwrap();
+        assert_eq!(raised.max_bytes, 1 << 30);
+        assert!(parse_route_census_cli_spec(&format!("{input},max_bytes=1")).is_err());
+        assert!(parse_route_census_cli_spec("blocks=13,rows=1024,max_bytes=1048576").is_err());
         assert_eq!(with_inputs.mode, RouteCaptureMode::Counts);
     }
 

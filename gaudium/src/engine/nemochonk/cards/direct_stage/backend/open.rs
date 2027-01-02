@@ -101,11 +101,17 @@ impl DirectStageBackend {
         let served_route_capture_spec =
             crate::engine::nemochonk::experts::route_census::served_route_capture_from_env()?;
         if let Some(sel) = &served_route_capture_spec {
+            if crate::engine::nemochonk::experts::wide::v2_overlap()? {
+                return Err("served route capture cannot be combined with GAUDIUM_NEMO_V2_OVERLAP=1".into());
+            }
             if sel.rank >= arena.world_size {
                 return Err(format!("served route capture rank {} exceeds {} stages", sel.rank, arena.world_size));
             }
             if sel.rank == arena.rank && !arena.blocks.iter().any(|b| b.block_idx == sel.block_idx) {
                 return Err(format!("served route capture block {} is not on rank {}", sel.block_idx, sel.rank));
+            }
+            if sel.rank == arena.rank {
+                route_capture::check_destination(sel)?;
             }
         }
         let stage_order = StageOrder::resolve(stage_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), bf16_join, &formats, mixed_join)?;

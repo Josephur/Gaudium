@@ -939,11 +939,11 @@ impl DirectStageBackend {
         );
         self.wide_moe_v2_kinds
             .retain(|k, _| self.wide_moe_cache.contains(k));
+        inserted("prewarm wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
         if let Some(cap) = self.served_route_capture.as_mut() {
             cap.retain_keys(|k| self.wide_moe_cache.contains(k));
             cap.note_compiled_sched(key, captured_sched)?;
         }
-        inserted("prewarm wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
         #[cfg(feature = "rapid-stage")]
         self.rapid_wide_moe_kernels.insert(key, rapid_recorded);
         Ok(Some((key, v2_kind)))
@@ -1210,11 +1210,11 @@ impl DirectStageBackend {
                 );
                 self.wide_moe_v2_kinds
                     .retain(|k, _| self.wide_moe_cache.contains(k));
+                inserted("wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
                 if let Some(cap) = self.served_route_capture.as_mut() {
                     cap.retain_keys(|k| self.wide_moe_cache.contains(k));
                     cap.note_compiled_sched(key, cap_info)?;
                 }
-                inserted("wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
                 if let Some(kind) = v2_kind {
                     self.wide_moe_v2_kinds.insert(key, kind);
                     self.v2_moe_selection.of_mut(expert_class).note_compiled(kind, 1);

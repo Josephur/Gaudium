@@ -16,7 +16,7 @@ use crate::engine::nemochonk::experts::route_census::{
     parse_route_census_cli_spec, sha256_bytes_hex, validate_v2_route_snapshot,
     verify_bundle_against_dump, write_dump_file_new, RouteCaptureMode, RouteCompactLayout,
     RouteDispatchMode, RouteSource, ServedActBundle, V2RouteMeta, V2RouteSnapshot,
-    DEFAULT_SERVED_ACT_MAX_BYTES, INPUT_SOURCE_SERVED_PREFILL_PM, ROUTE_CENSUS_SCHEMA_VERSION,
+    INPUT_SOURCE_SERVED_PREFILL_PM, ROUTE_CENSUS_SCHEMA_VERSION,
 };
 use crate::engine::nemochonk::experts::wide::V2_COMPACT_MIN_ROWS;
 use crate::sha256::Sha256;
@@ -414,7 +414,7 @@ pub fn run_v2_route_census(
             let (dump_snap, dump_census) = replay_dump
                 .as_ref()
                 .ok_or("inputs=<bundle> requires replay=<dump.json>")?;
-            let bundle = load_and_verify_served_act_bundle_file(path, DEFAULT_SERVED_ACT_MAX_BYTES)?;
+            let bundle = load_and_verify_served_act_bundle_file(path, cli.max_bytes)?;
             verify_bundle_against_dump(&bundle, dump_snap, dump_census)?;
             Some(bundle)
         }

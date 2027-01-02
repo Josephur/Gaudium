@@ -561,8 +561,8 @@ pub(super) fn print_tail() {
          \x20                       expanded FP8 expert blocks and reloads using <model> for Nano.\n\
          \x20                       v2-route-census:<spec> captures, validates and optionally\n\
          \x20                       replays drained V2 routing tables (one card; keys: flash,\n\
-         \x20                       ref or inputs, blocks, rows, slot_h, dispatch, mode, replay, out,\n\
-         \x20                       experiment, valid_rows; forced replay reuses the V2\n\
+         \x20                       ref or inputs, max_bytes, blocks, rows, slot_h, dispatch, mode,\n\
+         \x20                       replay, out, experiment, valid_rows. Forced replay uses the V2\n\
          \x20                       schedule without running the router).\n\
          \x20 --q3-direct-batch     Run standalone Qwen3 / Qwen3.8 Direct-SCAL batched generation.\n\
          \x20 --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.\n\
@@ -791,7 +791,9 @@ pub(super) fn print_tail() {
          \x20                       captures counts on one matching V2 prompt tile. Optional keys\n\
          \x20                       tile (zero based), pos, rows, experiment and mode=counts|full.\n\
          \x20                       Full saves routes. Add inputs=1 to save private activations for\n\
-         \x20                       replay (max_bytes defaults to 512 MiB). Off by default.\n\
+         \x20                       replay. Both capture and replay accept max_bytes, default 512\n\
+         \x20                       MiB. Choose a fresh destination. Paired V2 overlap is incompatible.\n\
+         \x20                       Capture is off by default.\n\
          \x20                       GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM\n\
          \x20                       on 256/512/1024-row cached tiles and routed activations where\n\
          \x20                       they fit in 1-8 row joined V2 steps, default 0,\n\

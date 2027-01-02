@@ -64,6 +64,29 @@ pub(super) struct ServedRouteCapture {
     saved_sched: BTreeMap<WideMoeCacheKey, CapturedV2SchedInfo>,
 }
 
+/// Check the chosen destination before opening the card. Every final write
+/// additionally uses create_new so a concurrent writer can never be overwritten.
+pub(super) fn check_destination(cfg: &ServedRouteCaptureSpec) -> Result<(), String> {
+    let dir = &cfg.out_dir;
+    let fail = |e| format!("served route capture directory {}: {e}", dir.display());
+    fs::create_dir_all(dir).map_err(fail)?;
+    let prefix = format!("served_r{}_b{:02}_p", cfg.rank, cfg.block_idx);
+    for entry in fs::read_dir(dir).map_err(fail)? {
+        let path = entry.map_err(fail)?.path();
+        let Some(name) = path.file_name() else { continue };
+        let name = name.to_string_lossy();
+        let Some(rest) = name.strip_prefix(prefix.as_str()) else { continue };
+        let Some((pos, tile)) = rest.split_once("_t") else { continue };
+        if cfg.pos.is_some_and(|p| pos.parse::<u64>() != Ok(p)) {
+            continue;
+        }
+        if tile.starts_with(&format!("{}_", cfg.tile_occurrence)) {
+            return Err(format!("served route capture destination already contains {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
 impl ServedRouteCapture {
     /// Initializes capture state only on the selected `rank`, failing closed before serving if
     /// the requested block is absent or not a V2 FP8-143 MoE block.
@@ -98,12 +121,6 @@ impl ServedRouteCapture {
             ));
         }
         let ckpt_index_digest = checkpoint_index_digest(model_dir)?;
-        fs::create_dir_all(&cfg.out_dir).map_err(|e| {
-            format!(
-                "create served route capture out dir {}: {e}",
-                cfg.out_dir.display()
-            )
-        })?;
         Ok(Some(Box::new(Self {
             cfg,
             ckpt_index_digest,
@@ -521,6 +538,25 @@ mod tests {
             captured: false,
             saved_sched: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn capture_destination_rejects_same_selector_without_replacing_its_output() {
+        let dir = std::env::temp_dir().join(format!("gaudium-served-route-test-{}", std::process::id()));
+        let cfg = parse_served_route_capture_spec(
+            &format!("rank=1,block=13,tile=2,pos=4096,out={}", dir.display()),
+        ).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let other = dir.join("served_r1_b13_p8192_t2_1024x1024_h32_static.census.jsonl");
+        fs::write(&other, b"old").unwrap();
+        check_destination(&cfg).unwrap();
+        let same = dir.join("served_r1_b13_p4096_t2_1024x1024_h32_static.census.jsonl");
+        fs::write(&same, b"keep").unwrap();
+        assert!(check_destination(&cfg).unwrap_err().contains("already contains"));
+        assert_eq!(fs::read(&same).unwrap(), b"keep");
+        fs::remove_file(same).unwrap();
+        fs::remove_file(other).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
