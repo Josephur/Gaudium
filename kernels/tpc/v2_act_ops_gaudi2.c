@@ -1152,7 +1152,8 @@ void main(
                                 // One activation times a weight per output. The other 63 products of each of these
                                 // dots are zeros (a square times +0), so the tree sum is the product itself, with
                                 // +0 for a zero of either sign: the same value as adding +0 once.
-                                // TODO(proof #1667): start + 1 < start + count, 0 <= ~tag < 64, 2 <= word 3 <= count.
+                                // The loader checks the pair and its mask. The bounds of start, ~tag and word 3
+                                // are proved for the table decision in safety/v2_moe_sram.rt (w2_group_read).
                                 const int gti = s_i32_ld_g(gen_addr(((int5){1, p, 0, 0, 0}), ovf_meta));
                                 const int gq = s_i32_ld_g(gen_addr(((int5){2, p, 0, 0, 0}), ovf_meta));
                                 end_ovf = p + s_i32_ld_g(gen_addr(((int5){3, p, 0, 0, 0}), ovf_meta));

@@ -38,7 +38,7 @@ fn single_activation(entry: &V2W2OvfEntry, tiles: u32) -> Option<u32> {
 /// entries behind the pair keep their order, and records nobody reads are zero. The sums of an output
 /// keep their order since only its first entry moves, and two outputs never share a sum. Whatever the
 /// decisions refuse stays as single entries, and [`check_w2_corrections`] judges those.
-// TODO(proof #1667): the sequence of (output, window, weights) per output equals that of `entries`.
+// TODO(proof #1217): the sequence of (output, window, weights) per output equals that of `entries`.
 // (the bounds of the pair, its length and its tag are proved in safety/v2_moe_sram.rt)
 pub(crate) fn append_w2_corrections(
     entries: &[V2W2OvfEntry], tiles: u32, records: u32, meta: &mut Vec<i32>, weights: &mut Vec<f32>,
@@ -90,11 +90,14 @@ pub(crate) fn append_w2_corrections(
 
 /// Refuses finished overflow tables of a block if `v2_comb_2row_gaudi2.c` would read a record outside them,
 /// an activation outside a row of `tiles` tiles, or write an output outside its group of 128.
+/// The loader appends groups in index order. Check their full reserved ranges, including
+/// unread padding, and recompute a pair's read length from its actual output mask.
 pub(crate) fn check_w2_corrections(idx: &[i32], meta: &[i32], weights: &[f32], tiles: u32) -> Result<(), String> {
     let records = u32::try_from(meta.len() / 4).map_err(|_| "too many W2 corrections")?;
     if meta.len() % 4 != 0 || meta.len().checked_mul(16) != Some(weights.len()) || idx.len() % 2 != 0 {
         return Err("W2 correction tables of different lengths".into());
     }
+    let mut next = 0;
     for (group, at) in idx.chunks_exact(2).enumerate().filter(|(_, at)| at[1] != 0) {
         let bad = |why: &str| format!("W2 corrections of group {group} (start {}, count {}): {why}", at[0], at[1]);
         let [Ok(start), Ok(count)] = [at[0], at[1]].map(u32::try_from) else { return Err(bad("negative range")) };
@@ -102,6 +105,29 @@ pub(crate) fn check_w2_corrections(idx: &[i32], meta: &[i32], weights: &[f32], t
         let head = words(start).ok_or_else(|| bad("outside the table"))?;
         let read = v2_w2_group_read(start, count, records, head[0] as u32, head[3] as u32)
             .ok_or_else(|| bad("a range or a pair the kernel cannot read"))?;
+        if start < next {
+            return Err(bad("overlap with an earlier group"));
+        }
+        next = start + count; // bounded by records in v2_w2_group_read
+        if head[0] < 0 {
+            if words(start + 1) != Some(&[head[0], head[1], head[2], 0][..]) {
+                return Err(bad("inconsistent pair header"));
+            }
+            let pair = &weights[64 * start as usize..64 * (start as usize + 2)];
+            let mut outputs = 0;
+            for &w in pair {
+                if w.to_bits() == 0 {
+                    continue;
+                }
+                if !w.is_normal() {
+                    return Err(bad("a paired weight is neither normal nor positive zero"));
+                }
+                outputs += 1;
+            }
+            if v2_w2_pair_read(start, count, records, outputs) != Some(read) {
+                return Err(bad("pair length disagrees with its weights"));
+            }
+        }
         for p in start..start + read {
             let w = words(p).ok_or_else(|| bad("outside the table"))?;
             // (the second record of a pair gives only its weights)

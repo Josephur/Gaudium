@@ -1250,6 +1250,24 @@ fn w2_correction_tables_the_kernel_cannot_read_are_refused() {
     for range in [[2, 18], [-1, 18], [1, -18], [1, 19], [19, 1], [0, i32::MAX], [i32::MAX, 1]] {
         check(&range, &meta, &w, 3).unwrap_err();
     }
+    // A second group cannot reuse a pair or a record of its unread padding.
+    for offset in [1, 4, 18] {
+        check(&[1, 18, offset, 1], &meta, &w, 3).unwrap_err();
+    }
+    for (at, value) in [(8, !2), (9, 1), (10, 0), (11, 1), (7, 3)] {
+        let mut broken = meta.clone();
+        broken[at] = value;
+        check(&idx, &broken, &w, 3).expect_err(&format!("paired word {at} = {value}"));
+    }
+    for value in [0.0, -0.0, f32::MIN_POSITIVE / 2.0, f32::INFINITY, f32::NAN] {
+        let mut broken = w.clone();
+        broken[64] = value;
+        check(&idx, &meta, &broken, 3).expect_err(&format!("paired weight {value:?}"));
+    }
+    // Only the two active records are part of this pair.
+    let mut padding = w.clone();
+    padding[3 * 64..].fill(f32::NAN);
+    check(&idx, &meta, &padding, 3).unwrap();
     check(&idx, &meta, &w[..64 * 18], 3).unwrap_err();
     check(&idx, &meta[..4 * 19 - 1], &w, 3).unwrap_err();
     check(&idx[..5], &meta, &w, 3).unwrap_err();
