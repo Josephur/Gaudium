@@ -526,8 +526,7 @@ const _: () = {
     assert!(g2cf_proto::mme_indirect::CAP_COMPACT_ROWS_128 == 1 << 14);
 };
 
-/// Opt in to routed V2 FP8-143 SRAM-B products on capable MME controllers.
-/// Static products remain the default. Routing slowed Nano prefill in #1606.
+/// Override automatic V2 FP8-143 SRAM-B routing. Nano keeps static products by default (#1606).
 pub const V2_COMPACT_MME_ENV: &str = "GAUDIUM_NEMO_V2_COMPACT_MME";
 
 /// Parses [`V2_COMPACT_MME_ENV`], failing closed on any value outside `{"0", "1"}`.
@@ -541,10 +540,69 @@ pub fn parse_v2_compact_mme_env(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
-/// Reads and validates [`V2_COMPACT_MME_ENV`] from the process environment.
-pub(crate) fn v2_compact_mme_from_env() -> Result<bool, String> {
+/// Absence permits automatic routing. An explicitly empty setting keeps its old static meaning.
+fn compact_request(raw: Option<&str>) -> Result<Option<bool>, String> {
+    raw.map(|value| parse_v2_compact_mme_env(Some(value))).transpose()
+}
+
+pub(crate) fn v2_compact_mme_from_env() -> Result<Option<bool>, String> {
     let raw = std::env::var_os(V2_COMPACT_MME_ENV);
-    parse_v2_compact_mme_env(raw.as_ref().map(|v| v.to_string_lossy()).as_deref())
+    compact_request(raw.as_ref().map(|v| v.to_string_lossy()).as_deref())
+}
+
+/// One set of controller flags per session for ordinary programs and one for the
+/// measured full reading tile. Each block still checks the layout and route space.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct V2Dispatch {
+    pub ordinary: [u32; 2],
+    pub full_read: [u32; 2],
+}
+
+impl V2Dispatch {
+    pub(crate) fn resolve(
+        request: Option<bool>, auto_read: bool, eligible: bool,
+        rows: u32, slot_rows: u32, caps: [u32; 2],
+    ) -> Self {
+        let ordinary = if request == Some(true) { caps } else { [0, 0] };
+        let automatic = crate::decisions::v2_moe_auto_wide_read(
+            request.is_none() && auto_read && eligible, rows, slot_rows, caps[0], caps[1],
+        );
+        Self { ordinary, full_read: if automatic { caps } else { ordinary } }
+    }
+
+    pub(crate) fn for_tile(self, reading: bool, rows: u32) -> [u32; 2] {
+        if reading && rows == super::MAX_WIDE_MOE_ROWS { self.full_read } else { self.ordinary }
+    }
+}
+
+#[test]
+fn automatic_dispatch_only_changes_the_full_reading_tile() {
+    let full = super::MAX_WIDE_MOE_ROWS;
+    let caps = [0x7fff, 0x7fff];
+    let off = [0, 0];
+    let select = |raw, eligible, flags| {
+        V2Dispatch::resolve(compact_request(raw).unwrap(), true, eligible, full, 64, flags)
+    };
+    // A caller-specified DAG order disables automatic routing even on a qualified layout.
+    assert_eq!(V2Dispatch::resolve(None, false, true, full, 64, caps).for_tile(true, full), off);
+    assert_eq!(V2Dispatch::resolve(Some(true), false, true, full, 64, caps).for_tile(true, full), caps);
+    let auto = select(None, true, caps);
+    assert_eq!(auto.for_tile(true, full), caps);
+    for n in [1, 4, 32, 256, 512, 1024, 2048, full - 1, full + 1] {
+        assert_eq!(auto.for_tile(true, n), off);
+        assert_eq!(auto.for_tile(false, n), off);
+    }
+    assert_eq!(auto.for_tile(false, full), off);
+    assert_eq!(select(None, false, caps).for_tile(true, full), off);
+    assert_eq!(select(None, true, [caps[0], 0x3fff]).for_tile(true, full), off);
+    assert_eq!(select(None, true, [0x27ff, caps[1]]).for_tile(true, full), off);
+    assert_eq!(V2Dispatch::resolve(None, true, true, full, 32, caps).for_tile(true, full), off);
+    for raw in ["0", "", "   "] {
+        assert_eq!(select(Some(raw), true, caps).for_tile(true, full), off);
+    }
+    assert_eq!(select(Some("1"), false, caps).for_tile(true, 1024), caps);
+    assert_eq!(select(Some("1"), true, caps).for_tile(false, full), caps);
+    assert!(compact_request(Some("auto")).is_err());
 }
 
 /// Observable stage-log label explaining why V2 FP8-143 `SRAM-B` selected routed

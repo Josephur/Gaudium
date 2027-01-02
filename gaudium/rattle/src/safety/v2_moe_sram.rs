@@ -8,6 +8,9 @@ pub fn secondary_fits(free: u64, pages: u64, total: u64, extent: u64, runs: u64)
 }
 
 extern "C" {
+    fn gr_v2_moe_auto_wide_read(
+        eligible: u64, rows: u64, slot_rows: u64, caps0: u64, caps1: u64,
+    ) -> u8;
     fn gr_v2_moe_pair_supports_compact(caps0: u64, caps1: u64, slot_rows: u64) -> u8;
     fn gr_v2_moe_secondary_fits(
         free: u64, pages: u64, total: u64, extent: u64, runs: u64,
@@ -160,4 +163,14 @@ pub fn staged_copy_bytes(chunk_words: u32, max_chunk_words: u32) -> Option<u32> 
     }
     .get()?;
     u32::try_from(v).ok()
+}
+
+/// Automatic V2 routing for the qualified wide reading geometry.
+#[inline]
+pub fn auto_wide_read(eligible: bool, rows: u32, slot_rows: u32, caps0: u32, caps1: u32) -> bool {
+    unsafe {
+        gr_v2_moe_auto_wide_read(
+            u64::from(eligible), u64::from(rows), u64::from(slot_rows), u64::from(caps0), u64::from(caps1),
+        ) == 1
+    }
 }

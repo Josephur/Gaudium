@@ -368,3 +368,35 @@ pub extern "C" fn gr_v2_moe_staged_chunk_waves(max_c_waves: u64, words_per_wave:
 pub extern "C" fn gr_v2_moe_staged_copy_bytes(chunk_words: u64, max_chunk_words: u64) -> Num {
     num(staged_copy_bytes(chunk_words, max_chunk_words))
 }
+
+/// Only the caller's eligible, full-width read may use the automatic path.
+/// Both authenticated controllers must support SRAM-B, pitches and 128 product rows.
+pub(crate) fn auto_wide_read(
+    eligible: u64, rows: u64, slot_rows: u64, caps0: u64, caps1: u64,
+) -> u8
+    ensures scope { result ≡ 1 → (eligible ≡ 1) × (rows ≡ 4096) × (slot_rows ≡ 64) }
+    ensures both_capable {
+        result ≡ 1 →
+        ((caps0 / 2048) % 2 ≡ 1) × ((caps0 / 4096) % 2 ≡ 1) × ((caps0 / 16384) % 2 ≡ 1) ×
+        ((caps1 / 2048) % 2 ≡ 1) × ((caps1 / 4096) % 2 ≡ 1) × ((caps1 / 16384) % 2 ≡ 1)
+    }
+    ensures enabled {
+        eligible ≡ 1 → rows ≡ 4096 → slot_rows ≡ 64 →
+        (caps0 / 2048) % 2 ≡ 1 → (caps0 / 4096) % 2 ≡ 1 → (caps0 / 16384) % 2 ≡ 1 →
+        (caps1 / 2048) % 2 ≡ 1 → (caps1 / 4096) % 2 ≡ 1 → (caps1 / 16384) % 2 ≡ 1 →
+        result ≡ 1
+    }
+    ensures flag { result ≤ 1 }
+{
+    if eligible != 1 || rows != 4096 || slot_rows != 64 {
+        return NO;
+    }
+    pair_supports_compact(caps0, caps1, slot_rows)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_moe_auto_wide_read(
+    eligible: u64, rows: u64, slot_rows: u64, caps0: u64, caps1: u64,
+) -> u8 {
+    auto_wide_read(eligible, rows, slot_rows, caps0, caps1)
+}

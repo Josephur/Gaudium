@@ -804,11 +804,13 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM\n\
          \x20                       on 256/512/1024-row cached tiles and routed activations where\n\
          \x20                       they fit in 1-8 row joined V2 steps, default 0,\n\
-         \x20                       GAUDIUM_NEMO_V2_COMPACT_MME=0|1 to route 16+-row V2 FP8-143 SRAM-B\n\
-         \x20                       expert slots with Compact MME trains that skip empty slots and clip\n\
-         \x20                       partial slot rows when both MME controllers support SRAM-B and pitches;\n\
-         \x20                       joined writing plans keep single-chunk blocks embedded static\n\
-         \x20                       (default 0 for static FP32 products, set 1 to test routing),\n\
+         \x20                       GAUDIUM_NEMO_V2_COMPACT_MME=0|1 overrides V2 FP8-143 SRAM-B routing.\n\
+         \x20                       Unset routes full 4,096-row prompt tiles on qualified four-card\n\
+         \x20                       Flash hybrid loads with one lane, built-in MTP and two resident\n\
+         \x20                       tile widths. Other programs stay static. Use 0 for all static\n\
+         \x20                       products or 1 to try routing all eligible programs from 16 rows.\n\
+         \x20                       Both controllers must support the layout and routing must fit.\n\
+         \x20                       Joined writing keeps single-chunk blocks embedded static,\n\
          \x20                       GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a\n\
          \x20                       transfer overlaps the work on the next tile or step (default 0: one),\n\
          \x20                       GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing\n\

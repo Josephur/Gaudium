@@ -196,7 +196,7 @@ impl DirectStageBackend {
                     .as_mut()
                     .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
                 let sram = live.sram_base;
-                let pair_caps = self.mme_pair_caps;
+                let pair_caps = self.v2_dispatch.ordinary;
                 prepare_stage_program(
                     live,
                     self.arena.rank,
