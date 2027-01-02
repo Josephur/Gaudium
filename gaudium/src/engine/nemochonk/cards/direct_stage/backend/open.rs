@@ -100,6 +100,14 @@ impl DirectStageBackend {
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let served_route_capture_spec =
             crate::engine::nemochonk::experts::route_census::served_route_capture_from_env()?;
+        if let Some(sel) = &served_route_capture_spec {
+            if sel.rank >= arena.world_size {
+                return Err(format!("served route capture rank {} exceeds {} stages", sel.rank, arena.world_size));
+            }
+            if sel.rank == arena.rank && !arena.blocks.iter().any(|b| b.block_idx == sel.block_idx) {
+                return Err(format!("served route capture block {} is not on rank {}", sel.block_idx, sel.rank));
+            }
+        }
         let stage_order = StageOrder::resolve(stage_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), bf16_join, &formats, mixed_join)?;
         check_v2_overlap(want_v2_moe)?;
         let mut prefill_options = PrefillOptions::for_load(arena.world_size, arena.lanes, arena.border_rows, &formats)?;

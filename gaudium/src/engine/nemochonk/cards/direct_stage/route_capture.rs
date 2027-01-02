@@ -25,6 +25,7 @@ use g2cf_exec::runtime::dag::ResidentBuffer;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Per-call prefill segment coordinates handed from `exec_cached_prefill_segment_inner` to the
@@ -45,12 +46,12 @@ pub(super) struct CapturedV2SchedInfo {
 }
 
 impl CapturedV2SchedInfo {
-    pub(super) fn from_schedule(sched: &WideMoeSchedule) -> Option<Self> {
+    pub(super) fn from_schedule(sched: &WideMoeSchedule) -> Option<Box<Self>> {
         let (vp, sc, _) = sched.v2?;
         let compact = sched.v2_compact_route_info().map(|(src, _, total, cw, c1, c2)| {
             (src, RouteCompactLayout { c_waves: cw, w1_cols: c1, w2_cols: c2 }, total)
         });
-        Some(Self { vp, sc, scratch: sched.scratch, compact })
+        Some(Box::new(Self { vp, sc, scratch: sched.scratch, compact }))
     }
 }
 
@@ -113,10 +114,15 @@ impl ServedRouteCapture {
     }
 
     /// Records the compiled V2 schedule metadata for `key` (fails closed on paired overlap).
+    pub(super) fn needs_schedule(&self, block: usize, class: ExpertClass, rows: u32) -> bool {
+        !self.captured && block == self.cfg.block_idx && class == ExpertClass::Reading
+            && self.cfg.rows.is_none_or(|n| n == rows)
+    }
+
     pub(super) fn note_compiled_sched(
         &mut self,
         key: WideMoeCacheKey,
-        info: Option<CapturedV2SchedInfo>,
+        info: Option<Box<CapturedV2SchedInfo>>,
     ) -> Result<(), String> {
         let Some(info) = info else {
             return Ok(());
@@ -128,7 +134,7 @@ impl ServedRouteCapture {
             ));
         }
         if key.block_idx == self.cfg.block_idx {
-            self.saved_sched.insert(key, info);
+            self.saved_sched.insert(key, *info);
         }
         Ok(())
     }
@@ -464,6 +470,7 @@ fn write_text_file_new(path: &Path, text: &str) -> Result<(), String> {
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(path)
         .map_err(|e| format!("create {} (refusing overwrite): {e}", path.display()))?;
     f.write_all(text.as_bytes())

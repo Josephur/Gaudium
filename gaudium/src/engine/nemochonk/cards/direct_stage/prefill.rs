@@ -547,6 +547,9 @@ impl DirectStageBackend {
                                     )?;
                                     self.wide_moe_v2_kinds
                                         .retain(|k, _| self.wide_moe_cache.contains(k));
+                                    if let Some(cap) = self.served_route_capture.as_mut() {
+                                        cap.retain_keys(|k| self.wide_moe_cache.contains(k));
+                                    }
                                 }
                                 ok_all = false;
                                 budget_stopped = true;
@@ -857,8 +860,9 @@ impl DirectStageBackend {
         let stage_order = self.stage_order;
         let mut routes = self.routes.as_mut();
         let mut v2_kind = None;
-        let want_capture_sched = self.served_route_capture.is_some();
-        let mut captured_sched: Option<route_capture::CapturedV2SchedInfo> = None;
+        let want_capture_sched = self.served_route_capture.as_ref()
+            .is_some_and(|cap| cap.needs_schedule(block_idx, expert_class, sub_rows));
+        let mut captured_sched: Option<Box<route_capture::CapturedV2SchedInfo>> = None;
         let mut build = || admit_secondary_wide_moe_with_reserve(
             optional_secondary,
             &mut live.session,
@@ -1077,10 +1081,11 @@ impl DirectStageBackend {
             ExpertClass::Writing => crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
         };
         let pair_caps = self.mme_pair_caps;
-        let want_capture_sched = self.served_route_capture.is_some();
+        let want_capture_sched = self.served_route_capture.as_ref()
+            .is_some_and(|cap| cap.needs_schedule(block_idx, expert_class, sub_rows));
         let compile_dags = |session: &mut DagSession,
                             routes: Option<&mut Routes>|
-         -> Result<(Vec<PreparedDag>, Option<V2MoeProgramKind>, Option<route_capture::CapturedV2SchedInfo>), String> {
+         -> Result<(Vec<PreparedDag>, Option<V2MoeProgramKind>, Option<Box<route_capture::CapturedV2SchedInfo>>), String> {
             let sched = open_wide_moe_schedule_with_caps(
                 expert_class,
                 &m_cfg,
@@ -1293,7 +1298,7 @@ impl DirectStageBackend {
                         (Some(v2_plan), Some(v2_sp), Some(info)) => cap.capture_after_run(
                             live, self.routes.as_ref(), &self.spec, self.arena.rank, block_idx,
                             m_cfg.dim, m_cfg.num_streams,
-                            tile_ctx, sub_rows, v2_plan, v2_sp, info, r_block_in, r_post_mixer, r_out,
+                            tile_ctx, sub_rows, v2_plan, v2_sp, *info, r_block_in, r_post_mixer, r_out,
                         ),
                         _ => Err(format!("served route capture missing V2 plan or schedule info on uncached block {block_idx}")),
                     };
@@ -1714,7 +1719,9 @@ impl DirectStageBackend {
                     wm.work_base,
                     between,
                 );
-                self.active_served_tile = None;
+                if self.served_route_capture.is_some() {
+                    self.active_served_tile = None;
+                }
                 wm_res?;
                 self.step_profile.moe_us += (self.step_profile.run_us - run_before).max(0.0);
                 step_idx += 1;

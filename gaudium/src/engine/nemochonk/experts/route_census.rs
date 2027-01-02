@@ -16,6 +16,7 @@ use crate::sha256::Sha256;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -618,7 +619,7 @@ pub fn parse_served_route_capture_spec(spec: &str) -> Result<ServedRouteCaptureS
         block_idx.ok_or_else(|| format!("{SERVED_ROUTE_CAPTURE_ENV} requires block=<idx>"))?;
     let out_dir =
         out_dir.ok_or_else(|| format!("{SERVED_ROUTE_CAPTURE_ENV} requires out=<dir>"))?;
-    let mode = mode.unwrap_or(RouteCaptureMode::Full);
+    let mode = mode.unwrap_or(RouteCaptureMode::Counts);
     let save_inputs = match (mode, save_inputs) {
         (RouteCaptureMode::Counts, Some(true)) => {
             return Err(format!(
@@ -627,7 +628,7 @@ pub fn parse_served_route_capture_spec(spec: &str) -> Result<ServedRouteCaptureS
         }
         (RouteCaptureMode::Counts, None) => false,
         (RouteCaptureMode::Full, Some(b)) => b,
-        (RouteCaptureMode::Full, None) => true,
+        (RouteCaptureMode::Full, None) => false,
         (RouteCaptureMode::Counts, Some(false)) => false,
     };
     Ok(ServedRouteCaptureSpec {
@@ -933,6 +934,7 @@ pub fn write_served_act_bundle_new(path: &Path, bytes: &[u8]) -> Result<(), Stri
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(path)
         .map_err(|e| {
             format!(
@@ -2042,6 +2044,7 @@ pub fn write_dump_file_new(path: &Path, snap: &V2RouteSnapshot) -> Result<(), St
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(path)
         .map_err(|e| format!("create route dump {} (refusing overwrite): {e}", path.display()))?;
     f.write_all(json.as_bytes())
@@ -2691,10 +2694,11 @@ mod tests {
         assert!(!counts.save_inputs);
         assert_eq!(counts.tile_occurrence, 0);
 
-        let full_default = parse_served_route_capture_spec("rank=0,block=11,out=/tmp/rc")
-            .expect("full default inputs=1");
-        assert_eq!(full_default.mode, RouteCaptureMode::Full);
-        assert!(full_default.save_inputs);
+        let default = parse_served_route_capture_spec("rank=0,block=11,out=/tmp/rc").unwrap();
+        assert_eq!(default.mode, RouteCaptureMode::Counts);
+        assert!(!default.save_inputs);
+        let maps = parse_served_route_capture_spec("rank=0,block=11,mode=full,out=/tmp/rc").unwrap();
+        assert!(!maps.save_inputs);
 
         assert!(parse_served_route_capture_spec("").is_err());
         assert!(parse_served_route_capture_spec("block=13,out=/tmp/rc").unwrap_err().contains("rank="));

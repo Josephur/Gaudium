@@ -1976,7 +1976,7 @@ Generate options:
                         expanded FP8 expert blocks and reloads using <model> for Nano.
                         v2-route-census:<spec> captures, validates and optionally
                         replays drained V2 routing tables (one card; keys: flash,
-                        ref, blocks, rows, slot_h, dispatch, mode, replay, out,
+                        ref or inputs, blocks, rows, slot_h, dispatch, mode, replay, out,
                         experiment, valid_rows; forced replay reuses the V2
                         schedule without running the router).
   --q3-direct-batch     Run standalone Qwen3 / Qwen3.8 Direct-SCAL batched generation.
@@ -2202,6 +2202,11 @@ Generate options:
                         The parent builds a missing scan in <model>-gaudium-pc/nemo-v2.
                         Workers require a valid scan. Refused with GAUDIUM_NEMO_MOE_V2=0,
                         another GAUDIUM_NEMO_STAGE_BALANCE than blocks, or lbf16 weights,
+                        GAUDIUM_NEMO_SERVED_ROUTE_CAPTURE=rank=R,block=B,out=DIR
+                        captures counts on one matching V2 prompt tile. Optional keys
+                        tile (zero based), pos, rows, experiment and mode=counts|full.
+                        Full saves routes. Add inputs=1 to save private activations for
+                        replay (max_bytes defaults to 512 MiB). Off by default.
                         GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM
                         on 256/512/1024-row cached tiles and routed activations where
                         they fit in 1-8 row joined V2 steps, default 0,
