@@ -100,6 +100,22 @@ class Parsing(unittest.TestCase):
                 self.refused(log((stage, seqs, tile)), "submission")
 
 
+    def test_a_marked_tile_cannot_hold_more_program_time_than_sequence_time(self):
+        stage, seqs, tile = records(marked=True)
+        seqs[0]["kinds"]["recurrent"]["wall_us"] += 50000.0
+        self.refused(log((stage, seqs, tile)), "submission")
+
+    def test_an_empty_wall_or_a_missing_field_is_refused(self):
+        for wall in (0.0, -1.0, float("nan")):
+            self.refused(log(records(wall_us=wall)), "a wall time of")
+        stage, seqs, tile = records()
+        del tile["setup_us"]
+        self.refused(log((stage, seqs, tile)), "setup_us")
+        stage, seqs, tile = records()
+        del seqs[0]["before_experts"]
+        self.refused(log((stage, seqs, tile)), "before_experts")
+
+
 class Pricing(unittest.TestCase):
     def rows(self, walls, queues=()):
         return mc.price(mc.tiles(log(*walls)), mc.tiles(log(*queues)))
@@ -110,9 +126,13 @@ class Pricing(unittest.TestCase):
         self.assertEqual(row["repeats"], 3)
         self.assertEqual(row["bounds_us"]["scan"], (20000.0, 100000.0))
         self.assertEqual(row["bounds_us"]["gather"], (40000.0, 120000.0))
-        stage, order = mc.ranking([row])[(0, 126976, 4096, 131072)]
-        self.assertEqual((stage, [p for p, _ in order]), (2, ["gather", "scan", "select", "recurrent"]))
-        self.assertIn("exposed on the slowest stage (2)", mc.report([row])[-1])
+        stages, stage, order, unknown = mc.ranking([row])[(0, 126976, 4096, 4096, 131072)]
+        self.assertEqual((stages, stage, [p for p, _ in order], unknown), ([2], 2, ["gather", "scan", "select", "recurrent"], []))
+        text = mc.report([row])
+        self.assertIn("(valid 4096)", text[0])
+        self.assertIn("n=3, marked n=1", text[0])
+        self.assertIn("exposed on the slowest stage (2 of [2] seen)", text[-1])
+        self.assertNotIn("unknown", text[-1])
 
     def test_repeated_marked_runs_widen_the_bounds(self):
         other = records(marked=True)
@@ -136,6 +156,24 @@ class Pricing(unittest.TestCase):
         dark = {**KINDS, "unlabelled": (1, 10.0)}
         row, = self.rows([records(kinds=dark)], [records(marked=True, kinds=dark)])
         self.assertEqual(row["bounds_us"]["scan"], "a program has no role")
+
+    def test_a_role_or_count_left_out_of_one_sequence_is_unknown(self):
+        bad = records(marked=True)
+        del bad[1][1]["kinds"]["scan+select"]["roles"]["scan"]
+        row, = self.rows([records()], [bad])
+        self.assertIn("no scan time", row["bounds_us"]["scan"])
+        self.assertIsInstance(row["bounds_us"]["select"], tuple)
+        self.assertTrue(mc.report([row])[-1].endswith("; unknown: scan"))
+        for field, text in (("roles", "no select time"), ("refused", "without trace counts"), ("traced", "without trace counts")):
+            bad = records(marked=True)
+            del bad[1][0]["kinds"]["scan+select"][field]
+            row, = self.rows([records()], [bad])
+            self.assertIn(text, row["bounds_us"]["select"])
+
+    def test_a_control_without_program_time_gives_no_bound(self):
+        none = {**KINDS, "recurrent": (4, 0.0)}
+        row, = self.rows([records(kinds=none)], [records(marked=True, kinds=none)])
+        self.assertIn("no wall time", row["bounds_us"]["recurrent"])
 
     def test_marks_that_change_the_time_or_programs_leave_no_bound(self):
         row, = self.rows([records()], [records(marked=True, scale=1.06)])
@@ -167,6 +205,46 @@ class Pricing(unittest.TestCase):
             self.assertIn("no mixer records of these tiles", err.getvalue())
             with open(out, encoding="utf-8") as f:
                 self.assertEqual(json.load(f)[0]["bounds_us"]["scan"], [20000.0, 100000.0])
+
+    def run_main(self, walls, queues, *args):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for i, tiles in enumerate([*walls, *queues]):
+                paths.append(os.path.join(d, f"{i}.log"))
+                with open(paths[-1], "w", encoding="utf-8") as f:
+                    f.write("\n".join(log(*tiles)) + "\n")
+            argv = ["--walls", *paths[:len(walls)], *(["--queues", *paths[len(walls):]] if queues else []), *args]
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                return mc.main(argv), err.getvalue()
+
+    def test_stages_demands_every_stage_equally_often_in_every_log(self):
+        def run(stages, marked=False):
+            return [records(stage=s, marked=marked) for s in stages]
+
+        whole, marked, args = run(range(4)), run(range(4), True), ("--stages", "4", "--at", "126976")
+        self.assertEqual(self.run_main([whole, whole], [marked], *args), (0, ""))
+        for walls, queues, text in (
+            ([run([0, 1, 2])], [marked], "tile 126976"),
+            ([run([0, 1, 2, 3, 3])], [marked], "equally often"),
+            ([run([0, 1, 2, 4])], [marked], "equally often"),
+            # Two logs that only add up to whole runs.
+            ([run([0, 1, 2]), run([0, 1, 2, 3, 3])], [marked], "equally often"),
+            ([whole], [run([0, 1, 2], True)], "marked tile 126976"),
+            ([whole], [run([0, 1, 2], True) + run([3])], "equally often"),
+            ([whole], [whole], "no marked tile starts at [126976]"),
+        ):
+            code, err = self.run_main(walls, queues, *args)
+            self.assertEqual(code, 1)
+            self.assertIn(text, err)
+        # Without the option a part of the stages is allowed, and the report names them.
+        self.assertEqual(self.run_main([run([0, 1, 2])], [], "--at", "126976")[0], 0)
+
+    def test_wrong_options_are_refused(self):
+        for args, text in ((("--at", "32K"), "--at 32K"), (("--at", "0,"), "--at 0,"), (("--at", ""), "--at"), (("--stages", "0"), "--stages 0")):
+            code, err = self.run_main([[records()]], [], *args)
+            self.assertEqual(code, 1)
+            self.assertIn(f"refused: {text}", err)
 
 
 if __name__ == "__main__":

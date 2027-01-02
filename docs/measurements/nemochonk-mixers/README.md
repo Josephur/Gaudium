@@ -45,8 +45,12 @@ ordinary run within its own spread. Then:
 
 ```bash
 python3 tools/bench/mixer_costs.py --walls control-1.log control-2.log --queues marked.log \
-    --at 0,28672,32768,126976 --json mixers.json
+    --stages 4 --at 0,28672,32768,126976 --json mixers.json
 ```
+
+Give `--stages` the number of cards. Without it the tool accepts a log that lacks a stage, and the slowest
+stage is only the slowest of those it names. Keep one request in each log. `queues=0` marks the first tile of
+every request and lane, the warm-up too, and the tool counts equal tiles of one log as repeats.
 
 Leave `GAUDIUM_NEMO_PROFILE` off for the comparison with the ordinary run. It adds lines of its own.
 
@@ -55,12 +59,14 @@ Leave `GAUDIUM_NEMO_PROFILE` off for the comparison with the ordinary run. It ad
 - A control tile whose programs, experts, setup and steps inside miss its wall time by more than 5 %, one
   with more than 5 % of host work around its programs, and a log with missing or cut records.
 - Control runs that hold different programs.
+- With `--stages N`, a log in which a tile did not run equally often on each of the stages 0 to N-1, and with
+  `--at` a position without a marked tile.
 
 A part is **unknown, not zero**, if
 
 - one of its programs ran without a trace because the command area had no room, or could only be traced by
   whole lists, where a window starts before the work does;
-- a dispatch could not be traced back to named steps;
+- a dispatch could not be traced back to named steps, or the trace holds no time for the part;
 - the marked programs took 5 % more or less time than those of the control;
 - a program is `unlabelled`, as all programs of lossless compressed (LBF16) loads are.
 
