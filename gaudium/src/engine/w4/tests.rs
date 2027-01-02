@@ -1,7 +1,7 @@
 //! Tests of the 4-bit formats and of their packers.
 
 use super::live::v2_row_base_exp;
-use super::v2_fp8::V2_W2_GROUP_MIN_ROWS;
+use crate::decisions::V2_W2_PAIR_MIN_ROWS;
 use super::*;
 use crate::gguf::{dequant::decode_blocks, types::GgmlType};
 
@@ -1149,7 +1149,12 @@ fn grouped_w2_corrections_keep_every_bit_and_the_planned_records() {
             entries.truncate(next() % 40);
         }
         let (mut meta, mut w, mut raw_meta, mut raw_w) = (vec![], vec![], vec![], vec![]);
-        let rows = append_w2_corrections(&entries, &mut meta, &mut w);
+        let rows = append_w2_corrections(&entries, windows as u32 / 4, entries.len() as u32, &mut meta, &mut w);
+        let idx = [0, entries.len() as i32];
+        check_w2_corrections(&idx, &meta, &w, windows as u32 / 4).unwrap();
+        // One tile less, and some entry reads outside the row.
+        let far = entries.iter().any(|e| e.ti == 1);
+        assert_eq!(check_w2_corrections(&idx, &meta, &w, 1).is_err(), far);
         for e in &entries {
             raw_meta.extend_from_slice(&[e.local_n, e.ti, e.q, 0]);
             raw_w.extend_from_slice(&e.w64);
@@ -1188,12 +1193,12 @@ fn grouped_w2_corrections_keep_every_bit_and_the_planned_records() {
 fn w2_corrections_are_grouped_only_where_every_rule_holds() {
     let rows = |entries: &[V2W2OvfEntry]| {
         let (mut meta, mut w) = (vec![], vec![]);
-        let n = append_w2_corrections(entries, &mut meta, &mut w);
+        let n = append_w2_corrections(entries, 3, entries.len() as u32, &mut meta, &mut w);
         assert_eq!(meta.len(), 4 * entries.len());
         (n, meta)
     };
     let plain = |n: i32| (0..n).map(|i| correction(i, 9, &[(3, -0.5)])).collect::<Vec<_>>();
-    assert_eq!(rows(&plain(V2_W2_GROUP_MIN_ROWS as i32 - 1)).0, 0);
+    assert_eq!(rows(&plain(V2_W2_PAIR_MIN_ROWS as i32 - 1)).0, 0);
     let (n, meta) = rows(&plain(16));
     assert_eq!((n, &meta[..8]), (16, &[!3, 2, 1, 2, !3, 2, 1, 0][..]));
 
@@ -1223,4 +1228,49 @@ fn w2_corrections_are_grouped_only_where_every_rule_holds() {
     // Nano: 128 outputs of one window with several weights each, at most 13 of them with one.
     let nano: Vec<_> = (0..128).map(|n| if n < 13 { correction(n, 9, &[(3, 1.0)]) } else { correction(n, 9, &[(3, 1.0), (5, 2.0)]) }).collect();
     assert_eq!(rows(&nano).0, 0);
+}
+
+#[test]
+fn w2_correction_tables_the_kernel_cannot_read_are_refused() {
+    let entries: Vec<_> = (0..20).map(|n| correction(n, 9, &[(3, -0.5)])).collect();
+    let pack = |records: u32| {
+        let (mut meta, mut w) = (vec![7, 1, 2, 0], vec![0.5; 64]);
+        let rows = append_w2_corrections(&entries[..18], 3, records, &mut meta, &mut w);
+        (rows, meta, w)
+    };
+    // A table planned too short for the group keeps the single entries.
+    assert_eq!(pack(18).0, 0);
+    let (rows, meta, w) = pack(19);
+    assert_eq!((rows, meta.len()), (18, 4 * 19));
+    let idx = [0, 1, 0, 0, 1, 18];
+    let check = |idx: &[i32], meta: &[i32], w: &[f32], tiles| check_w2_corrections(idx, meta, w, tiles);
+    check(&idx, &meta, &w, 3).unwrap();
+    check(&[], &meta, &w, 3).unwrap();
+    check(&idx, &meta, &w, 2).unwrap_err();
+    for range in [[2, 18], [-1, 18], [1, -18], [1, 19], [19, 1], [0, i32::MAX], [i32::MAX, 1]] {
+        check(&range, &meta, &w, 3).unwrap_err();
+    }
+    check(&idx, &meta, &w[..64 * 18], 3).unwrap_err();
+    check(&idx, &meta[..4 * 19 - 1], &w, 3).unwrap_err();
+    check(&idx[..5], &meta, &w, 3).unwrap_err();
+    // Words of the pair at record 1: tag, tile, quarter, length, and the tile of its second record.
+    for (word, value) in [(0, -65), (0, 128), (0, i32::MIN), (1, 3), (1, -1), (2, 4), (2, -1), (3, 1), (3, 19), (3, -2), (5, 3)] {
+        let mut broken = meta.clone();
+        broken[4 + word] = value;
+        check(&idx, &broken, &w, 3).expect_err(&format!("word {word} = {value}"));
+    }
+    // A single entry, and one behind a pair.
+    for (at, value) in [(0, 128), (0, -1), (1, 3), (2, 4)] {
+        let mut broken = meta.clone();
+        broken[at] = value;
+        check(&idx, &broken, &w, 3).expect_err(&format!("word {at} = {value}"));
+    }
+    let mut behind = entries.clone();
+    behind.push(correction(127, 11, &[(63, 1.0), (0, 1.0)]));
+    let (mut meta, mut w) = (vec![], vec![]);
+    assert_eq!(append_w2_corrections(&behind, 3, 21, &mut meta, &mut w), 20);
+    assert_eq!(meta[8..12], [127, 2, 3, 0]);
+    check(&[0, 21], &meta, &w, 3).unwrap();
+    meta[8] = 128;
+    check(&[0, 21], &meta, &w, 3).unwrap_err();
 }

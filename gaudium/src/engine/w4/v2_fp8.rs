@@ -1,5 +1,8 @@
 //! Converts 4-bit experts to the compacted FP8 form of the second expert path.
 
+use crate::decisions::{
+    v2_w2_activation, v2_w2_group_read, v2_w2_pair_read, v2_w2_pair_tag, V2_W2_GROUP_OUTPUTS, V2_W2_PAIR_MIN_ROWS,
+};
 use super::live::{v2_w2_chunks_shift, V2_MAX_RELU2_DIM};
 use super::{extract_mxfp4_nibble, mxfp4_value_f32, NibbleOrder};
 use super::live::{build_interleaved_blk_masks, interleaved_blk_has_nz, v2_row_base_exp, INTERLEAVED_FULL_NZ_MASK};
@@ -14,49 +17,42 @@ pub struct V2W2OvfEntry {
     pub w64: [f32; 64],
 }
 
-/// Fewer outputs than this keep their own entries. A grouped pair costs about as much as one entry.
-pub(crate) const V2_W2_GROUP_MIN_ROWS: usize = 16;
-
-/// The one activation an entry reads, as `64 * window + lane`, if its dot is exactly that product:
+/// The one activation of a row of `tiles` tiles an entry reads, if its dot is exactly that product:
 /// one normal weight, and `+0.0` in the other 63 lanes.
-fn single_activation(entry: &V2W2OvfEntry) -> Option<usize> {
+fn single_activation(entry: &V2W2OvfEntry, tiles: u32) -> Option<u32> {
     let mut lanes = entry.w64.iter().enumerate().filter(|(_, w)| w.to_bits() != 0);
     let (lane, weight) = lanes.next()?;
-    if lanes.next().is_some()
-        || !weight.is_normal()
-        || !(0..128).contains(&entry.local_n)
-        || !(0..4).contains(&entry.q)
-    {
+    if lanes.next().is_some() || !weight.is_normal() {
         return None;
     }
-    let window = usize::try_from(entry.ti).ok()?.checked_mul(4)? + entry.q as usize;
-    window.checked_mul(64)?.checked_add(lane)
+    v2_w2_activation(u32::try_from(entry.ti).ok()?, u32::try_from(entry.q).ok()?, lane as u32, tiles)
 }
 
 /// Appends the overflow entries of one expert and one group of 128 outputs in the form
-/// `v2_comb_2row_gaudi2.c` reads, always `entries.len()` records, and returns how many outputs a
-/// grouped pair covers (0 without one).
+/// `v2_comb_2row_gaudi2.c` reads, always `entries.len()` of the `records` of the table, and returns how
+/// many outputs a grouped pair covers (0 without one). `tiles` is the width of an activation row.
 ///
-/// Where at least [`V2_W2_GROUP_MIN_ROWS`] outputs read nothing but the same activation in their first
+/// Where at least [`V2_W2_PAIR_MIN_ROWS`] outputs read nothing but the same activation in their first
 /// entry, these entries become one pair of records in front, `{!lane, ti, q, n}` and `{!lane, ti, q, 0}`,
 /// whose weights are those of outputs 0..64 and 64..128 (0 for an output without one). The `n - 2`
 /// entries behind the pair keep their order, and records nobody reads are zero. The sums of an output
-/// keep their order since only its first entry moves, and two outputs never share a sum.
-// TODO(proof #1667): writes exactly entries.len() records, with 2 <= n <= entries.len() and
-// 0 <= lane < 64, and the sequence of (output, window, weights) per output equals that of `entries`.
+/// keep their order since only its first entry moves, and two outputs never share a sum. Whatever the
+/// decisions refuse stays as single entries, and [`check_w2_corrections`] judges those.
+// TODO(proof #1667): the sequence of (output, window, weights) per output equals that of `entries`.
+// (the bounds of the pair, its length and its tag are proved in safety/v2_moe_sram.rt)
 pub(crate) fn append_w2_corrections(
-    entries: &[V2W2OvfEntry], meta: &mut Vec<i32>, weights: &mut Vec<f32>,
+    entries: &[V2W2OvfEntry], tiles: u32, records: u32, meta: &mut Vec<i32>, weights: &mut Vec<f32>,
 ) -> usize {
-    let mut seen = [false; 128];
-    let mut coords: Vec<(usize, usize)> = Vec::new();
+    let mut seen = [false; V2_W2_GROUP_OUTPUTS as usize];
+    let mut coords: Vec<(u32, u32)> = Vec::new();
     let mut first = vec![None; entries.len()];
-    if entries.len() >= V2_W2_GROUP_MIN_ROWS {
+    if entries.len() >= V2_W2_PAIR_MIN_ROWS as usize {
         for (entry, slot) in entries.iter().zip(&mut first) {
             let Some(met) = usize::try_from(entry.local_n).ok().and_then(|n| seen.get_mut(n)) else { continue };
             if std::mem::replace(met, true) {
                 continue;
             }
-            *slot = single_activation(entry);
+            *slot = single_activation(entry, tiles);
             if let Some(at) = *slot {
                 match coords.iter_mut().find(|c| c.0 == at) {
                     Some(c) => c.1 += 1,
@@ -65,28 +61,59 @@ pub(crate) fn append_w2_corrections(
             }
         }
     }
-    let best = coords.into_iter().max_by_key(|&(at, rows)| (rows, std::cmp::Reverse(at)));
-    let Some((at, rows)) = best.filter(|c| c.1 >= V2_W2_GROUP_MIN_ROWS) else {
-        for e in entries {
-            meta.extend_from_slice(&[e.local_n, e.ti, e.q, 0]);
-            weights.extend_from_slice(&e.w64);
-        }
-        return 0;
-    };
-    let mut pair = [0.0f32; 128];
-    for (e, _) in entries.iter().zip(&first).filter(|(_, f)| **f == Some(at)) {
-        pair[e.local_n as usize] = e.w64[at % 64];
-    }
-    let [tag, ti, q] = [!((at % 64) as i32), (at / 256) as i32, (at / 64 % 4) as i32];
-    meta.extend_from_slice(&[tag, ti, q, (2 + entries.len() - rows) as i32, tag, ti, q, 0]);
-    weights.extend_from_slice(&pair);
-    for (e, _) in entries.iter().zip(&first).filter(|(_, f)| **f != Some(at)) {
+    let pair = coords.into_iter().max_by_key(|&(at, rows)| (rows, std::cmp::Reverse(at))).and_then(|(at, rows)| {
+        let (start, count) = (u32::try_from(meta.len() / 4).ok()?, u32::try_from(entries.len()).ok()?);
+        let read = v2_w2_pair_read(start, count, records, rows)?;
+        Some((at, rows, v2_w2_pair_tag(at % 64)? as i32, read as i32))
+    });
+    let single = |e: &V2W2OvfEntry, meta: &mut Vec<i32>, weights: &mut Vec<f32>| {
         meta.extend_from_slice(&[e.local_n, e.ti, e.q, 0]);
         weights.extend_from_slice(&e.w64);
+    };
+    let Some((at, rows, tag, read)) = pair else {
+        entries.iter().for_each(|e| single(e, meta, weights));
+        return 0;
+    };
+    let mut both = [0.0f32; V2_W2_GROUP_OUTPUTS as usize];
+    for (e, _) in entries.iter().zip(&first).filter(|(_, f)| **f == Some(at)) {
+        both[e.local_n as usize] = e.w64[(at % 64) as usize];
     }
-    meta.resize(meta.len() + 4 * (rows - 2), 0);
-    weights.resize(weights.len() + 64 * (rows - 2), 0.0);
-    rows
+    let (ti, q) = ((at / 256) as i32, (at / 64 % 4) as i32);
+    meta.extend_from_slice(&[tag, ti, q, read, tag, ti, q, 0]);
+    weights.extend_from_slice(&both);
+    entries.iter().zip(&first).filter(|(_, f)| **f != Some(at)).for_each(|(e, _)| single(e, meta, weights));
+    let padding = rows as usize - 2;
+    meta.resize(meta.len() + 4 * padding, 0);
+    weights.resize(weights.len() + 64 * padding, 0.0);
+    rows as usize
+}
+
+/// Refuses finished overflow tables of a block if `v2_comb_2row_gaudi2.c` would read a record outside them,
+/// an activation outside a row of `tiles` tiles, or write an output outside its group of 128.
+pub(crate) fn check_w2_corrections(idx: &[i32], meta: &[i32], weights: &[f32], tiles: u32) -> Result<(), String> {
+    let records = u32::try_from(meta.len() / 4).map_err(|_| "too many W2 corrections")?;
+    if meta.len() % 4 != 0 || meta.len().checked_mul(16) != Some(weights.len()) || idx.len() % 2 != 0 {
+        return Err("W2 correction tables of different lengths".into());
+    }
+    for (group, at) in idx.chunks_exact(2).enumerate().filter(|(_, at)| at[1] != 0) {
+        let bad = |why: &str| format!("W2 corrections of group {group} (start {}, count {}): {why}", at[0], at[1]);
+        let [Ok(start), Ok(count)] = [at[0], at[1]].map(u32::try_from) else { return Err(bad("negative range")) };
+        let words = |p: u32| meta.get(4 * p as usize..).and_then(|m| m.get(..4));
+        let head = words(start).ok_or_else(|| bad("outside the table"))?;
+        let read = v2_w2_group_read(start, count, records, head[0] as u32, head[3] as u32)
+            .ok_or_else(|| bad("a range or a pair the kernel cannot read"))?;
+        for p in start..start + read {
+            let w = words(p).ok_or_else(|| bad("outside the table"))?;
+            // (the second record of a pair gives only its weights)
+            let lane = if head[0] < 0 && p < start + 2 { !head[0] } else { 0 };
+            let output = if head[0] < 0 && p < start + 2 { 0 } else { w[0] };
+            let [Ok(ti), Ok(q), Ok(lane)] = [w[1], w[2], lane].map(u32::try_from) else { return Err(bad("a negative position")) };
+            if v2_w2_activation(ti, q, lane, tiles).is_none() || !(0..V2_W2_GROUP_OUTPUTS as i32).contains(&output) {
+                return Err(bad(&format!("record {p} {w:?} is outside {tiles} tiles or the group")));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// V2 Pass 4b FP8-143 4-aligned living-row compacted weights for one MXFP4 expert:

@@ -1,7 +1,7 @@
 //! Bounded V2 packing, assembly and upload through the shared pinned pool.
 use super::*;
 use super::super::enqueue::enqueue_moe_dense_weights;
-use crate::engine::w4::append_w2_corrections;
+use crate::engine::w4::{append_w2_corrections, check_w2_corrections};
 
 /// Attributable CPU phase timings for one V2 MoE block's expert packing and buffer assembly.
 #[derive(Clone, Copy, Debug, Default)]
@@ -552,6 +552,7 @@ fn collect_v2_batch_scales_and_ovf(
     d_lat: usize,
     n_c128: usize,
     scan: &MoeLiveScan,
+    [tiles, records]: [u32; 2],
     ovf_idx: &mut [i32],
     ovf_meta: &mut Vec<i32>,
     ovf_w: &mut Vec<f32>,
@@ -575,7 +576,7 @@ fn collect_v2_batch_scales_and_ovf(
             let idx_off = (e * n_c128 + c128) * 2;
             ovf_idx[idx_off] = start;
             ovf_idx[idx_off + 1] = count;
-            let rows = append_w2_corrections(&entries, ovf_meta, ovf_w);
+            let rows = append_w2_corrections(&entries, tiles, records, ovf_meta, ovf_w);
             counts.grouped_rows += rows;
             counts.pairs += usize::from(rows > 0);
         }
@@ -616,6 +617,8 @@ fn finalize_v2_ovf_tables(
         ovf_meta.extend_from_slice(&[0, 0, 0, 0]);
         ovf_w.extend_from_slice(&[0.0f32; 64]);
     }
+    // The card reads these tables without a check of its own.
+    check_w2_corrections(ovf_idx, ovf_meta, ovf_w, v2_plan.d_exp_live / 256)?;
     let packed_ovf_entries = (ovf_meta.len() / 4) as u32;
     let ovf_idx_b: Vec<u8> = ovf_idx.iter().flat_map(|v| v.to_le_bytes()).collect();
     let ovf_meta_b: Vec<u8> = ovf_meta.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -748,6 +751,7 @@ pub(super) fn emit_v2_pool(
             d_lat,
             n_c128,
             scan,
+            [v2_plan.d_exp_live / 256, v2_plan.w2_ovf_entries],
             &mut ovf_idx,
             &mut ovf_meta,
             &mut ovf_w,
@@ -1092,6 +1096,7 @@ pub(crate) fn enqueue_moe_block_weights_v2_with_pool<'env>(
             d_lat,
             n_c128,
             scan,
+            [v2_plan.d_exp_live / 256, v2_plan.w2_ovf_entries],
             ovf_idx,
             ovf_meta,
             ovf_w,

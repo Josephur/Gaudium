@@ -25,6 +25,51 @@ fn v2_moe_secondary_reserves_match_rattle() {
 }
 
 #[test]
+fn exact_w2_correction_groups_match_rattle() {
+    let (mut d, mut seen) = (Dice(0x1667), Reached::default());
+    let most = i32::MAX as u32;
+    for lane in (0..70).chain([127, 128, most, u32::MAX]) {
+        let tag = alike(|| v::v2_w2_pair_tag(lane), || rt::w2_pair_tag(lane));
+        // The kernel reads the lane back as `!tag` of a negative word.
+        assert_eq!(tag.map(|t| (!(t as i32), (t as i32) < 0)), (lane < 64).then_some((lane as i32, true)));
+    }
+    for _ in 0..60_000 {
+        let tiles = [0u32, 1, 2, 28, 32, 8_388_607, 8_388_608, num(&mut d) as u32][d.below(8)];
+        let ti = [0u32, tiles.saturating_sub(1), tiles, d.below(40) as u32, num(&mut d) as u32][d.below(5)];
+        let (q, lane) = (d.below(6) as u32, [0u32, 63, 64, d.below(64) as u32][d.below(4)]);
+        let at = alike(|| v::v2_w2_activation(ti, q, lane, tiles), || rt::w2_activation(ti, q, lane, tiles));
+        seen.note("activation", at.is_some());
+        seen.note("activation refused", at.is_none());
+        assert!(at.is_none_or(|a| a <= most && (a / 256, a / 64 % 4, a % 64) == (ti, q, lane)));
+
+        let count = [0u32, 1, 15, 16, 17, 127, 128, 129, 1542, d.below(400) as u32, num(&mut d) as u32][d.below(11)];
+        let rows = [0u32, 15, 16, 17, 127, 128, 129, count, count.saturating_add(1), d.below(140) as u32][d.below(10)];
+        let records = [count, count.saturating_add(1), 19_058, most, most + 1, u32::MAX, num(&mut d) as u32][d.below(7)];
+        let last = records.saturating_sub(count);
+        let start = [0u32, last, last.saturating_add(1), d.below(20_000) as u32, num(&mut d) as u32][d.below(5)];
+        let read = alike(|| v::v2_w2_pair_read(start, count, records, rows), || rt::w2_pair_read(start, count, records, rows));
+        seen.note("pair", read.is_some());
+        seen.note("pair refused", read.is_none());
+
+        // What a pair is given is what the kernel side accepts, and reads as long.
+        if let (Some(n), Some(tag)) = (read, v::v2_w2_pair_tag(lane)) {
+            assert_eq!(alike(|| v::v2_w2_group_read(start, count, records, tag, n), || rt::w2_group_read(start, count, records, tag, n)), Some(n));
+            seen.note("pair read back", true);
+        }
+        let first = [0u32, 127, 128, most, most + 1, u32::MAX - 64, u32::MAX - 63, u32::MAX, num(&mut d) as u32][d.below(9)];
+        let active = [0u32, 1, 2, count, count.saturating_add(1), u32::MAX, d.below(200) as u32][d.below(7)];
+        let group = alike(
+            || v::v2_w2_group_read(start, count, records, first, active),
+            || rt::w2_group_read(start, count, records, first, active),
+        );
+        seen.note("single group", group.is_some() && first < 128);
+        seen.note("pair group", group.is_some() && first >= 128);
+        seen.note("group refused", group.is_none());
+    }
+    seen.each_at_least(500);
+}
+
+#[test]
 fn v2_moe_sram_decisions_match_rattle() {
     let (mut d, mut seen) = (Dice(0x1527), Reached::default());
     for _ in 0..60_000 {
