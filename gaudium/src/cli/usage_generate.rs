@@ -845,9 +845,9 @@ pub(super) fn print_tail() {
          \x20                       padded wide tile with masked state and cache writes (default on\n\
          \x20                       for one card with one lane outside the exact tile path. V2 FP8 experts\n\
          \x20                       use it for 1,024 rows or automatic wider tiles that keep 1,024 rows\n\
-         \x20                       resident. BF16 with checkpoint experts and unpacked weights uses\n\
-         \x20                       it for prewarmed 1,024-row tiles with PREFILL_BUCKETS unset, reusing\n\
-         \x20                       128 rows when resident or 1,024 above 32. Explicit 1 keeps the\n\
+         \x20                       resident. With checkpoint experts, BF16 weights and KV, FP8 index,\n\
+         \x20                       prewarmed 1,024-row tiles and PREFILL_BUCKETS unset, tails above\n\
+         \x20                       16 reuse 64 rows when resident, else 32 or 1,024. Explicit 1 keeps the\n\
          \x20                       canonical padded widths. Use 0 to disable padding. When\n\
          \x20                       enabled it overrides PREFILL_BUCKETS and reads up to 16 rows as steps),\n\
          \x20                       GAUDIUM_NEMO_PREFILL_BUCKETS=0|1 to split non-1,024 prompt tails into\n\

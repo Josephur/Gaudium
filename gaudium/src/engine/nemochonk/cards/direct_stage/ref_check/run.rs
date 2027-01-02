@@ -146,8 +146,6 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
 
     let spec = NemoChonkSpec::from_dir(&model_dir).map_err(|e| e.to_string())?;
     let formats = StageFormats::from_env(&spec)?;
-    let prompt_options = PrefillOptions::for_load(n, lanes, border_rows, &formats)?;
-    let (mask_tail, rest_rows) = (prompt_options.mask_tail, prompt_options.tiles.rest_rows(border_rows));
     let spec = spec.with_scan(&formats, true)?;
     let mut state_opts = spec.default_state_opts(max_ctx, lanes as u64);
     state_opts.kv_format = if bf16_kv {
@@ -155,6 +153,10 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
     } else {
         KvCacheFormat::Fp8Group128F32Scale
     };
+    let prompt_options = PrefillOptions::for_load(
+        n, lanes, border_rows, &formats, (state_opts.kv_format, state_opts.indexer_format),
+    )?;
+    let (mask_tail, rest_rows) = (prompt_options.mask_tail, prompt_options.tiles.rest_rows(border_rows));
     let req = PlacementRequest::from_spec_with_formats(
         &spec,
         SpecPlacementOpts {

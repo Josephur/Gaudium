@@ -2264,9 +2264,9 @@ Generate options:
                         padded wide tile with masked state and cache writes (default on
                         for one card with one lane outside the exact tile path. V2 FP8 experts
                         use it for 1,024 rows or automatic wider tiles that keep 1,024 rows
-                        resident. BF16 with checkpoint experts and unpacked weights uses
-                        it for prewarmed 1,024-row tiles with PREFILL_BUCKETS unset, reusing
-                        128 rows when resident or 1,024 above 32. Explicit 1 keeps the
+                        resident. With checkpoint experts, BF16 weights and KV, FP8 index,
+                        prewarmed 1,024-row tiles and PREFILL_BUCKETS unset, tails above
+                        16 reuse 64 rows when resident, else 32 or 1,024. Explicit 1 keeps the
                         canonical padded widths. Use 0 to disable padding. When
                         enabled it overrides PREFILL_BUCKETS and reads up to 16 rows as steps),
                         GAUDIUM_NEMO_PREFILL_BUCKETS=0|1 to split non-1,024 prompt tails into

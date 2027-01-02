@@ -1667,7 +1667,11 @@ pub(crate) fn open_live_for_alias(
         eprintln!("[gaudium] {why}");
     }
     // (read while the choice of the command area above still holds)
-    let prefill = PrefillOptions::for_load(cards, lanes, tile_rows, &formats)?;
+    let caches = nc_spec.default_state_opts(cfg.max_ctx, lanes as u64)
+        .with_cache_formats(Some(kv_format), indexer_format);
+    let prefill = PrefillOptions::for_load(
+        cards, lanes, tile_rows, &formats, (caches.kv_format, caches.indexer_format),
+    )?;
     if ((2..=4).contains(&lanes) && cards == 1) || (lanes > 1 && cards > 1) || (lanes == 1 && cards == 4) {
         let tiles = prefill.tiles;
         let lane_word = if lanes == 1 {

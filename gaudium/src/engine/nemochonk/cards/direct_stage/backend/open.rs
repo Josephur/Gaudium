@@ -96,8 +96,7 @@ impl DirectStageBackend {
         let mixed_join = arena.mixed_join_measured(&spec);
         let stage_order = std::env::var_os(STAGE_ORDER_ENV);
         let explicit = requested.is_some() || stage_order.is_some();
-        let bypass_decode_cache = std::env::var("GAUDIUM_NEMO_NO_DECODE_CACHE")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let bypass_decode_cache = PrefillOptions::bypass_cache();
         let served_route_capture_spec =
             crate::engine::nemochonk::experts::route_census::served_route_capture_from_env()?;
         if let Some(sel) = &served_route_capture_spec {
@@ -116,7 +115,10 @@ impl DirectStageBackend {
         }
         let stage_order = StageOrder::resolve(stage_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), bf16_join, &formats, mixed_join)?;
         check_v2_overlap(want_v2_moe)?;
-        let mut prefill_options = PrefillOptions::for_load(arena.world_size, arena.lanes, arena.border_rows, &formats)?;
+        let mut prefill_options = PrefillOptions::for_load(
+            arena.world_size, arena.lanes, arena.border_rows, &formats,
+            (arena.lane_state.kv_format, arena.lane_state.indexer_format),
+        )?;
         let prefill_buckets = prefill_buckets_from_env()? || prefill_options.mask_tail;
         let h6 = Coefficients::verify(H6_VERSION, h6_bytes)
             .map_err(|e| format!("verify H6 ({} B): {e}", h6_bytes.len()))?;

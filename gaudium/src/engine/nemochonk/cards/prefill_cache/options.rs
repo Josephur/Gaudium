@@ -2,6 +2,7 @@
 use crate::engine::nemochonk::runtime::scheduler::{parse_mask_tail, MASK_TAIL_ENV, PREFILL_BUCKETS_ENV};
 
 use super::super::stage_loader::StageFormats;
+use crate::engine::nemochonk::spec::{IndexerCacheFormat, KvCacheFormat};
 use super::layout::PrefillDagKind;
 use super::order::{PrefillDagOrder, DAG_ORDER_ENV};
 use super::tile_options::TileOptions;
@@ -22,7 +23,7 @@ pub(crate) struct PrefillOptions {
     /// ([`StreamSplit`](crate::engine::nemochonk::sparse::StreamSplit)).
     pub split_scan: bool,
     pub mask_tail: bool,
-    /// Smallest prepared width used for checkpoint-expert tails above 32 rows.
+    /// Smallest prepared width used for checkpoint-expert tails above 16 rows.
     /// Zero retains the canonical mask policy.
     pub resident_tail: u32,
     pub wave_order: WaveOrder,
@@ -32,6 +33,16 @@ pub(crate) struct PrefillOptions {
     /// while the vector cores finish the other.
     pub head_pingpong: bool,
     pub tiles: TileOptions,
+}
+
+#[test]
+fn file_experts_require_warm_programs_and_the_measured_cache_layout() {
+    let cache = (KvCacheFormat::Bf16, IndexerCacheFormat::Fp8Group128);
+    assert!(PrefillOptions::file_tail(cache, true, false));
+    assert!(!PrefillOptions::file_tail(cache, false, false));
+    assert!(!PrefillOptions::file_tail(cache, true, true));
+    assert!(!PrefillOptions::file_tail((cache.0, IndexerCacheFormat::Bf16), true, false));
+    assert!(!PrefillOptions::file_tail((KvCacheFormat::Fp8Group128F32Scale, cache.1), true, false));
 }
 
 impl PrefillOptions {
@@ -53,13 +64,27 @@ impl PrefillOptions {
         rows == 1024 && formats.runs_bf16() && !formats.lbf16_head && !formats.lbf16_drafter
     }
 
-    pub(crate) fn for_load(cards: usize, lanes: usize, rows: u32, formats: &StageFormats) -> Result<Self, String> {
+    pub(crate) fn bypass_cache() -> bool {
+        std::env::var("GAUDIUM_NEMO_NO_DECODE_CACHE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
+    fn file_tail(cache: (KvCacheFormat, IndexerCacheFormat), warm: bool, bypass: bool) -> bool {
+        warm && !bypass && matches!(cache, (KvCacheFormat::Bf16, IndexerCacheFormat::Fp8Group128))
+    }
+
+    pub(crate) fn for_load(
+        cards: usize, lanes: usize, rows: u32, formats: &StageFormats,
+        cache: (KvCacheFormat, IndexerCacheFormat),
+    ) -> Result<Self, String> {
         let mut options = Self::from_env_with_default(false)?;
         let automatic = Self::automatic_mask(cards, lanes, rows, formats, options.tiles);
         if automatic && std::env::var_os(MASK_TAIL_ENV).is_none() {
             if formats.v2_experts {
                 options.mask_tail = true;
-            } else if std::env::var_os(PREFILL_BUCKETS_ENV).is_none() && Self::prewarm_enabled() {
+            } else if std::env::var_os(PREFILL_BUCKETS_ENV).is_none()
+                && Self::file_tail(cache, Self::prewarm_enabled(), Self::bypass_cache())
+            {
                 options.mask_tail = true;
                 options.resident_tail = rows;
             }

@@ -21,6 +21,29 @@ pub(super) fn hot_shapes(lanes: usize, buckets: &[u32], max_width: u32) -> impl 
     })
 }
 
+// Keep all lengths for the common writing and verification steps. Widths used
+// only on a partial proposal are cheaper to prepare on demand than the experts.
+fn warm_shapes(
+    lanes: usize, buckets: &[u32], max_width: u32, steady: bool,
+) -> impl Iterator<Item = (usize, u32, u32)> + '_ {
+    hot_shapes(lanes, buckets, max_width)
+        .filter(move |&(_, _, width)| !steady || matches!(width, 1 | 4))
+}
+
+#[test]
+fn file_experts_keep_steady_steps_in_every_warm_bucket() {
+    let buckets = [512, 2048, 8192, 32768];
+    let steps = warm_shapes(1, &buckets, 5, true).collect::<Vec<_>>();
+    assert_eq!(steps.len(), 8);
+    for bucket in buckets {
+        for width in [1, 4] {
+            assert!(steps.contains(&(0, bucket, width)));
+        }
+    }
+    assert_eq!(warm_shapes(1, &buckets, 5, false).count(), 20);
+    assert_eq!(warm_shapes(1, &buckets, 1, true).count(), 4);
+}
+
 #[test]
 fn parallel_prewarm_keeps_the_single_user_verify_and_decode_keys() {
     let buckets = [512, 2048, 8192, 16384].map(|n| ctx_bucket_for(n, 262144).unwrap());
@@ -75,9 +98,8 @@ impl DirectStageBackend {
         }
 
         let mut compiled_count = 0usize;
-        'outer: for (lane, ctx_bucket, sub_rows) in hot_shapes(self.arena.lanes, &buckets, max_width)
-            .filter(|&(_, _, width)| !short || matches!(width, 1 | 4))
-        {
+        let steady = short || self.prefill_options.resident_tail != 0;
+        'outer: for (lane, ctx_bucket, sub_rows) in warm_shapes(self.arena.lanes, &buckets, max_width, steady) {
             if self.decode_cache.stats().entries >= self.decode_cache.capacity() {
                 break 'outer;
             }

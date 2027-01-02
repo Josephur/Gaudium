@@ -81,12 +81,12 @@ fn admit_secondary_wide_moe_with_reserve<S, P>(
     Ok(built)
 }
 
-/// Rolls back newly inserted `wide_moe_cache` entries of an incomplete optional secondary prewarm
+/// Rolls back newly inserted entries of an incomplete optional secondary prewarm
 /// width, leaving primary-width and pinned entries untouched and propagating any release error via
 /// [`Released::behind`].
-fn rollback_optional_wide_moe_width<S, V>(
-    wide: &mut PreparedProgramCache<WideMoeCacheKey, V>,
-    inserted_keys: &[WideMoeCacheKey],
+fn rollback_optional_width<K: Ord + Clone, S, V>(
+    cache: &mut PreparedProgramCache<K, V>,
+    inserted_keys: &[K],
     flight: &SramFlightGuard,
     session: &mut S,
     mut release_one: impl FnMut(&mut S, V) -> Result<(), Box<dyn std::error::Error>>,
@@ -97,7 +97,7 @@ fn rollback_optional_wide_moe_width<S, V>(
     ensure_idle_for_eviction(flight)?;
     let gone = Released::default();
     for key in inserted_keys.iter().rev() {
-        if let Some(old) = wide.remove_if_unpinned(key) {
+        if let Some(old) = cache.remove_if_unpinned(key) {
             gone.note(release_one(session, old));
         }
     }
@@ -560,7 +560,7 @@ impl DirectStageBackend {
                                     let live = guard.as_mut().ok_or_else(|| {
                                         "DirectStageBackend already closed".to_string()
                                     })?;
-                                    rollback_optional_wide_moe_width(
+                                    rollback_optional_width(
                                         &mut self.wide_moe_cache,
                                         &keys,
                                         &live.sram_guard,
@@ -583,6 +583,17 @@ impl DirectStageBackend {
                         for entry in newly_warmed {
                             self.record_warmed_moe(entry);
                         }
+                    }
+                    if !ok_all && self.prefill_options.resident_tail != 0 && optional_secondary {
+                        // This secondary width has one prompt program. Its experts
+                        // did not fit, so release that program as well.
+                        let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+                        let live = guard.as_mut().ok_or("DirectStageBackend already closed")?;
+                        rollback_optional_width(
+                            &mut self.prefill_cache, &[key], &live.sram_guard,
+                            &mut live.session, |s, p| p.release(s),
+                        )?;
+                        compiled_count -= 1;
                     }
                     wide_moe_warmed = ok_all;
                 }
@@ -721,18 +732,6 @@ impl DirectStageBackend {
 
         let mut tail_short = 0usize;
         let mut tail_wide = 0usize;
-        // A second width is optional. Require its complete expert set to
-        // survive the existing command-page and run-table checks.
-        if self.prefill_options.resident_tail != 0 && wide_moe_warmed {
-            if let Some(&bucket) = buckets.last() {
-                let (count, experts, _) = self.prewarm_wide_prefill_width(FILE_TAIL_ROWS, &[bucket], false)?;
-                tail_wide += count;
-                compiled_count += count;
-                if count > 0 && experts {
-                    self.prefill_options.resident_tail = FILE_TAIL_ROWS;
-                }
-            }
-        }
         if self.prefill_buckets && !self.prefill_options.mask_tail {
             tail_short = self.prewarm_short_reading_buckets(max_len)?;
             compiled_count += tail_short;
@@ -768,6 +767,20 @@ impl DirectStageBackend {
             && !two_widths && !self.prefill_pool_pin && !self.checked_tiles()
         {
             compiled_count += self.prewarm_prompt_width(sub_rows, &buckets, false, true)?.0;
+        }
+        // A second width is optional. Require its complete expert set to
+        // survive the existing command-page and run-table checks.
+        if !wide_moe_warmed {
+            self.prefill_options.resident_tail = 0;
+        } else if self.prefill_options.resident_tail != 0 {
+            if let Some(&bucket) = buckets.last() {
+                let (count, experts, _) = self.prewarm_wide_prefill_width(FILE_TAIL_ROWS, &[bucket], false)?;
+                tail_wide += count;
+                compiled_count += count;
+                if count > 0 && experts {
+                    self.prefill_options.resident_tail = FILE_TAIL_ROWS;
+                }
+            }
         }
         // Beside a wider full tile the resident narrow width reads short prompts and the rest of
         // long ones. Its whole tiles get the same optional program, where the pool can spare it.
@@ -1887,11 +1900,11 @@ impl DirectStageBackend {
 
 // Use at most one extra warm expert program for common irregular
 // suffixes. The full width is still resident if the smaller one did not fit.
-const FILE_TAIL_ROWS: u32 = 128;
+const FILE_TAIL_ROWS: u32 = 64;
 
 fn tail_width(rows: u32, capacity: u32, resident: u32) -> u32 {
     let canonical = masked_width(rows, capacity);
-    let full = if resident == 0 || rows <= 32 {
+    let full = if resident == 0 || rows <= 16 || (resident == PREFILL_MIXER_CHUNK_ROWS && rows <= 32) {
         0
     } else if rows <= resident {
         resident
@@ -1917,8 +1930,7 @@ fn masked_prefill_file_experts_reuse_the_warm_width_inside_the_border() {
         });
         assert_eq!(tail_width(rows, 1024, FILE_TAIL_ROWS), match rows {
             1..=16 => rows,
-            17..=32 => 32,
-            33..=FILE_TAIL_ROWS => FILE_TAIL_ROWS,
+            17..=FILE_TAIL_ROWS => FILE_TAIL_ROWS,
             _ => 1024,
         });
         assert_eq!(tail_width(rows, rows, FILE_TAIL_ROWS), rows);
@@ -2143,6 +2155,9 @@ fn secondary_wide_moe_prewarm_enforces_post_admission_contiguous_reserve_and_rol
         r_out_addr: 0x300,
         scratch_addr: 0x400,
     };
+    let mut prompts = PreparedProgramCache::new(4);
+    prompts.insert_miss(1024u32, 1024, |_| unreachable!());
+    prompts.insert_miss(FILE_TAIL_ROWS, 811, |_| unreachable!());
     let primary_k0 = make_key(0, 1024);
     let primary_id0 = multi_pool.alloc(432).unwrap(); // 2,239 -> 1,807 contiguous runs
     wide_cache.insert_miss(primary_k0, primary_id0, |_| unreachable!());
@@ -2165,7 +2180,7 @@ fn secondary_wide_moe_prewarm_enforces_post_admission_contiguous_reserve_and_rol
             Err(e) => {
                 assert!(!left_something(&e));
                 stopped_at = Some(blk);
-                rollback_optional_wide_moe_width(
+                rollback_optional_width(
                     &mut wide_cache,
                     &newly_warmed,
                     &guard,
@@ -2183,6 +2198,12 @@ fn secondary_wide_moe_prewarm_enforces_post_admission_contiguous_reserve_and_rol
     assert!(!wide_cache.contains(&make_key(0, 512)), "secondary block 0 must be rolled back");
     assert!(!wide_cache.contains(&make_key(1, 512)), "secondary block 1 must be rolled back");
     assert!(!wide_cache.contains(&make_key(2, 512)), "secondary block 2 must not be resident");
+    let mut returned = Vec::new();
+    rollback_optional_width(&mut prompts, &[FILE_TAIL_ROWS], &guard, &mut returned,
+        |pages, n| { pages.push(n); Ok(()) }).unwrap();
+    assert!(prompts.contains(&1024));
+    assert!(!prompts.contains(&FILE_TAIL_ROWS));
+    assert_eq!(returned, [811]);
     assert_eq!(multi_pool.largest_contiguous_runs(), 1_807);
 
     // 5. Failed release during post-admission rollback marks `left_something` so caller aborts.
