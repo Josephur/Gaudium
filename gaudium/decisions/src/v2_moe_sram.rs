@@ -6,6 +6,26 @@
 const V2_CAP_SRAM_B_AND_PITCHES: u32 = (1 << 11) | (1 << 12);
 const V2_CAP_ROWS_128: u32 = 1 << 14;
 
+/// May a secondary prompt keep a built expert program? The caller holds the
+/// session lock and supplies the actual free pages and largest table extent
+/// after binding. A session without a Compact table needs no run reserve.
+#[inline]
+pub const fn v2_moe_secondary_fits(
+    free: u64, pages: u64, total_runs: u64, extent: u64, runs: u64,
+) -> bool {
+    free >= pages && extent <= total_runs && (total_runs == 0 || extent >= runs)
+}
+
+#[test]
+fn secondary_experts_must_leave_both_reserves_after_binding() {
+    assert!(v2_moe_secondary_fits(512, 512, 2048, 512, 512));
+    assert!(!v2_moe_secondary_fits(511, 512, 2048, 512, 512));
+    assert!(!v2_moe_secondary_fits(512, 512, 2048, 511, 512));
+    assert!(!v2_moe_secondary_fits(u64::MAX, 0, 511, 512, 512));
+    assert!(v2_moe_secondary_fits(0, 0, 0, 0, 512));
+    assert!(!v2_moe_secondary_fits(0, 1, 0, 0, 512));
+}
+
 /// Whether **both** MME controllers (`caps0`, `caps1`) advertise the V2 FP8-143 `SRAM-B`
 /// `CompactTrain::fp32_with_layout` capabilities (`CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES`,
 /// plus `CAP_COMPACT_ROWS_128` whenever `slot_rows > 32` -> `2 * slot_rows == 128`).

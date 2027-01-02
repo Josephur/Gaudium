@@ -1,8 +1,17 @@
 //! Proved V2 MoE `SRAM-B` bank bounds, 2-row FP8 route words, and run-table chunking from `rt/src/safety/v2_moe_sram.rt`.
 use super::{yes_no, Num};
 
+/// Whether a built secondary program leaves both actual reserves intact.
+#[inline]
+pub fn secondary_fits(free: u64, pages: u64, total: u64, extent: u64, runs: u64) -> bool {
+    unsafe { gr_v2_moe_secondary_fits(free, pages, total, extent, runs) == 1 }
+}
+
 extern "C" {
     fn gr_v2_moe_pair_supports_compact(caps0: u64, caps1: u64, slot_rows: u64) -> u8;
+    fn gr_v2_moe_secondary_fits(
+        free: u64, pages: u64, total: u64, extent: u64, runs: u64,
+    ) -> u8;
     fn gr_v2_moe_sram_banks_fit(
         sram_bytes: u64,
         scal_barrier: u64,
