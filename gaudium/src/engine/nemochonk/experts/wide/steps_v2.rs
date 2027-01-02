@@ -165,10 +165,15 @@ impl<'a> V2Steps<'a> {
         let first = nodes.len();
         nodes.extend(ops.into_iter().map(|op| Node { op, after: after.to_vec() }));
         let router = (first..nodes.len()).collect();
-        let (sc, w) = (&self.sc, self.w);
+        Ok([router, self.down_only(h_shortcut, after, nodes)?])
+    }
+
+    /// Projection into the experts' latent width without running the router GEMM.
+    pub(super) fn down_only(&self, h_shortcut: Span, after: &[usize], nodes: &mut Vec<Node>) -> Result<Vec<usize>, String> {
+        let (cfg, sc, w) = (self.cfg, &self.sc, self.w);
         let work = [sc.down_fp8, sc.down_sx, sc.down_raw];
         let to = [h_shortcut, w.down_proj_w, self.bind(sc.z_lat)?];
-        Ok([router, self.latent_product([cfg.dim, cfg.latent_dim], to, w.down_proj_scale, work, after, nodes)?])
+        self.latent_product([cfg.dim, cfg.latent_dim], to, w.down_proj_scale, work, after, nodes)
     }
 
     /// A product between the model's width and the experts', in the format of its weights.
@@ -207,8 +212,7 @@ impl<'a> V2Steps<'a> {
     pub(super) fn route(&self, router: Vec<usize>, nodes: &mut Vec<Node>) -> Result<SlotPlan, String> {
         let (cfg, vp, sc) = (self.cfg, &self.vp, &self.sc);
         let (rows, e, kr) = (vp.rows, cfg.num_experts, cfg.top_k);
-        let [logits, ids, rw_in, rw_sorted] =
-            [self.bind(sc.logits)?, self.bind(sc.ids)?, self.bind(sc.rw_in)?, self.bind(sc.rw_sorted)?];
+        let [logits, ids, rw_in] = [self.bind(sc.logits)?, self.bind(sc.ids)?, self.bind(sc.rw_in)?];
         let l = self.launcher.launch(
             K::NcRoute,
             &[(logits, &[e, rows]), (self.w.router_biases, &[e]), (ids, &[kr, rows]), (rw_in, &[kr, rows])],
@@ -216,6 +220,14 @@ impl<'a> V2Steps<'a> {
             space_1d(rows)?,
         )?;
         let routed = push(nodes, l, router);
+        self.plan_slots(vec![routed], nodes)
+    }
+
+    /// Plans slots from `ids` and `rw_in` (after `NcRoute`, or from uploaded forced routes in diagnostics).
+    pub(super) fn plan_slots(&self, after: Vec<usize>, nodes: &mut Vec<Node>) -> Result<SlotPlan, String> {
+        let (cfg, vp, sc) = (self.cfg, &self.vp, &self.sc);
+        let (rows, e, kr) = (vp.rows, cfg.num_experts, cfg.top_k);
+        let [ids, rw_in, rw_sorted] = [self.bind(sc.ids)?, self.bind(sc.rw_in)?, self.bind(sc.rw_sorted)?];
         if !vp.use_3pass_plan {
             let l = if let Some((vc, route_out)) = self.route_plan_output() {
                 self.launcher.launch(
@@ -249,7 +261,7 @@ impl<'a> V2Steps<'a> {
                     space_1d(1)?,
                 )?
             };
-            return Ok(SlotPlan::Placed(push(nodes, l, vec![routed])));
+            return Ok(SlotPlan::Placed(push(nodes, l, after)));
         }
         let g = WIDE_GROUP_CORES.min(rows);
         let (hist, before) = self.group_sums()?;
@@ -259,7 +271,7 @@ impl<'a> V2Steps<'a> {
             &[rows.div_ceil(g)],
             space_1d(g)?,
         )?;
-        let counted = push(nodes, l, vec![routed]);
+        let counted = push(nodes, l, after);
         let l = self.launcher.launch(K::NcWaveSum, &[(hist, &[e, g]), (before, &[e, g + 1])], &[], space_1d(1)?)?;
         Ok(SlotPlan::Summed(push(nodes, l, vec![counted])))
     }

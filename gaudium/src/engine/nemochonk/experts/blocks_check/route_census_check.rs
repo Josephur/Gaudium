@@ -1,26 +1,29 @@
 //! Guarded one-card V2 FP8-143 route census and controlled replay runner
 //! (`--nc-direct-check v2-route-census:<spec>`).
 //!
-//! Captures actual `ids`, `rw_in`, `rw_sorted`, `hist`, `row_map`, `slot_map`, `slot_meta`, and
-//! (when compact) `route_words` at an already-drained end-of-block diagnostic boundary with zero
-//! changes to normal serving DAGs or kernels. Validates every snapshot against structural
-//! invariants and CPU reconstruction, summarizes `w2_ovf_idx` correction hits per 128-output
-//! group, and optionally replays a saved route dump with forced `ids`/`rw_in` (skipping the
-//! router) against the integrated reference output.
+//! Captures actual `exp_meta`, `ids`, `rw_in`, `rw_sorted`, `hist`, `row_map`, `slot_map`,
+//! `slot_meta`, and (when compact) `route_words` at an already-drained end-of-block diagnostic
+//! boundary with zero changes to normal serving DAGs or kernels. Validates every snapshot against
+//! structural invariants and CPU reconstruction (all four `slot_meta` words), checks N1 FP32
+//! reference outputs when present, and replays saved route dumps by reusing `WideMoeSchedule`
+//! through `prepare_forced_v2_program` (skipping the router GEMM and `NcRoute`).
 
 use super::common::*;
 use super::*;
+use crate::checkpoint_id::hash_text;
 use crate::engine::nemochonk::experts::route_census::{
-    hex_encode, load_and_validate_dump_file, parse_route_census_cli_spec,
-    validate_v2_route_snapshot, write_dump_file, RouteCaptureMode, RouteCompactLayout,
+    hex_encode, load_and_validate_dump_file, parse_route_census_cli_spec, sha256_bytes_hex,
+    validate_v2_route_snapshot, write_dump_file_new, RouteCaptureMode, RouteCompactLayout,
     RouteDispatchMode, RouteSource, V2RouteMeta, V2RouteSnapshot, ROUTE_CENSUS_SCHEMA_VERSION,
 };
-use crate::engine::nemochonk::experts::weights::V2Matrices;
 use crate::engine::nemochonk::experts::wide::V2_COMPACT_MIN_ROWS;
-use crate::engine::w4::v2_w2_chunks_shift;
 use crate::sha256::Sha256;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write as _;
+
+const POISON_BYTE: u8 = 0xFF;
 
 fn sha256_u16_hex(words: &[u16]) -> String {
     let mut h = Sha256::new();
@@ -48,44 +51,195 @@ fn first_u16_diff(a: &[u16], b: &[u16]) -> (usize, Option<usize>) {
     (diffs + len_diff, first)
 }
 
+fn f32_bits_equal(a: Option<&[f32]>, b: Option<&[f32]>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) if x.len() == y.len() => {
+            x.iter().zip(y).all(|(l, r)| l.to_bits() == r.to_bits())
+        }
+        _ => false,
+    }
+}
+
+/// Fast digest of checkpoint metadata (`params.json` + shard index(es)).
+/// Note: shard payloads themselves are bound via the index + uploaded `exp_meta`/`w2_ovf_idx`,
+/// not re-hashed byte-by-byte during diagnostic startup.
+fn checkpoint_index_digest(dir: &Path) -> Result<String, String> {
+    let mut h = Sha256::new();
+    h.update(b"NCV2CKPTIDX1\0");
+    hash_text(&mut h, &dir.join("params.json")).map_err(|e| format!("hash params.json: {e}"))?;
+    let cons = dir.join("consolidated.safetensors.index.json");
+    let model = dir.join("model.safetensors.index.json");
+    let mut any = false;
+    for p in [&cons, &model] {
+        if p.is_file() {
+            hash_text(&mut h, p).map_err(|e| format!("hash {}: {e}", p.display()))?;
+            any = true;
+        }
+    }
+    if !any {
+        return Err(format!(
+            "missing safetensors index JSON under {} (expected consolidated.safetensors.index.json or model.safetensors.index.json)",
+            dir.display()
+        ));
+    }
+    Ok(hex_encode(&h.finalize()))
+}
+
+fn block_checkpoint_digest(
+    ckpt_index_digest: &str,
+    blk_idx: usize,
+    v2_plan: &V2Fp8WeightsPlan,
+    exp_meta: &[i32],
+    ovf_idx: &[i32],
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"NCV2BLK1\0");
+    h.update_str(ckpt_index_digest);
+    h.update_u64(blk_idx as u64);
+    for v in [
+        v2_plan.d_exp_live,
+        v2_plan.w1_total_tiles,
+        v2_plan.w1_tiles_lo,
+        v2_plan.w1_tiles_hi,
+        v2_plan.w2_pairs_lo,
+        v2_plan.w2_pairs_hi,
+        v2_plan.w2_ovf_entries,
+        u32::from(v2_plan.has_ovf),
+    ] {
+        h.update_u64(u64::from(v));
+    }
+    h.update_u64(v2_plan.total_bytes);
+    h.update_u64(v2_plan.saved_bytes);
+    h.update_u64(exp_meta.len() as u64);
+    for &x in exp_meta {
+        h.update(&x.to_le_bytes());
+    }
+    h.update_u64(ovf_idx.len() as u64);
+    for &x in ovf_idx {
+        h.update(&x.to_le_bytes());
+    }
+    hex_encode(&h.finalize())
+}
+
+struct BlockRefData {
+    pool_bi: Vec<Vec<u8>>,
+    pool_mx: Vec<Vec<u8>>,
+    has_prefill: bool,
+    out_ref_prefill: Option<Vec<f32>>,
+    out_ref_decode: Option<Vec<f32>>,
+}
+
 fn load_block_ref_rows(
     ref_dir: &Path,
     blk_idx: usize,
     d: u32,
     s: u32,
-) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>, bool), String> {
+) -> Result<BlockRefData, String> {
+    if blk_idx == 0 {
+        return Err("block 0 has no preceding streams_out reference file".into());
+    }
     let row_elems = (d as usize) * (s as usize);
-    let mut pool_bi = Vec::new();
-    let mut pool_mx = Vec::new();
+    let d_usize = d as usize;
     let pre_bi_path = ref_dir.join(format!("prefill_block_{:02}_streams_out.npy", blk_idx - 1));
     let pre_mx_path = ref_dir.join(format!("prefill_block_{blk_idx:02}_mixer_out.npy"));
-    let has_prefill = pre_bi_path.is_file() && pre_mx_path.is_file();
-    if has_prefill {
+    let pre_out_path = ref_dir.join(format!("prefill_block_{blk_idx:02}_streams_out.npy"));
+    let dec_bi_path = ref_dir.join(format!("decode_00_block_{:02}_streams_out.npy", blk_idx - 1));
+    let dec_mx_path = ref_dir.join(format!("decode_00_block_{blk_idx:02}_mixer_out.npy"));
+    let dec_out_path = ref_dir.join(format!("decode_00_block_{blk_idx:02}_streams_out.npy"));
+
+    let out_ref_decode = if dec_out_path.is_file() {
+        let v = read_npy_f32(&dec_out_path)?;
+        if v.len() != row_elems {
+            return Err(format!(
+                "{}: decode output ref len {} != expected row_elems {row_elems}",
+                dec_out_path.display(),
+                v.len()
+            ));
+        }
+        Some(v)
+    } else {
+        None
+    };
+
+    if pre_bi_path.is_file() && pre_mx_path.is_file() {
         let bi_all = read_npy_f32(&pre_bi_path)?;
         let mx_all = read_npy_f32(&pre_mx_path)?;
-        let t_pre = bi_all.len() / row_elems;
-        if t_pre == 0 || mx_all.len() / (d as usize) < t_pre {
+        if bi_all.is_empty() || bi_all.len() % row_elems != 0 {
             return Err(format!(
-                "prefill ref for blk {blk_idx:02} has mismatched lengths (bi={}, mx={})",
-                bi_all.len(),
+                "{}: prefill streams len {} is not a positive multiple of row_elems {row_elems}",
+                pre_bi_path.display(),
+                bi_all.len()
+            ));
+        }
+        if mx_all.is_empty() || mx_all.len() % d_usize != 0 {
+            return Err(format!(
+                "{}: prefill mixer len {} is not a positive multiple of d {d_usize}",
+                pre_mx_path.display(),
                 mx_all.len()
             ));
         }
-        for r in 0..t_pre {
-            pool_bi.push(f32_to_bf16_bytes(&bi_all[r * row_elems..(r + 1) * row_elems]));
-            pool_mx.push(f32_to_bf16_bytes(&mx_all[r * (d as usize)..(r + 1) * (d as usize)]));
+        let n_bi = bi_all.len() / row_elems;
+        let n_mx = mx_all.len() / d_usize;
+        if n_bi != n_mx {
+            return Err(format!(
+                "prefill ref row count mismatch for blk {blk_idx:02}: streams={n_bi} mixer={n_mx}"
+            ));
         }
-        return Ok((pool_bi, pool_mx, true));
+        let out_ref_prefill = if pre_out_path.is_file() {
+            let v = read_npy_f32(&pre_out_path)?;
+            if v.len() != bi_all.len() {
+                return Err(format!(
+                    "{}: prefill output ref len {} != expected {}",
+                    pre_out_path.display(),
+                    v.len(),
+                    bi_all.len()
+                ));
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let mut pool_bi = Vec::with_capacity(n_bi);
+        let mut pool_mx = Vec::with_capacity(n_bi);
+        for r in 0..n_bi {
+            pool_bi.push(f32_to_bf16_bytes(&bi_all[r * row_elems..(r + 1) * row_elems]));
+            pool_mx.push(f32_to_bf16_bytes(&mx_all[r * d_usize..(r + 1) * d_usize]));
+        }
+        return Ok(BlockRefData {
+            pool_bi,
+            pool_mx,
+            has_prefill: true,
+            out_ref_prefill,
+            out_ref_decode,
+        });
     }
-    let dec_bi_path = ref_dir.join(format!("decode_00_block_{:02}_streams_out.npy", blk_idx - 1));
-    let dec_mx_path = ref_dir.join(format!("decode_00_block_{blk_idx:02}_mixer_out.npy"));
+
     if dec_bi_path.is_file() && dec_mx_path.is_file() {
         let dec_bi = read_npy_f32(&dec_bi_path)?;
         let dec_mx = read_npy_f32(&dec_mx_path)?;
-        pool_bi.push(f32_to_bf16_bytes(&dec_bi));
-        pool_mx.push(f32_to_bf16_bytes(&dec_mx));
-        return Ok((pool_bi, pool_mx, false));
+        if dec_bi.len() != row_elems {
+            return Err(format!(
+                "{}: decode streams len {} != expected row_elems {row_elems}",
+                dec_bi_path.display(),
+                dec_bi.len()
+            ));
+        }
+        if dec_mx.len() != d_usize {
+            return Err(format!(
+                "{}: decode mixer len {} != expected d {d_usize}",
+                dec_mx_path.display(),
+                dec_mx.len()
+            ));
+        }
+        return Ok(BlockRefData {
+            pool_bi: vec![f32_to_bf16_bytes(&dec_bi)],
+            pool_mx: vec![f32_to_bf16_bytes(&dec_mx)],
+            has_prefill: false,
+            out_ref_prefill: None,
+            out_ref_decode,
+        });
     }
+
     Err(format!(
         "missing reference inputs for blk {blk_idx:02} under {} (need prefill_block_{:02}_streams_out.npy + prefill_block_{blk_idx:02}_mixer_out.npy or decode_00_block_*)",
         ref_dir.display(),
@@ -93,21 +247,79 @@ fn load_block_ref_rows(
     ))
 }
 
-fn zero_span(
+fn build_tiled_inputs(ref_data: &BlockRefData, t: u32, d: u32, s: u32) -> (Vec<u8>, Vec<u8>, &'static str) {
+    let row_bytes = (d as usize) * (s as usize) * 2;
+    let mx_bytes = (d as usize) * 2;
+    let avail = ref_data.pool_bi.len();
+    let input_source = if !ref_data.has_prefill {
+        "decode_row_repeated"
+    } else if (t as usize) <= avail {
+        "ref_exact"
+    } else {
+        "ref_tiled_unrotated"
+    };
+    let mut bi_buf = Vec::with_capacity((t as usize) * row_bytes);
+    let mut mx_buf = Vec::with_capacity((t as usize) * mx_bytes);
+    for r in 0..(t as usize) {
+        let sr = r % avail;
+        bi_buf.extend_from_slice(&ref_data.pool_bi[sr]);
+        mx_buf.extend_from_slice(&ref_data.pool_mx[sr]);
+    }
+    (bi_buf, mx_buf, input_source)
+}
+
+fn poison_buffer_range(
+    session: &mut DagSession,
+    buf: ResidentBuffer,
+    base_off: u64,
+    bytes: u64,
+) -> Result<(), String> {
+    let chunk = 1 << 20;
+    let poison = vec![POISON_BYTE; chunk];
+    let mut done = 0u64;
+    while done < bytes {
+        let n = (bytes - done).min(chunk as u64);
+        direct_load::upload(session, buf, base_off + done, &poison[..n as usize])
+            .map_err(|e| format!("poison upload at {done}: {e}"))?;
+        done += n;
+    }
+    Ok(())
+}
+
+/// Poisons the full V2 scratch region, output span, and (when compact) both the route-words
+/// source span and staged active chunk window so stale data cannot mask a dropped write.
+fn poison_v2_trial_state(
     session: &mut DagSession,
     buf: ResidentBuffer,
     bump: &Bump,
-    span: Span,
+    routes: Option<&Routes>,
+    sched: &WideMoeSchedule,
+    s_out: Span,
 ) -> Result<(), String> {
-    let chunk = 1 << 20;
-    let zeros = vec![0u8; chunk];
-    let base_off = bump.offset(span);
-    let mut done = 0u64;
-    while done < span.bytes() {
-        let n = (span.bytes() - done).min(chunk as u64);
-        direct_load::upload(session, buf, base_off + done, &zeros[..n as usize])
-            .map_err(|e| format!("zero span at {done}: {e}"))?;
-        done += n;
+    let (_, sc, _) = sched
+        .v2
+        .ok_or("internal: poison_v2_trial_state requires V2 schedule")?;
+    poison_buffer_range(session, buf, bump.offset(sched.scratch), sc.total_bytes)?;
+    poison_buffer_range(session, buf, bump.offset(s_out), s_out.bytes())?;
+    if let (Some((src_span, active_opt, total_words, _, _, _)), Some(r)) =
+        (sched.v2_compact_route_info(), routes)
+    {
+        let rbuf = r
+            .buffer()
+            .ok_or("internal: compact route poison missing backing buffer")?;
+        let rstorage = r.storage().map_err(|e| format!("routes.storage: {e}"))?;
+        let src_off = src_span
+            .address()
+            .checked_sub(rstorage.address())
+            .ok_or("compact route source precedes route arena")?;
+        poison_buffer_range(session, rbuf, src_off, u64::from(total_words) * 4)?;
+        if let Some(active) = active_opt {
+            let act_off = active
+                .address()
+                .checked_sub(rstorage.address())
+                .ok_or("compact route active window precedes route arena")?;
+            poison_buffer_range(session, rbuf, act_off, active.bytes())?;
+        }
     }
     Ok(())
 }
@@ -119,6 +331,7 @@ fn download_v2_snapshot(
     bump: &Bump,
     routes: Option<&Routes>,
     sched: &WideMoeSchedule,
+    exp_meta: Vec<i32>,
     meta: V2RouteMeta,
 ) -> Result<V2RouteSnapshot, String> {
     let (vp, sc, _) = sched
@@ -138,7 +351,7 @@ fn download_v2_snapshot(
     let slot_map = bytes_to_i32s(&download(session, buf, bump, bind(sc.slot_map)?)?);
     let slot_meta = bytes_to_i32s(&download(session, buf, bump, bind(sc.slot_meta)?)?);
     let route_words = match (sched.v2_compact_route_info(), routes) {
-        (Some((src_span, total_words, _, _, _)), Some(r)) => {
+        (Some((src_span, _, total_words, _, _, _)), Some(r)) => {
             let rbuf = r
                 .buffer()
                 .ok_or("internal: compact route download missing backing buffer")?;
@@ -147,9 +360,8 @@ fn download_v2_snapshot(
                 .address()
                 .checked_sub(rstorage.address())
                 .ok_or("compact route span precedes route arena")?;
-            let bytes = u64::from(total_words) * 4;
             let raw = session
-                .download_range(rbuf, off, bytes)
+                .download_range(rbuf, off, u64::from(total_words) * 4)
                 .map_err(|e| format!("download compact route_words: {e}"))?;
             Some(
                 raw.chunks_exact(4)
@@ -164,6 +376,7 @@ fn download_v2_snapshot(
     };
     Ok(V2RouteSnapshot {
         meta,
+        exp_meta,
         ids,
         rw_in,
         rw_sorted,
@@ -175,485 +388,36 @@ fn download_v2_snapshot(
     })
 }
 
-/// Runs a controlled forced-route replay for BF16 latent/shared V2 static blocks:
-/// uploads saved `ids` and `rw_in`, skips the router GEMM and `NcRoute`, runs the exact
-/// V2 planner + `V2Split2Row` + rotating SRAM-B chunk waves + `V2Comb2Row` + `up_proj` +
-/// shared expert + `NcWresWrite2`, and drains after execution.
-#[allow(clippy::too_many_arguments)]
-fn run_forced_v2_replay(
-    session: &mut DagSession,
-    kernels: &TableKernels<'_>,
-    buf: ResidentBuffer,
-    bump: &Bump,
-    cfg: &MoeBlockConfig,
-    mw: &crate::engine::nemochonk::experts::weights::MoeWeightSpans,
-    v2_sp: crate::engine::nemochonk::experts::weights::V2Fp8WeightSpans,
-    sched: &WideMoeSchedule,
-    sram_arena: Span,
-    s_bi: Span,
-    s_pm: Span,
-    s_out: Span,
-    forced_ids: &[i32],
-    forced_rw_in: &[f32],
-) -> Result<(Vec<u16>, f64), String> {
-    use crate::engine::nemochonk::experts::direct_kernels::space_interleaved_24;
-    use g2cf_mme_desc::{Fp32Gemm, Fp32Matrix, Fp8Matrix};
-
-    if cfg.latent_precision != DensePrecision::Bf16 || cfg.shared_precision != DensePrecision::Bf16 {
-        return Err(
-            "forced V2 replay currently requires BF16 latent and shared precision (Flash hybrid)".into(),
-        );
-    }
-    let V2Matrices::Packed {
-        w1_codes_lo,
-        w1_codes_hi,
-        w1_dshifts,
-        w2_codes_lo,
-        w2_codes_hi,
-        w2_dshifts,
-        w2_blk_meta,
-    } = v2_sp.matrices
-    else {
-        return Err("forced V2 replay currently supports packed V2 matrices only".into());
+fn check_ref_output(
+    tag: &str,
+    out_words: &[u16],
+    t: u32,
+    row_elems: usize,
+    ref_data: &BlockRefData,
+) -> Result<String, String> {
+    let want_opt = if !ref_data.has_prefill && t == 1 {
+        ref_data.out_ref_decode.as_deref()
+    } else if ref_data.has_prefill {
+        let want_len = (t as usize) * row_elems;
+        ref_data
+            .out_ref_prefill
+            .as_deref()
+            .filter(|v| v.len() >= want_len)
+            .map(|v| &v[..want_len])
+    } else {
+        None
     };
-    let (vp, sc, _) = sched.v2.ok_or("forced V2 replay requires V2 schedule")?;
-    let bind = |sl: SpanSlice| sl.bind(sched.scratch);
-
-    zero_span(session, buf, bump, bind(sc.row_map)?)?;
-    zero_span(session, buf, bump, bind(sc.slot_map)?)?;
-    zero_span(session, buf, bump, bind(sc.slot_meta)?)?;
-    zero_span(session, buf, bump, bind(sc.rw_sorted)?)?;
-    if let Some(h) = sc.hist {
-        zero_span(session, buf, bump, bind(h)?)?;
-    }
-    zero_span(session, buf, bump, s_out)?;
-    upload(session, buf, bump, bind(sc.ids)?, &i32s_to_bytes(forced_ids))?;
-    upload(session, buf, bump, bind(sc.rw_in)?, &f32s_to_bytes(forced_rw_in))?;
-
-    let d = cfg.dim;
-    let s = cfg.num_streams;
-    let e_cnt = cfg.num_experts;
-    let kr = cfg.top_k;
-    let d_lat = cfg.latent_dim;
-    let d_el = vp.d_exp_live;
-    let d_sh = cfg.shared_hidden_dim;
-    let rows = vp.rows;
-    let nblk1 = d_lat / 32;
-    let nblk2 = cfg.expert_hidden_dim / 32;
-    let tiles1 = d_el / 256;
-    let tiles2 = d_lat / 256;
-    let ch_shift = v2_w2_chunks_shift(cfg.expert_hidden_dim);
-    let n_w2_chunks = 1u32 << ch_shift;
-    let sram_b0 = sram_arena.subspan(0, vp.bank_bytes).map_err(|e| e.to_string())?;
-    let sram_b1 = sram_arena
-        .subspan(vp.bank_bytes, vp.bank_bytes)
-        .map_err(|e| e.to_string())?;
-    let bank_lines = (vp.bank_bytes / 256) as u32;
-    let m_tot = vp.m_total();
-    let hidden_slot = u64::from(2 * vp.slot_rows) * u64::from(d_el) * 4;
-    let out_slot = u64::from(2 * vp.slot_rows) * u64::from(d_lat) * 4;
-    let a1_slot = u64::from(2 * vp.slot_rows) * u64::from(d_lat);
-    let a2_slot = u64::from(2 * vp.slot_rows) * u64::from(d_el);
-
-    let emit_post = |nodes: &mut Vec<Node>, l: &SessionLauncher<'_, '_>, after: &[usize]| -> Result<(), String> {
-        let s_y = bind(sc.s_y)?;
-        let s_a2 = bind(sc.s_a2)?;
-        let y_lat = bind(sc.y_lat)?;
-        let y_lat_norm = bind(sc.y_lat_norm)?;
-        let lc = l.launch(
-            K::V2Comb2Row,
-            &[
-                (s_y, &[64, (s_y.bytes() / 256) as u32]),
-                (v2_sp.w2_r2_scale, &[d_lat, e_cnt]),
-                (bind(sc.s_a)?, &[64, m_tot]),
-                (bind(sc.slot_map)?, &[4, kr, rows]),
-                (bind(sc.rw_sorted)?, &[kr, rows]),
-                (s_a2, &[256, (s_a2.bytes() / 256) as u32]),
-                (v2_sp.w2_ovf_idx, &[2, d_lat / 128, e_cnt]),
-                (v2_sp.w2_ovf_meta, &[4, v2_sp.w2_ovf_entries]),
-                (v2_sp.w2_ovf_w, &[64, v2_sp.w2_ovf_entries]),
-                (y_lat, &[d_lat, rows]),
-            ],
-            &[u32::from(v2_sp.has_ovf) | ((d_el / 256) << 1)],
-            space_3d_balanced(d_lat / 128, rows, 1)?,
-        )?;
-        let nc = nodes.len();
-        nodes.push(Node { op: Operation::Tpc(lc), after: after.to_vec() });
-        let ln = l.launch(
-            K::GaRmsNorm,
-            &[(y_lat, &[d_lat, rows]), (mw.latent_norm_w, &[d_lat]), (y_lat_norm, &[d_lat, rows])],
-            &[cfg.norm_eps.to_bits()],
-            space_1d(rows)?,
-        )?;
-        let nn = nodes.len();
-        nodes.push(Node { op: Operation::Tpc(ln), after: vec![nc] });
-        let mut written =
-            emit_bf16_nk_rows(rows, d_lat, d, [y_lat_norm, mw.up_proj_w, bind(sc.u_routed)?], &[nn], nodes)?;
-        let l_rn = l.launch(
-            K::NcWresReadNorm,
-            &[
-                (s_pm, &[d, s, rows]),
-                (mw.ffn_read_logit, &[s]),
-                (mw.ffn_norm_w, &[d]),
-                (bind(sc.h_shared)?, &[d, rows]),
-            ],
-            &[cfg.norm_eps.to_bits()],
-            space_1d(rows)?,
-        )?;
-        let n_rn = nodes.len();
-        nodes.push(Node { op: Operation::Tpc(l_rn), after: vec![] });
-        let n1 = emit_bf16_nk_rows(rows, d, d_sh, [bind(sc.h_shared)?, mw.shared_w1, bind(sc.sh_h)?], &[n_rn], nodes)?;
-        let l_act = l.launch(
-            K::NcRelu2,
-            &[(bind(sc.sh_h)?, &[d_sh, rows]), (bind(sc.sh_a)?, &[d_sh, rows])],
-            &[cfg.clamp_scale.to_bits()],
-            space_2d(d_sh / 128, rows)?,
-        )?;
-        let n_act = nodes.len();
-        nodes.push(Node { op: Operation::Tpc(l_act), after: n1 });
-        written.extend(emit_bf16_nk_rows(
-            rows,
-            d_sh,
-            d,
-            [bind(sc.sh_a)?, mw.shared_w2, bind(sc.u_shared)?],
-            &[n_act],
-            nodes,
-        )?);
-        let l_wr = l.launch(
-            K::NcWresWrite2,
-            &[
-                (s_pm, &[d, s, rows]),
-                (bind(sc.u_routed)?, &[d, rows]),
-                (bind(sc.u_shared)?, &[d, rows]),
-                (mw.ffn_write_logit, &[s]),
-                (mw.ffn_retention_logit, &[s]),
-                (s_out, &[d, s, rows]),
-            ],
-            &[cfg.max_forget.to_bits()],
-            space_2d(d / 128, rows)?,
-        )?;
-        nodes.push(Node { op: Operation::Tpc(l_wr), after: written });
-        Ok(())
+    let Some(want) = want_opt else {
+        return Ok("unavailable".into());
     };
-
-    let emit_chunk = |nodes: &mut Vec<Node>,
-                      l: &SessionLauncher<'_, '_>,
-                      s0: u32,
-                      s_cnt: u32,
-                      w0: u32,
-                      w_cnt: u32,
-                      with_pre: bool,
-                      with_post: bool|
-     -> Result<(), String> {
-        let mut planned = None;
-        let mut split_idx = None;
-        if with_pre {
-            let h_sc = bind(sc.h_shortcut)?;
-            let l_rn = l.launch(
-                K::NcWresReadNorm,
-                &[
-                    (s_bi, &[d, s, rows]),
-                    (mw.shortcut_read_logit, &[s]),
-                    (mw.shortcut_norm_w, &[d]),
-                    (h_sc, &[d, rows]),
-                ],
-                &[cfg.norm_eps.to_bits()],
-                space_1d(rows)?,
-            )?;
-            let n_rn = nodes.len();
-            nodes.push(Node { op: Operation::Tpc(l_rn), after: vec![] });
-            let mut down = emit_bf16_nk_rows(
-                rows,
-                d,
-                d_lat,
-                [h_sc, mw.down_proj_w, bind(sc.z_lat)?],
-                &[n_rn],
-                nodes,
-            )?;
-            let pack_hd = vp.h_shift | (d_lat << 16);
-            let plan_node = if vp.use_3pass_plan {
-                let g = 24u32.min(rows);
-                let t_per_g = rows.div_ceil(g);
-                let s_per_g = vp.n_slots.div_ceil(g);
-                let hist = bind(sc.hist.ok_or("missing hist")?)?;
-                let before = bind(sc.before.ok_or("missing before")?)?;
-                let l0 = l.launch(
-                    K::V2PlanCount,
-                    &[
-                        (bind(sc.ids)?, &[kr, rows]),
-                        (bind(sc.rw_in)?, &[kr, rows]),
-                        (hist, &[e_cnt, g]),
-                        (bind(sc.rw_sorted)?, &[kr, rows]),
-                    ],
-                    &[t_per_g],
-                    space_1d(g)?,
-                )?;
-                let n0 = nodes.len();
-                nodes.push(Node { op: Operation::Tpc(l0), after: vec![] });
-                let l1 = l.launch(
-                    K::NcWaveSum,
-                    &[(hist, &[e_cnt, g]), (before, &[e_cnt, g + 1])],
-                    &[],
-                    space_1d(1)?,
-                )?;
-                let n1 = nodes.len();
-                nodes.push(Node { op: Operation::Tpc(l1), after: vec![n0] });
-                let l2 = l.launch(
-                    K::V2PlanPlace,
-                    &[
-                        (bind(sc.ids)?, &[kr, rows]),
-                        (v2_sp.exp_meta, &[4, e_cnt]),
-                        (before, &[e_cnt, g + 1]),
-                        (bind(sc.row_map)?, &[m_tot]),
-                        (bind(sc.slot_map)?, &[4, kr, rows]),
-                        (bind(sc.slot_meta)?, &[4, vp.n_slots]),
-                    ],
-                    &[pack_hd, vp.n_slots, t_per_g | (s_per_g << 16)],
-                    space_1d(g)?,
-                )?;
-                let n2 = nodes.len();
-                nodes.push(Node { op: Operation::Tpc(l2), after: vec![n1] });
-                n2
-            } else {
-                let lp = l.launch(
-                    K::V2RoutePlan,
-                    &[
-                        (bind(sc.ids)?, &[kr, rows]),
-                        (bind(sc.rw_in)?, &[kr, rows]),
-                        (v2_sp.exp_meta, &[4, e_cnt]),
-                        (bind(sc.row_map)?, &[m_tot]),
-                        (bind(sc.slot_map)?, &[4, kr, rows]),
-                        (bind(sc.rw_sorted)?, &[kr, rows]),
-                        (bind(sc.slot_meta)?, &[4, vp.n_slots]),
-                    ],
-                    &[pack_hd, vp.n_slots],
-                    space_1d(1)?,
-                )?;
-                let np = nodes.len();
-                nodes.push(Node { op: Operation::Tpc(lp), after: vec![] });
-                np
-            };
-            down.push(plan_node);
-            let (g_sp, sp) = space_interleaved_24(m_tot)?;
-            let ls = l.launch(
-                K::V2Split2Row,
-                &[
-                    (bind(sc.z_lat)?, &[d_lat, rows]),
-                    (bind(sc.row_map)?, &[m_tot]),
-                    (bind(sc.slot_meta)?, &[4, vp.n_slots]),
-                    (bind(sc.a1_fp8)?, &[d_lat, 2 * m_tot]),
-                    (bind(sc.s_x)?, &[64, m_tot]),
-                ],
-                &[vp.h_shift | (g_sp << 8)],
-                sp,
-            )?;
-            let ns = nodes.len();
-            nodes.push(Node { op: Operation::Tpc(ls), after: down });
-            planned = Some(plan_node);
-            split_idx = Some(ns);
-        }
-
-        let hidden = bind(sc.s_h)?
-            .subspan(0, u64::from(s_cnt) * hidden_slot)
-            .map_err(|e| e.to_string())?;
-        let mut readers: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-        let mut used = [false; 2];
-        let mut turn = 0usize;
-        let mut tail_w1: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-        for dw in 0..w_cnt {
-            let first = (w0 + dw) * vp.w_exp;
-            let at = turn & 1;
-            turn += 1;
-            let bank = if at == 0 { sram_b0 } else { sram_b1 };
-            let mut after = std::mem::take(&mut readers[at]);
-            if !std::mem::replace(&mut used[at], true) {
-                if let Some(p) = planned.filter(|p| !after.contains(p)) {
-                    after.push(p);
-                }
-            }
-            let ld = l.launch(
-                K::V2DeqFp8W1,
-                &[
-                    (w1_codes_lo, &[256, d_lat / 2, v2_sp.w1_tiles_lo]),
-                    (w1_codes_hi, &[256, d_lat / 2, v2_sp.w1_tiles_hi]),
-                    (w1_dshifts, &[256, nblk1, v2_sp.w1_total_tiles]),
-                    (bind(sc.slot_meta)?, &[4, vp.n_slots]),
-                    (bank, &[256, bank_lines]),
-                ],
-                &[first, tiles1],
-                space_3d_balanced(tiles1, vp.w_exp, nblk1)?,
-            )?;
-            let nd = nodes.len();
-            nodes.push(Node { op: Operation::Tpc(ld), after });
-            let mut mme_after = vec![nd];
-            mme_after.extend(split_idx);
-            let mut prods = Vec::new();
-            let a1_all = bind(sc.a1_fp8)?;
-            for i in 0..vp.w_exp {
-                let a = a1_all
-                    .subspan(u64::from(first + i) * a1_slot, a1_slot)
-                    .map_err(|e| e.to_string())?;
-                let b = bank
-                    .subspan(u64::from(i) * vp.slot_bank_bytes, vp.slot_bank_bytes)
-                    .map_err(|e| e.to_string())?;
-                let c = hidden
-                    .subspan(u64::from(dw * vp.w_exp + i) * hidden_slot, hidden_slot)
-                    .map_err(|e| e.to_string())?;
-                let g = Fp32Gemm::fp8_143(
-                    2 * vp.slot_rows,
-                    d_lat,
-                    d_el,
-                    BLayout::Kn,
-                    Fp8Matrix::new(a.address(), a.bytes(), d_lat, 7),
-                    Fp8Matrix::new(b.address(), b.bytes(), d_el, 7),
-                    Fp32Matrix::new(c.address(), c.bytes(), d_el),
-                )
-                .map_err(|e| format!("forced w1 Fp32Gemm: {e:?}"))?;
-                let g = direct_dense::preserve_qualified_short_rows(g);
-                prods.push(nodes.len());
-                nodes.push(Node { op: Operation::Fp32(g), after: mme_after.clone() });
-            }
-            readers[at].clone_from(&prods);
-            tail_w1[(dw & 1) as usize] = prods;
-        }
-
-        let act_rows = s_cnt * vp.slot_rows;
-        let line_slice = |sl: SpanSlice| {
-            bind(sl)?.subspan(u64::from(s0 * vp.slot_rows) * 256, u64::from(act_rows) * 256)
-                .map_err(|e| e.to_string())
-        };
-        let a2_span = bind(sc.s_a2)?
-            .subspan(u64::from(s0) * a2_slot, u64::from(s_cnt) * a2_slot)
-            .map_err(|e| e.to_string())?;
-        let (ga, sp_a) = space_interleaved_24(act_rows)?;
-        let la = l.launch(
-            K::V2Relu2Split,
-            &[
-                (hidden, &[64, (hidden.bytes() / 256) as u32]),
-                (v2_sp.w1_r1_scale, &[256, v2_sp.w1_total_tiles]),
-                (line_slice(sc.s_x)?, &[64, act_rows]),
-                (bind(sc.slot_meta)?, &[4, vp.n_slots]),
-                (a2_span, &[256, (a2_span.bytes() / 256) as u32]),
-                (line_slice(sc.s_a)?, &[64, act_rows]),
-            ],
-            &[cfg.clamp_scale.to_bits(), s0, vp.h_shift | (ga << 8) | (d_el << 16)],
-            sp_a,
-        )?;
-        let na = nodes.len();
-        nodes.push(Node { op: Operation::Tpc(la), after: tail_w1.concat() });
-
-        let mut tail_w2: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-        let bm_dim0 = nblk2 / 4 + n_w2_chunks;
-        for dw in 0..w_cnt {
-            let first = (w0 + dw) * vp.w_exp;
-            let at = turn & 1;
-            turn += 1;
-            let bank = if at == 0 { sram_b0 } else { sram_b1 };
-            let after = std::mem::take(&mut readers[at]);
-            let ld = l.launch(
-                K::V2DeqFp8W2,
-                &[
-                    (w2_codes_lo, &[256, v2_sp.w2_pairs_lo, tiles2]),
-                    (w2_codes_hi, &[256, v2_sp.w2_pairs_hi, tiles2]),
-                    (w2_dshifts, &[256, nblk2, tiles2, e_cnt]),
-                    (w2_blk_meta, &[bm_dim0, e_cnt]),
-                    (bind(sc.slot_meta)?, &[4, vp.n_slots]),
-                    (bank, &[256, bank_lines]),
-                ],
-                &[first, d_el | (ch_shift << 16)],
-                space_3d_balanced(tiles2, vp.w_exp, n_w2_chunks)?,
-            )?;
-            let nd = nodes.len();
-            nodes.push(Node { op: Operation::Tpc(ld), after });
-            let mut prods = Vec::new();
-            let a2_all = bind(sc.s_a2)?;
-            let sy_all = bind(sc.s_y)?;
-            for i in 0..vp.w_exp {
-                let a = a2_all
-                    .subspan(u64::from(first + i) * a2_slot, a2_slot)
-                    .map_err(|e| e.to_string())?;
-                let b = bank
-                    .subspan(u64::from(i) * vp.slot_bank_bytes, vp.slot_bank_bytes)
-                    .map_err(|e| e.to_string())?;
-                let c = sy_all
-                    .subspan(u64::from(first + i) * out_slot, out_slot)
-                    .map_err(|e| e.to_string())?;
-                let g = Fp32Gemm::fp8_143(
-                    2 * vp.slot_rows,
-                    d_el,
-                    d_lat,
-                    BLayout::Kn,
-                    Fp8Matrix::new(a.address(), a.bytes(), d_el, 7),
-                    Fp8Matrix::new(b.address(), b.bytes(), d_lat, 7),
-                    Fp32Matrix::new(c.address(), c.bytes(), d_lat),
-                )
-                .map_err(|e| format!("forced w2 Fp32Gemm: {e:?}"))?;
-                let g = direct_dense::preserve_qualified_short_rows(g);
-                prods.push(nodes.len());
-                nodes.push(Node { op: Operation::Fp32(g), after: vec![nd, na] });
-            }
-            readers[at].clone_from(&prods);
-            tail_w2[(dw & 1) as usize] = prods;
-        }
-        if with_post {
-            emit_post(nodes, l, &tail_w2.concat())?;
-        }
-        Ok(())
-    };
-
-    let n_chunks = vp.n_chunks();
-    let mut dags = Vec::with_capacity(n_chunks as usize + usize::from(n_chunks > 1));
-    let reuse = [sram_b0, sram_b1];
-    for ch in 0..n_chunks {
-        let s0 = ch * vp.c_slots;
-        let s_cnt = vp.c_slots.min(vp.n_slots - s0);
-        let w0 = s0 / vp.w_exp;
-        let w_cnt = s_cnt / vp.w_exp;
-        let dag = session
-            .prepare_tiled_windows_reusing(&reuse, |b| {
-                let l = SessionLauncher { binder: b, kernels };
-                let mut nodes = Vec::new();
-                emit_chunk(&mut nodes, &l, s0, s_cnt, w0, w_cnt, ch == 0, n_chunks == 1)
-                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-                b.with_tiled_reuse(nodes, &reuse)
-                    .map_err(|e| -> Box<dyn std::error::Error> { format!("forced chunk reuse: {e:?}").into() })
-            })
-            .map_err(|e| format!("prepare forced chunk {ch}: {e}"))?;
-        dags.push(dag);
+    let st = compare_bf16_vs_f32(out_words, want)?;
+    if st.nans != 0 || st.cos < 0.9990 {
+        return Err(format!(
+            "{tag} N1 ref check FAILED: cos={:.6} rel_l2={:.5} max_abs={:.5} nans={}",
+            st.cos, st.rel_l2, st.max_abs, st.nans
+        ));
     }
-    if n_chunks > 1 {
-        let dag = session
-            .prepare_tiled_windows_reusing(&[], |b| {
-                let l = SessionLauncher { binder: b, kernels };
-                let mut nodes = Vec::new();
-                emit_post(&mut nodes, &l, &[])
-                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-                b.with_tiled_reuse(nodes, &[])
-                    .map_err(|e| -> Box<dyn std::error::Error> { format!("forced post reuse: {e:?}").into() })
-            })
-            .map_err(|e| format!("prepare forced post: {e}"))?;
-        dags.push(dag);
-    }
-
-    let run_res = (|| -> Result<(Vec<u16>, f64), String> {
-        let refs: Vec<&PreparedDag> = dags.iter().collect();
-        session
-            .run_sequence_streamed(&refs)
-            .map_err(|e| format!("forced replay run: {e}"))?;
-        let got = bytes_to_u16s(&download(session, buf, bump, s_out)?);
-        let (sh, lg) = if rows <= 8 { (4, 20) } else { (1, 3) };
-        let us = time_streamed_seq_delta_us(session, &refs, sh, lg)?;
-        Ok((got, us))
-    })();
-    let mut rel_err = Ok(());
-    for d_sub in dags {
-        if let Err(e) = session.release(d_sub) {
-            rel_err = Err(format!("release forced dag: {e}"));
-        }
-    }
-    let out = run_res?;
-    rel_err?;
-    Ok(out)
+    Ok(format!("pass(cos={:.6},rel_l2={:.5})", st.cos, st.rel_l2))
 }
 
 /// Entrypoint for `--nc-direct-check v2-route-census:<spec> <kernels_dir> <model_dir> <h6_path>`.
@@ -663,16 +427,12 @@ pub fn run_v2_route_census(
     args_spec: &str,
     h6_path: &Path,
 ) -> Result<(), String> {
+    // Perform all host-side validation BEFORE opening any card.
     let cli = parse_route_census_cli_spec(args_spec)?;
     let flash_dir = cli.flash_dir.as_deref().unwrap_or(model_dir);
     let ref_dir = cli.ref_dir.as_deref().ok_or(
         "v2-route-census requires ref=<ref_dir> containing prefill_block_XX_{streams_out,mixer_out}.npy (or decode_00_block_*)",
     )?;
-    if let Some(out) = &cli.out_dir {
-        fs::create_dir_all(out)
-            .map_err(|e| format!("create out dir {}: {e}", out.display()))?;
-    }
-
     let replay_dump = match &cli.replay_path {
         Some(path) => {
             let (snap, census) = load_and_validate_dump_file(path)?;
@@ -686,6 +446,67 @@ pub fn run_v2_route_census(
         }
         None => None,
     };
+
+    let spec = NemoChonkSpec::from_dir(flash_dir).map_err(|e| format!("spec: {e}"))?;
+    let ckpt_idx_digest = checkpoint_index_digest(flash_dir)?;
+    let mut ref_by_block: BTreeMap<usize, BlockRefData> = BTreeMap::new();
+    for &blk_idx in &cli.blocks {
+        let blk = spec
+            .blocks
+            .get(blk_idx)
+            .ok_or_else(|| format!("block index {blk_idx} out of range"))?;
+        let cfg = MoeBlockConfig::from_block(&spec, blk)?;
+        let ref_data = load_block_ref_rows(ref_dir, blk_idx, cfg.dim, cfg.num_streams)?;
+        if let Some((dump_snap, _)) = &replay_dump {
+            let t = cli.rows[0];
+            let eff_slot_h = if t <= 8 { 32.min(cli.slot_h) } else { cli.slot_h };
+            let want_slot_rows = eff_slot_h.min(t.next_power_of_two());
+            if dump_snap.meta.block_idx != blk_idx
+                || dump_snap.meta.rows != t
+                || dump_snap.meta.slot_rows != want_slot_rows
+                || dump_snap.meta.num_experts != cfg.num_experts
+                || dump_snap.meta.top_k != cfg.top_k
+                || dump_snap.meta.d_lat != cfg.latent_dim
+                || dump_snap.meta.d_exp_orig != cfg.expert_hidden_dim
+            {
+                return Err(format!(
+                    "replay dump mismatch vs blk={blk_idx:02} T={t} H={want_slot_rows} (dump has blk={} T={} H={} E={} K={} d_lat={} d_exp={})",
+                    dump_snap.meta.block_idx,
+                    dump_snap.meta.rows,
+                    dump_snap.meta.slot_rows,
+                    dump_snap.meta.num_experts,
+                    dump_snap.meta.top_k,
+                    dump_snap.meta.d_lat,
+                    dump_snap.meta.d_exp_orig,
+                ));
+            }
+            if let Some(vr) = cli.valid_rows {
+                if vr != dump_snap.meta.valid_rows {
+                    return Err(format!(
+                        "replay CLI valid_rows={vr} differs from dump valid_rows={}",
+                        dump_snap.meta.valid_rows
+                    ));
+                }
+            }
+            let (bi_buf, mx_buf, _) = build_tiled_inputs(&ref_data, t, cfg.dim, cfg.num_streams);
+            let bi_sha = sha256_bytes_hex(&bi_buf);
+            let mx_sha = sha256_bytes_hex(&mx_buf);
+            if bi_sha != dump_snap.meta.input_bi_sha256 || mx_sha != dump_snap.meta.input_mx_sha256 {
+                return Err(format!(
+                    "replay input digest mismatch for blk={blk_idx:02} T={t}: dump(bi={}, mx={}) != ref(bi={}, mx={})",
+                    &dump_snap.meta.input_bi_sha256[..16],
+                    &dump_snap.meta.input_mx_sha256[..16],
+                    &bi_sha[..16],
+                    &mx_sha[..16],
+                ));
+            }
+        }
+        ref_by_block.insert(blk_idx, ref_data);
+    }
+
+    if let Some(out) = &cli.out_dir {
+        fs::create_dir_all(out).map_err(|e| format!("create out dir {}: {e}", out.display()))?;
+    }
 
     let _grant = direct_owner::acquire(None)?;
     let live_rep = LiveReporter::for_active_device(flash_dir);
@@ -707,16 +528,10 @@ pub fn run_v2_route_census(
     let mut session = routes::opened(raw_session).map_err(|e| format!("routes::opened: {e}"))?;
 
     let res = (|| -> Result<(), String> {
+        session.set_mme_report_limit(MME_REPORT_LIMIT).map_err(|e| format!("{e}"))?;
+        session.set_mme_completion_reports(true).map_err(|e| format!("{e}"))?;
         session
-            .set_mme_report_limit(MME_REPORT_LIMIT)
-            .map_err(|e| format!("{e}"))?;
-        session
-            .set_mme_completion_reports(true)
-            .map_err(|e| format!("{e}"))?;
-        session
-            .install_h6(
-                &Coefficients::verify(H6_VERSION, &h6_bytes).map_err(|e| format!("{e}"))?,
-            )
+            .install_h6(&Coefficients::verify(H6_VERSION, &h6_bytes).map_err(|e| format!("{e}"))?)
             .map_err(|e| format!("{e}"))?;
         let kernels = texts.stage(&mut session).map_err(|e| e.to_string())?;
         let buf = session
@@ -733,7 +548,6 @@ pub fn run_v2_route_census(
             None
         };
 
-        let spec = NemoChonkSpec::from_dir(flash_dir).map_err(|e| format!("spec: {e}"))?;
         let store = SafetensorsStore::open(flash_dir).map_err(|e| format!("store: {e}"))?;
         let max_t = *cli.rows.iter().max().unwrap_or(&1024);
 
@@ -762,10 +576,7 @@ pub fn run_v2_route_census(
 
         for &blk_idx in &cli.blocks {
             live_rep.set_phase("census", &format!("blk {blk_idx:02}"));
-            let blk = spec
-                .blocks
-                .get(blk_idx)
-                .ok_or_else(|| format!("block index {blk_idx} out of range"))?;
+            let blk = &spec.blocks[blk_idx];
             let cfg = MoeBlockConfig::from_block(&spec, blk)?;
             let base_plan = MoeWeightsPlan::from_block(&spec, blk)?;
             let scan = scan_moe_live_weights(&base_plan, blk, &store)?;
@@ -783,21 +594,35 @@ pub fn run_v2_route_census(
             )?;
             let (mw, v2_sp) = v2_plan.bind(s_mw)?;
             let ovf_idx = bytes_to_i32s(&download(&mut session, buf, &bump, v2_sp.w2_ovf_idx)?);
+            let exp_meta = bytes_to_i32s(&download(&mut session, buf, &bump, v2_sp.exp_meta)?);
+            let ckpt_digest = block_checkpoint_digest(&ckpt_idx_digest, blk_idx, &v2_plan, &exp_meta, &ovf_idx);
+            if let Some((dump_snap, _)) = &replay_dump {
+                if dump_snap.meta.checkpoint_digest != ckpt_digest
+                    || dump_snap.meta.d_exp_live != v2_sp.d_exp_live
+                {
+                    return Err(format!(
+                        "replay checkpoint/packer digest mismatch for blk={blk_idx:02}: dump(ckpt={}, d_exp_live={}) != loaded(ckpt={}, d_exp_live={})",
+                        &dump_snap.meta.checkpoint_digest[..16],
+                        dump_snap.meta.d_exp_live,
+                        &ckpt_digest[..16],
+                        v2_sp.d_exp_live,
+                    ));
+                }
+            }
 
-            let (pool_bi, pool_mx, has_prefill) =
-                load_block_ref_rows(ref_dir, blk_idx, cfg.dim, cfg.num_streams)?;
+            let ref_data = &ref_by_block[&blk_idx];
             let row_elems = (cfg.dim as usize) * (cfg.num_streams as usize);
             let row_bytes = row_elems * 2;
-
             let s_bi_all = bump.alloc(u64::from(max_t) * row_bytes as u64)?;
             let s_mx_all = bump.alloc(u64::from(max_t) * u64::from(cfg.dim) * 2)?;
             let s_pm_all = bump.alloc(u64::from(max_t) * row_bytes as u64)?;
             let s_out_all = bump.alloc(u64::from(max_t) * row_bytes as u64)?;
-            let sc_max = WideMoeScratchLayout::max_bytes_for_v2(
+            let sc_max = WideMoeScratchLayout::max_bytes_for_v2_slot_h(
                 &cfg,
                 max_t,
                 false,
                 v2_sp.d_exp_live,
+                cli.slot_h,
             )?;
             let s_sc = bump.alloc(sc_max)?;
 
@@ -808,30 +633,22 @@ pub fn run_v2_route_census(
             upload_spec_f32_vec(&mut session, buf, &bump, s_mrl, &store, &mixer_wr.retention_logit)?;
 
             println!(
-                "[v2-route-census] blk={blk_idx:02} ckpt_layer={:?} d_exp={}->{} ovf_blks={} ovf_entries={} ref_rows={} has_prefill={has_prefill}",
+                "[v2-route-census] blk={blk_idx:02} ckpt_layer={:?} d_exp={}->{} ovf_blks={} ovf_entries={} ref_rows={} has_prefill={} ckpt_sha={}",
                 blk.ffn_ckpt_layer,
                 cfg.expert_hidden_dim,
                 v2_sp.d_exp_live,
                 up.w2_ovf_blks,
                 up.w2_ovf_entries,
-                pool_bi.len(),
+                ref_data.pool_bi.len(),
+                ref_data.has_prefill,
+                &ckpt_digest[..16],
             );
 
             for &t in &cli.rows {
-                let input_source = if !has_prefill {
-                    "decode_row_repeated"
-                } else if (t as usize) <= pool_bi.len() {
-                    "ref_exact"
-                } else {
-                    "ref_tiled_unrotated"
-                };
-                let mut bi_buf = Vec::with_capacity((t as usize) * row_bytes);
-                let mut mx_buf = Vec::with_capacity((t as usize) * (cfg.dim as usize) * 2);
-                for r in 0..(t as usize) {
-                    let sr = r % pool_bi.len();
-                    bi_buf.extend_from_slice(&pool_bi[sr]);
-                    mx_buf.extend_from_slice(&pool_mx[sr]);
-                }
+                let (bi_buf, mx_buf, input_source) =
+                    build_tiled_inputs(ref_data, t, cfg.dim, cfg.num_streams);
+                let bi_sha = sha256_bytes_hex(&bi_buf);
+                let mx_sha = sha256_bytes_hex(&mx_buf);
                 let s_bi = s_bi_all.subspan(0, bi_buf.len() as u64).map_err(|e| e.to_string())?;
                 let s_mx = s_mx_all.subspan(0, mx_buf.len() as u64).map_err(|e| e.to_string())?;
                 let s_pm = s_pm_all.subspan(0, bi_buf.len() as u64).map_err(|e| e.to_string())?;
@@ -883,7 +700,12 @@ pub fn run_v2_route_census(
                         cli.slot_h,
                     )?
                 };
-                let (vp, sc, _) = sched.v2.unwrap();
+                let (vp, _, _) = sched.v2.unwrap();
+                if vp.paired {
+                    return Err(
+                        "v2-route-census does not support paired overlap schedules (unset GAUDIUM_NEMO_V2_OVERLAP)".into(),
+                    );
+                }
                 let wants_compact_here =
                     cli.dispatch == RouteDispatchMode::Compact && t >= V2_COMPACT_MIN_ROWS;
                 if wants_compact_here && !sched.has_v2_compact() {
@@ -893,16 +715,8 @@ pub fn run_v2_route_census(
                     ));
                 }
 
-                // Clear routing and output buffers before launching so stale bytes cannot pass.
-                let bind = |sl: SpanSlice| sl.bind(sched.scratch);
-                zero_span(&mut session, buf, &bump, bind(sc.row_map)?)?;
-                zero_span(&mut session, buf, &bump, bind(sc.slot_map)?)?;
-                zero_span(&mut session, buf, &bump, bind(sc.slot_meta)?)?;
-                zero_span(&mut session, buf, &bump, bind(sc.rw_sorted)?)?;
-                if let Some(h) = sc.hist {
-                    zero_span(&mut session, buf, &bump, bind(h)?)?;
-                }
-                zero_span(&mut session, buf, &bump, s_out)?;
+                // Poison ALL writable scratch, compact route words, and output BEFORE launching.
+                poison_v2_trial_state(&mut session, buf, &bump, routes_opt.as_ref(), &sched, s_out)?;
 
                 let mut dags = Vec::with_capacity(sched.program_count());
                 for pi in 0..sched.program_count() {
@@ -910,15 +724,60 @@ pub fn run_v2_route_census(
                         &mut session, &kernels, pi, &cfg, &mw, s_bi, s_pm, s_out,
                     )?);
                 }
-                let run_res = (|| -> Result<(Vec<u16>, f64), String> {
+                // Run once, download output AND routing tables BEFORE timing repeats.
+                let run_res = (|| -> Result<(Vec<u16>, V2RouteSnapshot, f64), String> {
                     let refs: Vec<&PreparedDag> = dags.iter().collect();
                     session
                         .run_sequence_streamed(&refs)
                         .map_err(|e| format!("blk {blk_idx:02} T={t} run: {e}"))?;
                     let out = bytes_to_u16s(&download(&mut session, buf, &bump, s_out)?);
+                    let out_sha = sha256_u16_hex(&out);
+                    let compact_layout = sched.v2_compact_route_info().map(|(_, _, _, cw, c1, c2)| {
+                        RouteCompactLayout { c_waves: cw, w1_cols: c1, w2_cols: c2 }
+                    });
+                    let eff_dispatch = if compact_layout.is_some() {
+                        RouteDispatchMode::Compact
+                    } else {
+                        RouteDispatchMode::Static
+                    };
+                    let meta = V2RouteMeta {
+                        schema_version: ROUTE_CENSUS_SCHEMA_VERSION,
+                        block_idx: blk_idx,
+                        checkpoint_layer: blk.ffn_ckpt_layer,
+                        rows: t,
+                        valid_rows: cli.valid_rows.unwrap_or(t),
+                        num_experts: cfg.num_experts,
+                        top_k: cfg.top_k,
+                        slot_rows: vp.slot_rows,
+                        n_slots: vp.n_slots,
+                        w_exp: vp.w_exp,
+                        d_lat: vp.d_lat,
+                        d_exp_orig: vp.d_exp_orig,
+                        d_exp_live: vp.d_exp_live,
+                        dispatch_mode: eff_dispatch,
+                        route_source: RouteSource::Routed,
+                        compact: compact_layout,
+                        input_source: input_source.to_string(),
+                        ref_rows_available: ref_data.pool_bi.len() as u32,
+                        checkpoint_digest: ckpt_digest.clone(),
+                        input_bi_sha256: bi_sha.clone(),
+                        input_mx_sha256: mx_sha.clone(),
+                        output_sha256: out_sha,
+                        experiment: cli.experiment.clone(),
+                        build: env!("CARGO_PKG_VERSION").to_string(),
+                    };
+                    let snap = download_v2_snapshot(
+                        &mut session,
+                        buf,
+                        &bump,
+                        routes_opt.as_ref(),
+                        &sched,
+                        exp_meta.clone(),
+                        meta,
+                    )?;
                     let (sh, lg) = if t <= 8 { (4, 20) } else { (1, 3) };
                     let us = time_streamed_seq_delta_us(&mut session, &refs, sh, lg)?;
-                    Ok((out, us))
+                    Ok((out, snap, us))
                 })();
                 let mut rel_err = Ok(());
                 for d_sub in dags {
@@ -926,50 +785,19 @@ pub fn run_v2_route_census(
                         rel_err = Err(format!("release dag: {e}"));
                     }
                 }
-                let (out_routed, stream_us) = run_res?;
+                let (out_routed, snap, stream_us) = run_res?;
                 rel_err?;
 
                 let nonfinite = out_routed.iter().filter(|&&b| !bf16_to_f32(b).is_finite()).count();
                 if nonfinite != 0 {
                     return Err(format!("blk {blk_idx:02} T={t}: {nonfinite} non-finite output elements"));
                 }
-                let out_sha = sha256_u16_hex(&out_routed);
-                let compact_layout = sched.v2_compact_route_info().map(|(_, _, cw, c1, c2)| {
-                    RouteCompactLayout { c_waves: cw, w1_cols: c1, w2_cols: c2 }
-                });
-                let eff_dispatch = if compact_layout.is_some() {
-                    RouteDispatchMode::Compact
-                } else {
-                    RouteDispatchMode::Static
-                };
-                let meta = V2RouteMeta {
-                    schema_version: ROUTE_CENSUS_SCHEMA_VERSION,
-                    block_idx: blk_idx,
-                    checkpoint_layer: blk.ffn_ckpt_layer,
-                    rows: t,
-                    valid_rows: cli.valid_rows.unwrap_or(t),
-                    num_experts: cfg.num_experts,
-                    top_k: cfg.top_k,
-                    slot_rows: vp.slot_rows,
-                    n_slots: vp.n_slots,
-                    w_exp: vp.w_exp,
-                    d_lat: vp.d_lat,
-                    d_exp_orig: vp.d_exp_orig,
-                    d_exp_live: vp.d_exp_live,
-                    dispatch_mode: eff_dispatch,
-                    route_source: RouteSource::Routed,
-                    compact: compact_layout,
-                    input_source: input_source.to_string(),
-                    experiment: cli.experiment.clone(),
-                    build: env!("CARGO_PKG_VERSION").to_string(),
-                };
-                let snap = download_v2_snapshot(
-                    &mut session,
-                    buf,
-                    &bump,
-                    routes_opt.as_ref(),
-                    &sched,
-                    meta,
+                let ref_status = check_ref_output(
+                    &format!("blk={blk_idx:02} T={t}"),
+                    &out_routed,
+                    t,
+                    row_elems,
+                    ref_data,
                 )?;
                 let census = validate_v2_route_snapshot(&snap, Some(&ovf_idx))
                     .map_err(|e| format!("blk {blk_idx:02} T={t} route validation FAILED: {e}"))?;
@@ -982,9 +810,10 @@ pub fn run_v2_route_census(
                         |e| format!("e{}:cnt={}evals={}", e.expert_id, e.useful_count, e.total_entry_evals),
                     );
                 println!(
-                    "  [PASS] blk={blk_idx:02} T={t:<4} H={:<2} disp={:<7} D={:<3} max={:<4}(e{:<3}) S={}/{}/{} dup_pairs={} ovf_hits={} ovf_evals={} top_ovf={} stream_us={stream_us:.1} out_sha={}",
+                    "  [PASS] blk={blk_idx:02} T={t:<4} H={:<2} disp={:<7} src={} D={:<3} max={:<4}(e{:<3}) S={}/{}/{} dup_pairs={} ovf_hits={} ovf_evals={} top_ovf={} ref_out={ref_status} stream_us={stream_us:.1} out_sha={}",
                     vp.slot_rows,
-                    eff_dispatch.as_str(),
+                    snap.meta.dispatch_mode.as_str(),
+                    input_source,
                     census.distinct_experts_useful,
                     census.max_expert_count_useful,
                     census.max_expert_id_useful,
@@ -995,7 +824,7 @@ pub fn run_v2_route_census(
                     census.correction_hits.as_ref().map_or(0, |c| c.total_group_hits),
                     census.correction_hits.as_ref().map_or(0, |c| c.total_entry_evals),
                     top_ovf,
-                    &out_sha[..16],
+                    &snap.meta.output_sha256[..16],
                 );
                 if let Some(f) = census_file.as_mut() {
                     writeln!(f, "{}", census.to_json_line())
@@ -1004,92 +833,138 @@ pub fn run_v2_route_census(
                 if cli.mode == RouteCaptureMode::Full {
                     if let Some(dir) = &cli.out_dir {
                         let p = dir.join(format!(
-                            "route_blk{blk_idx:02}_t{t:04}_{}.json",
-                            eff_dispatch.as_str()
+                            "route_blk{blk_idx:02}_t{t:04}_h{}_{}.json",
+                            vp.slot_rows,
+                            snap.meta.dispatch_mode.as_str()
                         ));
-                        write_dump_file(&p, &snap)?;
+                        write_dump_file_new(&p, &snap)?;
                     }
                 }
 
-                if let Some((dump_snap, _)) = &replay_dump {
-                    if dump_snap.meta.block_idx != blk_idx
-                        || dump_snap.meta.rows != t
-                        || dump_snap.meta.slot_rows != vp.slot_rows
-                        || dump_snap.meta.num_experts != cfg.num_experts
-                        || dump_snap.meta.top_k != cfg.top_k
-                        || dump_snap.meta.d_lat != cfg.latent_dim
-                        || dump_snap.meta.d_exp_orig != cfg.expert_hidden_dim
-                        || dump_snap.meta.d_exp_live != vp.d_exp_live
-                    {
-                        return Err(format!(
-                            "replay dump mismatch vs blk={blk_idx:02} T={t} H={} (dump has blk={} T={} H={} E={} K={} d_lat={} d_exp={}/{})",
-                            vp.slot_rows,
-                            dump_snap.meta.block_idx,
-                            dump_snap.meta.rows,
-                            dump_snap.meta.slot_rows,
-                            dump_snap.meta.num_experts,
-                            dump_snap.meta.top_k,
-                            dump_snap.meta.d_lat,
-                            dump_snap.meta.d_exp_orig,
-                            dump_snap.meta.d_exp_live,
-                        ));
-                    }
+                if let Some((dump_snap, dump_census)) = &replay_dump {
                     let forced_rw = dump_snap.rw_in.as_deref().unwrap();
-                    let (out_forced, forced_us) = run_forced_v2_replay(
-                        &mut session,
-                        &kernels,
-                        buf,
-                        &bump,
-                        &cfg,
-                        &mw,
-                        v2_sp,
-                        &sched,
-                        sram_arena,
-                        s_bi,
-                        s_pm,
-                        s_out,
-                        &dump_snap.ids,
-                        forced_rw,
-                    )?;
-                    let forced_meta = V2RouteMeta {
-                        route_source: RouteSource::Forced,
-                        dispatch_mode: RouteDispatchMode::Static,
-                        compact: None,
-                        ..snap.meta.clone()
-                    };
-                    let forced_snap = download_v2_snapshot(
-                        &mut session,
-                        buf,
-                        &bump,
-                        None,
-                        &sched,
-                        forced_meta,
-                    )?;
+                    let ids_match = snap.ids == dump_snap.ids;
+                    let rw_in_match = f32_bits_equal(snap.rw_in.as_deref(), Some(forced_rw));
+                    let routes_match = ids_match && rw_in_match;
+
+                    // Poison ALL writable scratch, compact route words, and output BEFORE forced replay.
+                    poison_v2_trial_state(&mut session, buf, &bump, routes_opt.as_ref(), &sched, s_out)?;
+                    let (_, sc, _) = sched.v2.unwrap();
+                    let bind = |sl: SpanSlice| sl.bind(sched.scratch);
+                    upload(&mut session, buf, &bump, bind(sc.ids)?, &i32s_to_bytes(&dump_snap.ids))?;
+                    upload(&mut session, buf, &bump, bind(sc.rw_in)?, &f32s_to_bytes(forced_rw))?;
+
+                    let mut fdags = Vec::with_capacity(sched.program_count());
+                    for pi in 0..sched.program_count() {
+                        fdags.push(sched.prepare_forced_v2_program(
+                            &mut session, &kernels, pi, &cfg, &mw, s_bi, s_pm, s_out,
+                        )?);
+                    }
+                    let frep = (|| -> Result<(Vec<u16>, V2RouteSnapshot, f64), String> {
+                        let refs: Vec<&PreparedDag> = fdags.iter().collect();
+                        session
+                            .run_sequence_streamed(&refs)
+                            .map_err(|e| format!("forced replay run: {e}"))?;
+                        let out = bytes_to_u16s(&download(&mut session, buf, &bump, s_out)?);
+                        let out_sha = sha256_u16_hex(&out);
+                        let forced_meta = V2RouteMeta {
+                            route_source: RouteSource::Forced,
+                            output_sha256: out_sha,
+                            ..snap.meta.clone()
+                        };
+                        let fsnap = download_v2_snapshot(
+                            &mut session,
+                            buf,
+                            &bump,
+                            routes_opt.as_ref(),
+                            &sched,
+                            exp_meta.clone(),
+                            forced_meta,
+                        )?;
+                        let (sh, lg) = if t <= 8 { (4, 20) } else { (1, 3) };
+                        let us = time_streamed_seq_delta_us(&mut session, &refs, sh, lg)?;
+                        Ok((out, fsnap, us))
+                    })();
+                    let mut frel_err = Ok(());
+                    for d_sub in fdags {
+                        if let Err(e) = session.release(d_sub) {
+                            frel_err = Err(format!("release forced dag: {e}"));
+                        }
+                    }
+                    let (out_forced, forced_snap, forced_us) = frep?;
+                    frel_err?;
+
                     let forced_census = validate_v2_route_snapshot(&forced_snap, Some(&ovf_idx))
                         .map_err(|e| format!("forced replay validation FAILED: {e}"))?;
                     if forced_snap.ids != dump_snap.ids
                         || forced_snap.slot_meta != dump_snap.slot_meta
                         || forced_snap.slot_map != dump_snap.slot_map
+                        || !f32_bits_equal(forced_snap.rw_sorted.as_deref(), dump_snap.rw_sorted.as_deref())
+                        || (dump_snap.meta.dispatch_mode == forced_snap.meta.dispatch_mode
+                            && forced_snap.route_words != dump_snap.route_words)
                     {
                         return Err("forced replay planner output differs from replay dump".into());
                     }
-                    let forced_sha = sha256_u16_hex(&out_forced);
+                    for s_idx in 0..forced_census.occupied_slots_actual as usize {
+                        let used = (forced_snap.slot_meta[s_idx * 4 + 3] as u32) & 0x7f;
+                        for j in 0..used as usize {
+                            let rg = s_idx * (vp.slot_rows as usize) + j;
+                            if forced_snap.row_map[rg] != dump_snap.row_map[rg] {
+                                return Err(format!(
+                                    "forced replay row_map[rg={rg}] differs from replay dump"
+                                ));
+                            }
+                        }
+                    }
+
                     let (diffs, first_diff) = first_u16_diff(&out_routed, &out_forced);
+                    let dump_out_match = forced_snap.meta.output_sha256 == dump_snap.meta.output_sha256;
                     let stats = compare_bf16_vs_f32(
                         &out_forced,
                         &out_routed.iter().map(|&x| bf16_to_f32(x)).collect::<Vec<_>>(),
                     )?;
-                    println!(
-                        "  [REPLAY] blk={blk_idx:02} T={t:<4} source=forced diffs={diffs} first_diff={first_diff:?} max_abs={:.6} rel_l2={:.6} cos={:.6} forced_us={forced_us:.1} routed_sha={} forced_sha={}",
+                    let (status, verified) = if !routes_match {
+                        ("different_routes", false)
+                    } else if diffs == 0 && dump_out_match {
+                        ("exact", true)
+                    } else {
+                        ("mismatch", false)
+                    };
+                    let mut rec = String::with_capacity(1024);
+                    let _ = write!(
+                        &mut rec,
+                        "{{\"record_type\":\"replay\",\"status\":\"{status}\",\"verified\":{verified},\"block_idx\":{blk_idx},\"rows\":{t},\"slot_rows\":{},\"dispatch_mode\":\"{}\",\"routes_match\":{routes_match},\"ids_match\":{ids_match},\"rw_in_match\":{rw_in_match},\"dump_out_match\":{dump_out_match},\"diffs\":{diffs},\"first_diff\":{},\"max_abs\":{:.6},\"rel_l2\":{:.6},\"cos\":{:.6},\"forced_us\":{forced_us:.3},\"dump_plan_digest\":\"{}\",\"dump_out_sha256\":\"{}\",\"routed_out_sha256\":\"{}\",\"forced_out_sha256\":\"{}\"}}",
+                        vp.slot_rows,
+                        snap.meta.dispatch_mode.as_str(),
+                        first_diff.map_or("null".into(), |i| i.to_string()),
                         stats.max_abs,
                         stats.rel_l2,
                         stats.cos,
-                        &out_sha[..16],
-                        &forced_sha[..16],
+                        dump_census.plan_digest,
+                        dump_snap.meta.output_sha256,
+                        snap.meta.output_sha256,
+                        forced_snap.meta.output_sha256,
+                    );
+                    println!(
+                        "  [REPLAY] blk={blk_idx:02} T={t:<4} status={status} verified={verified} routes_match={routes_match} dump_out_match={dump_out_match} diffs={diffs} first_diff={first_diff:?} max_abs={:.6} rel_l2={:.6} cos={:.6} forced_us={forced_us:.1} routed_sha={} forced_sha={}",
+                        stats.max_abs,
+                        stats.rel_l2,
+                        stats.cos,
+                        &snap.meta.output_sha256[..16],
+                        &forced_snap.meta.output_sha256[..16],
                     );
                     if let Some(f) = census_file.as_mut() {
                         writeln!(f, "{}", forced_census.to_json_line())
                             .map_err(|e| format!("write census.jsonl: {e}"))?;
+                        writeln!(f, "{rec}").map_err(|e| format!("write replay record: {e}"))?;
+                    }
+                    if status == "mismatch" {
+                        return Err(format!(
+                            "forced replay MISMATCH on matching routes: blk={blk_idx:02} T={t} diffs={diffs} first_diff={first_diff:?} dump_out_match={dump_out_match} routed_sha={} forced_sha={} dump_sha={}",
+                            snap.meta.output_sha256,
+                            forced_snap.meta.output_sha256,
+                            dump_snap.meta.output_sha256,
+                        ));
                     }
                 }
             }

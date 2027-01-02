@@ -2,9 +2,10 @@
 //!
 //! Pure host logic with zero card dependencies and zero runtime overhead when diagnostics are
 //! disabled. Reuses proved `crate::decisions::v2_moe_*` helpers for compact route words and wave
-//! offsets. Validates snapshots captured from already-drained V2 buffers (`ids`, `rw_in`,
-//! `rw_sorted`, `hist`, `row_map`, `slot_map`, `slot_meta`, optional `route_words`) against both
-//! structural invariants and a CPU reconstruction matching `kernels/tpc/v2_route_plan_gaudi2.c`.
+//! offsets. Validates snapshots captured from already-drained V2 buffers (`exp_meta`, `ids`,
+//! `rw_in`, `rw_sorted`, `hist`, `row_map`, `slot_map`, `slot_meta`, optional `route_words`)
+//! against all structural invariants and a CPU reconstruction matching
+//! `kernels/tpc/v2_route_plan_gaudi2.c`.
 
 use crate::decisions::{
     v2_moe_chunk_route_words, v2_moe_route_word, v2_moe_wave_route_off,
@@ -13,11 +14,11 @@ use crate::json::{parse_json, quote_json, JsonValue};
 use crate::sha256::Sha256;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Versioned schema for census records and full replayable route dumps.
-/// Readers reject any value other than this version.
 pub const ROUTE_CENSUS_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum slot count supported by `v2_route_plan_gaudi2.c`.
@@ -135,12 +136,17 @@ pub struct V2RouteMeta {
     pub route_source: RouteSource,
     pub compact: Option<RouteCompactLayout>,
     pub input_source: String,
+    pub ref_rows_available: u32,
+    pub checkpoint_digest: String,
+    pub input_bi_sha256: String,
+    pub input_mx_sha256: String,
+    pub output_sha256: String,
     pub experiment: String,
     pub build: String,
 }
 
 impl V2RouteMeta {
-    /// Checks geometry and capacity bounds matching `v2_route_plan_gaudi2.c` and Project Slither §9.1.
+    /// Checks geometry, capacity, and digest-format bounds matching `v2_route_plan_gaudi2.c` and §9.1.
     // TODO(proof #1217): validated dimensions keep n_slots <= 2048, top_k <= min(16, E),
     // E in 64..=512 multiple of 64, slot_rows power of two in 1..=64, and n_slots >= raw bound.
     pub fn validate_bounds(&self) -> Result<(), String> {
@@ -154,10 +160,7 @@ impl V2RouteMeta {
             return Err("rows must be > 0".into());
         }
         if self.valid_rows > self.rows {
-            return Err(format!(
-                "valid_rows {} exceeds rows {}",
-                self.valid_rows, self.rows
-            ));
+            return Err(format!("valid_rows {} exceeds rows {}", self.valid_rows, self.rows));
         }
         if self.num_experts == 0
             || self.num_experts > V2_ROUTE_MAX_EXPERTS
@@ -174,14 +177,8 @@ impl V2RouteMeta {
                 self.top_k, self.num_experts
             ));
         }
-        if self.slot_rows == 0
-            || self.slot_rows > 64
-            || !self.slot_rows.is_power_of_two()
-        {
-            return Err(format!(
-                "slot_rows {} must be a power of two in 1..=64",
-                self.slot_rows
-            ));
+        if self.slot_rows == 0 || self.slot_rows > 64 || !self.slot_rows.is_power_of_two() {
+            return Err(format!("slot_rows {} must be a power of two in 1..=64", self.slot_rows));
         }
         if self.d_lat == 0 || self.d_lat % 64 != 0 {
             return Err(format!("d_lat {} must be a positive multiple of 64", self.d_lat));
@@ -201,16 +198,10 @@ impl V2RouteMeta {
             return Err(format!("w_exp {} outside 1..=6", self.w_exp));
         }
         if self.n_slots == 0 || self.n_slots > V2_ROUTE_MAX_SLOTS {
-            return Err(format!(
-                "n_slots {} outside 1..={V2_ROUTE_MAX_SLOTS}",
-                self.n_slots
-            ));
+            return Err(format!("n_slots {} outside 1..={V2_ROUTE_MAX_SLOTS}", self.n_slots));
         }
         if self.n_slots % self.w_exp != 0 {
-            return Err(format!(
-                "n_slots {} is not divisible by w_exp {}",
-                self.n_slots, self.w_exp
-            ));
+            return Err(format!("n_slots {} is not divisible by w_exp {}", self.n_slots, self.w_exp));
         }
         let min_slots = required_min_slots(self.num_experts, self.top_k, self.rows, self.slot_rows)?;
         if self.n_slots < min_slots {
@@ -227,6 +218,16 @@ impl V2RouteMeta {
                 "pooled buffers for T={} m_total={m_total} exceed signed 32-bit byte limit",
                 self.rows
             ));
+        }
+        for (name, val) in [
+            ("checkpoint_digest", &self.checkpoint_digest),
+            ("input_bi_sha256", &self.input_bi_sha256),
+            ("input_mx_sha256", &self.input_mx_sha256),
+            ("output_sha256", &self.output_sha256),
+        ] {
+            if !is_sha256_hex(val) {
+                return Err(format!("field {name:?} must be 64 lowercase hex chars, got {val:?}"));
+            }
         }
         match (self.dispatch_mode, self.compact) {
             (RouteDispatchMode::Compact, None) => {
@@ -271,9 +272,7 @@ pub fn required_min_slots(
     rows: u32,
     slot_rows: u32,
 ) -> Result<u32, String> {
-    let kt = top_k
-        .checked_mul(rows)
-        .ok_or("required_min_slots K*T overflow")?;
+    let kt = top_k.checked_mul(rows).ok_or("required_min_slots K*T overflow")?;
     let d_max = num_experts.min(kt);
     if rows <= slot_rows {
         Ok(d_max)
@@ -286,6 +285,8 @@ pub fn required_min_slots(
 #[derive(Clone, Debug, PartialEq)]
 pub struct V2RouteSnapshot {
     pub meta: V2RouteMeta,
+    /// `i32 [4, E]`: `{w1_tile_base, tiles_w1, (p_base_w2<<1)|use_hi, l_live4}`.
+    pub exp_meta: Vec<i32>,
     /// `i32 [K, T]`: `ids[t * K + k]`.
     pub ids: Vec<i32>,
     /// Optional `f32 [K, T]` unsorted router weights passed into the planner.
@@ -311,6 +312,8 @@ pub struct ReconstructedRoutePlan {
     pub counts_useful: Vec<u32>,
     pub slot_expert: Vec<i32>,
     pub slot_used: Vec<u32>,
+    /// All four `slot_meta` words per slot, rebuilt verbatim from `exp_meta`.
+    pub slot_meta: Vec<i32>,
     /// `row_map[rg] = Some(t)` for active pooled rows, `None` for unused rows.
     pub row_map: Vec<Option<i32>>,
     /// `slot_map` packed as `i32 [4, K, T]`.
@@ -323,15 +326,10 @@ pub struct ReconstructedRoutePlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorrectionHitSummary {
     pub num_groups: usize,
-    /// Number of `(useful_row, winner, group)` triples where `ovf_count[g, e] > 0`.
     pub total_group_hits: u64,
-    /// Sum of `ovf_count[g, e]` over all `(useful_row, winner, group)` triples.
     pub total_entry_evals: u64,
-    /// Useful `(row, winner)` pairs hitting at least one overflow group in group `g`.
     pub hits_by_group: Vec<u64>,
-    /// Sum of `ovf_count[g, e]` over useful routes for group `g`.
     pub entries_by_group: Vec<u64>,
-    /// Top experts ranked by `(entry_evals desc, useful_count desc, expert_id asc)`.
     pub top_experts: Vec<ExpertCorrectionStat>,
 }
 
@@ -363,106 +361,16 @@ pub struct V2RouteCensus {
     pub occupied_slots_h64_useful: u32,
     pub occupied_slots_h32_physical: u32,
     pub occupied_slots_h64_physical: u32,
-    /// Unpack slot fills for W1 and W2 (equal to `occupied_slots_actual` when each occupied slot unpacks once).
     pub fills_w1: u32,
     pub fills_w2: u32,
-    /// Waves containing at least one occupied slot.
     pub active_waves: u32,
-    /// Non-null compact MME tiles across W1 and W2 when compact layout is present.
     pub non_null_tiles_w1: Option<u32>,
     pub non_null_tiles_w2: Option<u32>,
-    /// Adjacent identical occupied experts within the same wave (measures §9.2 `M-Group` pairs).
     pub same_wave_dup_pairs: u32,
     pub per_expert_useful: Vec<u32>,
     pub per_expert_physical: Vec<u32>,
     pub hist_groups: Option<usize>,
     pub correction_hits: Option<CorrectionHitSummary>,
-}
-
-/// Computes a stable SHA-256 hex digest over snapshot metadata and raw routing arrays.
-pub fn snapshot_digest_hex(snap: &V2RouteSnapshot) -> String {
-    let mut h = Sha256::new();
-    h.update(b"NCV2RC1\0");
-    h.update_u64(u64::from(snap.meta.schema_version));
-    h.update_u64(snap.meta.block_idx as u64);
-    h.update_u64(snap.meta.checkpoint_layer.map_or(u64::MAX, |v| v as u64));
-    for v in [
-        snap.meta.rows,
-        snap.meta.valid_rows,
-        snap.meta.num_experts,
-        snap.meta.top_k,
-        snap.meta.slot_rows,
-        snap.meta.n_slots,
-        snap.meta.w_exp,
-        snap.meta.d_lat,
-        snap.meta.d_exp_orig,
-        snap.meta.d_exp_live,
-    ] {
-        h.update_u64(u64::from(v));
-    }
-    h.update_str(snap.meta.dispatch_mode.as_str());
-    h.update_str(snap.meta.route_source.as_str());
-    if let Some(c) = snap.meta.compact {
-        h.update(&[1]);
-        h.update_u64(u64::from(c.c_waves));
-        h.update_u64(u64::from(c.w1_cols));
-        h.update_u64(u64::from(c.w2_cols));
-    } else {
-        h.update(&[0]);
-    }
-    h.update_u64(snap.ids.len() as u64);
-    for &x in &snap.ids {
-        h.update(&x.to_le_bytes());
-    }
-    if let Some(rw) = &snap.rw_in {
-        h.update(&[1]);
-        h.update_u64(rw.len() as u64);
-        for &x in rw {
-            h.update(&x.to_bits().to_le_bytes());
-        }
-    } else {
-        h.update(&[0]);
-    }
-    if let Some(rw) = &snap.rw_sorted {
-        h.update(&[1]);
-        h.update_u64(rw.len() as u64);
-        for &x in rw {
-            h.update(&x.to_bits().to_le_bytes());
-        }
-    } else {
-        h.update(&[0]);
-    }
-    if let Some(hist) = &snap.hist {
-        h.update(&[1]);
-        h.update_u64(hist.len() as u64);
-        for &x in hist {
-            h.update(&x.to_le_bytes());
-        }
-    } else {
-        h.update(&[0]);
-    }
-    h.update_u64(snap.row_map.len() as u64);
-    for &x in &snap.row_map {
-        h.update(&x.to_le_bytes());
-    }
-    h.update_u64(snap.slot_map.len() as u64);
-    for &x in &snap.slot_map {
-        h.update(&x.to_le_bytes());
-    }
-    h.update_u64(snap.slot_meta.len() as u64);
-    for &x in &snap.slot_meta {
-        h.update(&x.to_le_bytes());
-    }
-    if let Some(words) = &snap.route_words {
-        h.update(&[1]);
-        h.update_u64(words.len() as u64);
-        for &x in words {
-            h.update(&x.to_le_bytes());
-        }
-    } else {
-        h.update(&[0]);
-    }
-    hex_encode(&h.finalize())
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -473,18 +381,116 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex_encode(&h.finalize())
+}
+
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Computes a stable SHA-256 hex digest over all snapshot metadata and routing arrays.
+pub fn snapshot_digest_hex(snap: &V2RouteSnapshot) -> String {
+    let mut h = Sha256::new();
+    let m = &snap.meta;
+    h.update(b"NCV2RC2\0");
+    h.update_u64(u64::from(m.schema_version));
+    h.update_u64(m.block_idx as u64);
+    h.update_u64(m.checkpoint_layer.map_or(u64::MAX, |v| v as u64));
+    for v in [
+        m.rows,
+        m.valid_rows,
+        m.num_experts,
+        m.top_k,
+        m.slot_rows,
+        m.n_slots,
+        m.w_exp,
+        m.d_lat,
+        m.d_exp_orig,
+        m.d_exp_live,
+        m.ref_rows_available,
+    ] {
+        h.update_u64(u64::from(v));
+    }
+    for s in [
+        m.dispatch_mode.as_str(),
+        m.route_source.as_str(),
+        &m.input_source,
+        &m.checkpoint_digest,
+        &m.input_bi_sha256,
+        &m.input_mx_sha256,
+        &m.output_sha256,
+        &m.experiment,
+        &m.build,
+    ] {
+        h.update_u64(s.len() as u64);
+        h.update_str(s);
+    }
+    match m.compact {
+        Some(c) => {
+            h.update(&[1]);
+            for v in [c.c_waves, c.w1_cols, c.w2_cols] {
+                h.update_u64(u64::from(v));
+            }
+        }
+        None => h.update(&[0]),
+    }
+    hash_i32_slice(&mut h, &snap.exp_meta);
+    hash_i32_slice(&mut h, &snap.ids);
+    hash_opt_f32_bits(&mut h, snap.rw_in.as_deref());
+    hash_opt_f32_bits(&mut h, snap.rw_sorted.as_deref());
+    match &snap.hist {
+        Some(v) => {
+            h.update(&[1]);
+            hash_i32_slice(&mut h, v);
+        }
+        None => h.update(&[0]),
+    }
+    hash_i32_slice(&mut h, &snap.row_map);
+    hash_i32_slice(&mut h, &snap.slot_map);
+    hash_i32_slice(&mut h, &snap.slot_meta);
+    match &snap.route_words {
+        Some(v) => {
+            h.update(&[1]);
+            h.update_u64(v.len() as u64);
+            for &x in v {
+                h.update(&x.to_le_bytes());
+            }
+        }
+        None => h.update(&[0]),
+    }
+    hex_encode(&h.finalize())
+}
+
+fn hash_i32_slice(h: &mut Sha256, xs: &[i32]) {
+    h.update_u64(xs.len() as u64);
+    for &x in xs {
+        h.update(&x.to_le_bytes());
+    }
+}
+
+fn hash_opt_f32_bits(h: &mut Sha256, opt: Option<&[f32]>) {
+    match opt {
+        Some(xs) => {
+            h.update(&[1]);
+            h.update_u64(xs.len() as u64);
+            for &x in xs {
+                h.update(&x.to_bits().to_le_bytes());
+            }
+        }
+        None => h.update(&[0]),
+    }
+}
+
 /// Validates `ids` (bounds + per-row uniqueness) and returns `(counts_physical, counts_useful)`.
-fn validate_and_count_ids(
-    meta: &V2RouteMeta,
-    ids: &[i32],
-) -> Result<(Vec<u32>, Vec<u32>), String> {
+fn validate_and_count_ids(meta: &V2RouteMeta, ids: &[i32]) -> Result<(Vec<u32>, Vec<u32>), String> {
     let k = meta.top_k as usize;
     let t = meta.rows as usize;
     let e_cnt = meta.num_experts as usize;
     let valid_t = meta.valid_rows as usize;
-    let expected = t
-        .checked_mul(k)
-        .ok_or("ids element count overflow")?;
+    let expected = t.checked_mul(k).ok_or("ids element count overflow")?;
     if ids.len() != expected {
         return Err(format!("ids length {} != expected K*T={expected}", ids.len()));
     }
@@ -518,17 +524,37 @@ fn validate_and_count_ids(
     Ok((counts_phys, counts_useful))
 }
 
+/// Rebuilds the 4 `slot_meta` words for one occupied slot exactly like `v2_emit_slot_meta`.
+pub fn pack_slot_meta_words(exp_meta: &[i32], e: usize, used: u32) -> [i32; 4] {
+    let base = e * 4;
+    let tbase = exp_meta[base];
+    let tw1 = exp_meta[base + 1] as u32;
+    let p_hi = exp_meta[base + 2] as u32;
+    let l_live4 = exp_meta[base + 3] as u32;
+    let w2 = ((l_live4 << 16) | ((tw1 & 0x7fff) << 1) | (p_hi & 1)) as i32;
+    let w3 = (((p_hi >> 1) << 7) | (used & 0x7f)) as i32;
+    [e as i32, tbase, w2, w3]
+}
+
 /// Reconstructs the deterministic V2 route plan on CPU matching `kernels/tpc/v2_route_plan_gaudi2.c`.
 pub fn reconstruct_v2_route_plan(
     meta: &V2RouteMeta,
+    exp_meta: &[i32],
     ids: &[i32],
     rw_in: Option<&[f32]>,
 ) -> Result<ReconstructedRoutePlan, String> {
     meta.validate_bounds()?;
+    let e_cnt = meta.num_experts as usize;
+    if exp_meta.len() != 4 * e_cnt {
+        return Err(format!(
+            "exp_meta length {} != expected 4*E={}",
+            exp_meta.len(),
+            4 * e_cnt
+        ));
+    }
     let (counts_physical, counts_useful) = validate_and_count_ids(meta, ids)?;
     let k = meta.top_k as usize;
     let t = meta.rows as usize;
-    let e_cnt = meta.num_experts as usize;
     let h = meta.slot_rows as usize;
     let h_shift = meta.h_shift();
     let h_mask = h - 1;
@@ -538,17 +564,14 @@ pub fn reconstruct_v2_route_plan(
 
     if let Some(rw) = rw_in {
         if rw.len() != t * k {
-            return Err(format!(
-                "rw_in length {} != expected K*T={}",
-                rw.len(),
-                t * k
-            ));
+            return Err(format!("rw_in length {} != expected K*T={}", rw.len(), t * k));
         }
     }
 
     let mut base_slot = vec![0usize; e_cnt];
     let mut slot_expert = vec![-1i32; n_slots];
     let mut slot_used = vec![0u32; n_slots];
+    let mut slot_meta = vec![0i32; 4 * n_slots];
     let mut cur = 0usize;
     for e in 0..e_cnt {
         base_slot[e] = cur;
@@ -565,10 +588,16 @@ pub fn reconstruct_v2_route_plan(
         for off in 0..ns {
             let s = cur + off;
             let rem = cnt - (off << h_shift);
+            let used = rem.min(h) as u32;
             slot_expert[s] = e as i32;
-            slot_used[s] = rem.min(h) as u32;
+            slot_used[s] = used;
+            let words = pack_slot_meta_words(exp_meta, e, used);
+            slot_meta[s * 4..s * 4 + 4].copy_from_slice(&words);
         }
         cur += ns;
+    }
+    for s in cur..n_slots {
+        slot_meta[s * 4] = -1;
     }
 
     let mut fill = vec![0usize; e_cnt];
@@ -647,6 +676,7 @@ pub fn reconstruct_v2_route_plan(
         counts_useful,
         slot_expert,
         slot_used,
+        slot_meta,
         row_map,
         slot_map,
         rw_sorted,
@@ -740,14 +770,14 @@ pub fn compute_correction_hits(
     })
 }
 
-/// Validates a captured V2 route snapshot against all §7.2/§9.1 invariants and CPU reconstruction,
-/// returning the structured census record.
+/// Validates a captured V2 route snapshot against all §7.2/§9.1 invariants and CPU reconstruction
+/// (including all four words of every `slot_meta` entry), returning the structured census record.
 pub fn validate_v2_route_snapshot(
     snap: &V2RouteSnapshot,
     w2_ovf_idx: Option<&[i32]>,
 ) -> Result<V2RouteCensus, String> {
     let meta = &snap.meta;
-    let recon = reconstruct_v2_route_plan(meta, &snap.ids, snap.rw_in.as_deref())?;
+    let recon = reconstruct_v2_route_plan(meta, &snap.exp_meta, &snap.ids, snap.rw_in.as_deref())?;
     let k = meta.top_k as usize;
     let t = meta.rows as usize;
     let e_cnt = meta.num_experts as usize;
@@ -755,12 +785,8 @@ pub fn validate_v2_route_snapshot(
     let n_slots = meta.n_slots as usize;
     let m_total = meta.m_total();
 
-    // 1. Check array lengths.
     if snap.row_map.len() != m_total {
-        return Err(format!(
-            "row_map length {} != expected M_total={m_total}",
-            snap.row_map.len()
-        ));
+        return Err(format!("row_map length {} != expected M_total={m_total}", snap.row_map.len()));
     }
     if snap.slot_map.len() != 4 * k * t {
         return Err(format!(
@@ -777,13 +803,9 @@ pub fn validate_v2_route_snapshot(
         ));
     }
 
-    // 2. Validate optional histogram (`i32 [E, G]`) against physical ID counts.
     let hist_groups = if let Some(hist) = &snap.hist {
         if hist.is_empty() || hist.len() % e_cnt != 0 {
-            return Err(format!(
-                "hist length {} is not a positive multiple of E={e_cnt}",
-                hist.len()
-            ));
+            return Err(format!("hist length {} is not a positive multiple of E={e_cnt}", hist.len()));
         }
         let g_cnt = hist.len() / e_cnt;
         let mut sum_e = vec![0u64; e_cnt];
@@ -809,7 +831,6 @@ pub fn validate_v2_route_snapshot(
         None
     };
 
-    // 3. Validate slot_meta contiguity, bounds, expert order, totals, and CPU match.
     let mut seen_empty = false;
     let mut occupied_slots = 0u32;
     let mut total_used = 0u64;
@@ -868,10 +889,33 @@ pub fn validate_v2_route_snapshot(
             slot_e_actual[s] = e;
             slot_used_actual[s] = used;
         }
-        if e != recon.slot_expert[s] || slot_used_actual[s] != recon.slot_used[s] {
+
+        let want = &recon.slot_meta[base..base + 4];
+        if snap.slot_meta[base] != want[0] {
             return Err(format!(
-                "slot_meta[{s}] (e={e}, used={}) != CPU reconstruction (e={}, used={})",
-                slot_used_actual[s], recon.slot_expert[s], recon.slot_used[s]
+                "slot_meta[{s}] word 0 (expert) = {} != expected {}",
+                snap.slot_meta[base], want[0]
+            ));
+        }
+        if snap.slot_meta[base + 1] != want[1] {
+            return Err(format!(
+                "slot_meta[{s}] word 1 (w1_tile_base) = {} != expected {}",
+                snap.slot_meta[base + 1],
+                want[1]
+            ));
+        }
+        if snap.slot_meta[base + 2] != want[2] {
+            return Err(format!(
+                "slot_meta[{s}] word 2 (l_live4/tiles_w1/uhi) = 0x{:08x} != expected 0x{:08x}",
+                snap.slot_meta[base + 2] as u32,
+                want[2] as u32
+            ));
+        }
+        if snap.slot_meta[base + 3] != want[3] {
+            return Err(format!(
+                "slot_meta[{s}] word 3 (p_base_w2/used) = 0x{:08x} != expected 0x{:08x}",
+                snap.slot_meta[base + 3] as u32,
+                want[3] as u32
             ));
         }
     }
@@ -891,7 +935,6 @@ pub fn validate_v2_route_snapshot(
         }
     }
 
-    // 4. Validate slot_map <-> row_map bijection and CPU reconstruction match.
     let mut visited_rg = vec![false; m_total];
     let mut visited_count = 0u64;
     let y_vecs_per_row = (meta.d_lat / 64) as i32;
@@ -980,14 +1023,9 @@ pub fn validate_v2_route_snapshot(
         }
     }
 
-    // 5. Validate optional sorted router weights.
     if let Some(got_rw) = &snap.rw_sorted {
         if got_rw.len() != k * t {
-            return Err(format!(
-                "rw_sorted length {} != expected K*T={}",
-                got_rw.len(),
-                k * t
-            ));
+            return Err(format!("rw_sorted length {} != expected K*T={}", got_rw.len(), k * t));
         }
         for (i, &v) in got_rw.iter().enumerate() {
             if !v.is_finite() {
@@ -1007,7 +1045,6 @@ pub fn validate_v2_route_snapshot(
         }
     }
 
-    // 6. Validate compact route words when present or required.
     match (meta.dispatch_mode, &snap.route_words, &recon.route_words) {
         (RouteDispatchMode::Compact, None, _) => {
             return Err("compact dispatch snapshot is missing route_words".into());
@@ -1017,11 +1054,7 @@ pub fn validate_v2_route_snapshot(
         }
         (RouteDispatchMode::Compact, Some(got), Some(want)) => {
             if got.len() != want.len() {
-                return Err(format!(
-                    "route_words length {} != expected {}",
-                    got.len(),
-                    want.len()
-                ));
+                return Err(format!("route_words length {} != expected {}", got.len(), want.len()));
             }
             for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
                 if g != w {
@@ -1034,7 +1067,6 @@ pub fn validate_v2_route_snapshot(
         _ => {}
     }
 
-    // 7. Compute census metrics.
     let (distinct_u, max_eu, max_cu, s32_u, s64_u) = summarize_counts(&recon.counts_useful);
     let (distinct_p, max_ep, max_cp, s32_p, s64_p) = summarize_counts(&recon.counts_physical);
     let total_useful_routes = (meta.valid_rows as u64) * (meta.top_k as u64);
@@ -1130,37 +1162,45 @@ fn summarize_counts(counts: &[u32]) -> (u32, u32, u32, u32, u32) {
     (distinct, max_e, max_c, s32, s64)
 }
 
+fn push_meta_fields(o: &mut String, m: &V2RouteMeta, plan_digest: &str) {
+    push_kv_u64(o, "schema_version", u64::from(m.schema_version), true);
+    push_kv_str(o, "plan_digest", plan_digest);
+    push_kv_u64(o, "block_idx", m.block_idx as u64, false);
+    o.push_str(",\"checkpoint_layer\":");
+    match m.checkpoint_layer {
+        Some(l) => {
+            let _ = write!(o, "{l}");
+        }
+        None => o.push_str("null"),
+    }
+    push_kv_u64(o, "rows", u64::from(m.rows), false);
+    push_kv_u64(o, "valid_rows", u64::from(m.valid_rows), false);
+    push_kv_u64(o, "num_experts", u64::from(m.num_experts), false);
+    push_kv_u64(o, "top_k", u64::from(m.top_k), false);
+    push_kv_u64(o, "slot_rows", u64::from(m.slot_rows), false);
+    push_kv_u64(o, "n_slots", u64::from(m.n_slots), false);
+    push_kv_u64(o, "w_exp", u64::from(m.w_exp), false);
+    push_kv_u64(o, "d_lat", u64::from(m.d_lat), false);
+    push_kv_u64(o, "d_exp_orig", u64::from(m.d_exp_orig), false);
+    push_kv_u64(o, "d_exp_live", u64::from(m.d_exp_live), false);
+    push_kv_str(o, "dispatch_mode", m.dispatch_mode.as_str());
+    push_kv_str(o, "route_source", m.route_source.as_str());
+    push_kv_str(o, "input_source", &m.input_source);
+    push_kv_u64(o, "ref_rows_available", u64::from(m.ref_rows_available), false);
+    push_kv_str(o, "checkpoint_digest", &m.checkpoint_digest);
+    push_kv_str(o, "input_bi_sha256", &m.input_bi_sha256);
+    push_kv_str(o, "input_mx_sha256", &m.input_mx_sha256);
+    push_kv_str(o, "output_sha256", &m.output_sha256);
+    push_kv_str(o, "experiment", &m.experiment);
+    push_kv_str(o, "build", &m.build);
+}
+
 impl V2RouteCensus {
     /// Serializes this census record as a single compact JSON line.
     pub fn to_json_line(&self) -> String {
         let mut o = String::with_capacity(2048);
-        let m = &self.meta;
         o.push('{');
-        push_kv_u64(&mut o, "schema_version", u64::from(m.schema_version), true);
-        push_kv_str(&mut o, "plan_digest", &self.plan_digest);
-        push_kv_u64(&mut o, "block_idx", m.block_idx as u64, false);
-        o.push_str(",\"checkpoint_layer\":");
-        match m.checkpoint_layer {
-            Some(l) => {
-                let _ = write!(&mut o, "{l}");
-            }
-            None => o.push_str("null"),
-        }
-        push_kv_u64(&mut o, "rows", u64::from(m.rows), false);
-        push_kv_u64(&mut o, "valid_rows", u64::from(m.valid_rows), false);
-        push_kv_u64(&mut o, "num_experts", u64::from(m.num_experts), false);
-        push_kv_u64(&mut o, "top_k", u64::from(m.top_k), false);
-        push_kv_u64(&mut o, "slot_rows", u64::from(m.slot_rows), false);
-        push_kv_u64(&mut o, "n_slots", u64::from(m.n_slots), false);
-        push_kv_u64(&mut o, "w_exp", u64::from(m.w_exp), false);
-        push_kv_u64(&mut o, "d_lat", u64::from(m.d_lat), false);
-        push_kv_u64(&mut o, "d_exp_orig", u64::from(m.d_exp_orig), false);
-        push_kv_u64(&mut o, "d_exp_live", u64::from(m.d_exp_live), false);
-        push_kv_str(&mut o, "dispatch_mode", m.dispatch_mode.as_str());
-        push_kv_str(&mut o, "route_source", m.route_source.as_str());
-        push_kv_str(&mut o, "input_source", &m.input_source);
-        push_kv_str(&mut o, "experiment", &m.experiment);
-        push_kv_str(&mut o, "build", &m.build);
+        push_meta_fields(&mut o, &self.meta, &self.plan_digest);
         push_kv_u64(&mut o, "total_useful_routes", self.total_useful_routes, false);
         push_kv_u64(&mut o, "total_physical_routes", self.total_physical_routes, false);
         push_kv_u64(&mut o, "masked_routes", self.masked_routes, false);
@@ -1219,36 +1259,11 @@ impl V2RouteCensus {
 pub fn dump_snapshot_to_json(snap: &V2RouteSnapshot) -> Result<String, String> {
     snap.meta.validate_bounds()?;
     let digest = snapshot_digest_hex(snap);
-    let m = &snap.meta;
     let mut o = String::with_capacity(4096 + snap.slot_map.len() * 6);
     o.push('{');
-    push_kv_u64(&mut o, "schema_version", u64::from(m.schema_version), true);
-    push_kv_str(&mut o, "plan_digest", &digest);
-    push_kv_u64(&mut o, "block_idx", m.block_idx as u64, false);
-    o.push_str(",\"checkpoint_layer\":");
-    match m.checkpoint_layer {
-        Some(l) => {
-            let _ = write!(&mut o, "{l}");
-        }
-        None => o.push_str("null"),
-    }
-    push_kv_u64(&mut o, "rows", u64::from(m.rows), false);
-    push_kv_u64(&mut o, "valid_rows", u64::from(m.valid_rows), false);
-    push_kv_u64(&mut o, "num_experts", u64::from(m.num_experts), false);
-    push_kv_u64(&mut o, "top_k", u64::from(m.top_k), false);
-    push_kv_u64(&mut o, "slot_rows", u64::from(m.slot_rows), false);
-    push_kv_u64(&mut o, "n_slots", u64::from(m.n_slots), false);
-    push_kv_u64(&mut o, "w_exp", u64::from(m.w_exp), false);
-    push_kv_u64(&mut o, "d_lat", u64::from(m.d_lat), false);
-    push_kv_u64(&mut o, "d_exp_orig", u64::from(m.d_exp_orig), false);
-    push_kv_u64(&mut o, "d_exp_live", u64::from(m.d_exp_live), false);
-    push_kv_str(&mut o, "dispatch_mode", m.dispatch_mode.as_str());
-    push_kv_str(&mut o, "route_source", m.route_source.as_str());
-    push_kv_str(&mut o, "input_source", &m.input_source);
-    push_kv_str(&mut o, "experiment", &m.experiment);
-    push_kv_str(&mut o, "build", &m.build);
+    push_meta_fields(&mut o, &snap.meta, &digest);
     o.push_str(",\"compact\":");
-    match m.compact {
+    match snap.meta.compact {
         None => o.push_str("null"),
         Some(c) => {
             let _ = write!(
@@ -1258,6 +1273,8 @@ pub fn dump_snapshot_to_json(snap: &V2RouteSnapshot) -> Result<String, String> {
             );
         }
     }
+    o.push_str(",\"exp_meta\":");
+    push_i32_array(&mut o, &snap.exp_meta);
     o.push_str(",\"ids\":");
     push_i32_array(&mut o, &snap.ids);
     o.push_str(",\"rw_in_bits\":");
@@ -1300,6 +1317,9 @@ pub fn parse_and_validate_dump_json(text: &str) -> Result<(V2RouteSnapshot, V2Ro
         ));
     }
     let want_digest = req_str(&val, "plan_digest")?;
+    if !is_sha256_hex(&want_digest) {
+        return Err(format!("invalid plan_digest format {want_digest:?}"));
+    }
     let compact = match val.get("compact") {
         None | Some(JsonValue::Null) => None,
         Some(c) => Some(RouteCompactLayout {
@@ -1332,12 +1352,18 @@ pub fn parse_and_validate_dump_json(text: &str) -> Result<(V2RouteSnapshot, V2Ro
         dispatch_mode: RouteDispatchMode::parse(&req_str(&val, "dispatch_mode")?)?,
         route_source: RouteSource::parse(&req_str(&val, "route_source")?)?,
         compact,
-        input_source: opt_str(&val, "input_source").unwrap_or_default(),
+        input_source: req_str(&val, "input_source")?,
+        ref_rows_available: req_u32(&val, "ref_rows_available")?,
+        checkpoint_digest: req_str(&val, "checkpoint_digest")?,
+        input_bi_sha256: req_str(&val, "input_bi_sha256")?,
+        input_mx_sha256: req_str(&val, "input_mx_sha256")?,
+        output_sha256: req_str(&val, "output_sha256")?,
         experiment: opt_str(&val, "experiment").unwrap_or_default(),
         build: opt_str(&val, "build").unwrap_or_default(),
     };
     let snap = V2RouteSnapshot {
         meta,
+        exp_meta: req_i32_vec(&val, "exp_meta")?,
         ids: req_i32_vec(&val, "ids")?,
         rw_in: opt_f32_bits_vec(&val, "rw_in_bits")?,
         rw_sorted: opt_f32_bits_vec(&val, "rw_sorted_bits")?,
@@ -1364,10 +1390,16 @@ pub fn load_and_validate_dump_file(path: &Path) -> Result<(V2RouteSnapshot, V2Ro
     parse_and_validate_dump_json(&text)
 }
 
-/// Writes a route dump JSON file to disk.
-pub fn write_dump_file(path: &Path, snap: &V2RouteSnapshot) -> Result<(), String> {
+/// Writes a route dump JSON file without overwriting any existing file.
+pub fn write_dump_file_new(path: &Path, snap: &V2RouteSnapshot) -> Result<(), String> {
     let json = dump_snapshot_to_json(snap)?;
-    fs::write(path, json).map_err(|e| format!("write route dump {}: {e}", path.display()))
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("create route dump {} (refusing overwrite): {e}", path.display()))?;
+    f.write_all(json.as_bytes())
+        .map_err(|e| format!("write route dump {}: {e}", path.display()))
 }
 
 /// Parsed options for `--nc-direct-check v2-route-census:<spec>`.
@@ -1394,7 +1426,7 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
     let mut rows: Option<Vec<u32>> = None;
     let mut slot_h = 32u32;
     let mut dispatch = RouteDispatchMode::Static;
-    let mut mode = RouteCaptureMode::Full;
+    let mut mode: Option<RouteCaptureMode> = None;
     let mut replay_path = None;
     let mut out_dir = None;
     let mut experiment = String::new();
@@ -1458,7 +1490,7 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
                     slot_h = h;
                 }
                 "dispatch" => dispatch = RouteDispatchMode::parse(v)?,
-                "mode" => mode = RouteCaptureMode::parse(v)?,
+                "mode" => mode = Some(RouteCaptureMode::parse(v)?),
                 "replay" => replay_path = Some(PathBuf::from(v)),
                 "out" => out_dir = Some(PathBuf::from(v)),
                 "experiment" => experiment = v.to_string(),
@@ -1477,6 +1509,16 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
         }
     }
 
+    let mode = match (mode, &out_dir) {
+        (Some(RouteCaptureMode::Full), None) => {
+            return Err(
+                "mode=full requires out=<dir> so route dumps are not discarded; pass mode=counts to omit dump files".into(),
+            );
+        }
+        (Some(m), _) => m,
+        (None, Some(_)) => RouteCaptureMode::Full,
+        (None, None) => RouteCaptureMode::Counts,
+    };
     let blocks = blocks.unwrap_or_else(|| vec![11, 12, 13, 17, 27, 30]);
     let rows = rows.unwrap_or_else(|| {
         if slot_h >= 64 {
@@ -1488,9 +1530,7 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
     let max_t = if slot_h >= 64 { 8192u32 } else { 4096u32 };
     for &t in &rows {
         if t > max_t {
-            return Err(format!(
-                "rows={t} exceeds limit {max_t} for slot_h={slot_h}"
-            ));
+            return Err(format!("rows={t} exceeds limit {max_t} for slot_h={slot_h}"));
         }
         if let Some(vr) = valid_rows {
             if vr > t {
@@ -1498,8 +1538,13 @@ pub fn parse_route_census_cli_spec(spec: &str) -> Result<RouteCensusCliSpec, Str
             }
         }
     }
-    if replay_path.is_some() && blocks.len() != 1 {
-        return Err("replay mode requires exactly one block in blocks=<idx>".into());
+    if replay_path.is_some() {
+        if blocks.len() != 1 {
+            return Err("replay mode requires exactly one block in blocks=<idx>".into());
+        }
+        if rows.len() != 1 {
+            return Err("replay mode requires exactly one row count in rows=<T>".into());
+        }
     }
     Ok(RouteCensusCliSpec {
         flash_dir,
@@ -1585,9 +1630,7 @@ fn push_f32_bits_array(o: &mut String, xs: &[f32]) {
 }
 
 fn req_u32(obj: &JsonValue, key: &str) -> Result<u32, String> {
-    let v = obj
-        .get(key)
-        .ok_or_else(|| format!("missing field {key:?}"))?;
+    let v = obj.get(key).ok_or_else(|| format!("missing field {key:?}"))?;
     let n = v
         .as_u64()
         .ok_or_else(|| format!("field {key:?} must be non-negative integer"))?;
@@ -1595,9 +1638,7 @@ fn req_u32(obj: &JsonValue, key: &str) -> Result<u32, String> {
 }
 
 fn req_usize(obj: &JsonValue, key: &str) -> Result<usize, String> {
-    let v = obj
-        .get(key)
-        .ok_or_else(|| format!("missing field {key:?}"))?;
+    let v = obj.get(key).ok_or_else(|| format!("missing field {key:?}"))?;
     let n = v
         .as_u64()
         .ok_or_else(|| format!("field {key:?} must be non-negative integer"))?;
@@ -1607,12 +1648,12 @@ fn req_usize(obj: &JsonValue, key: &str) -> Result<usize, String> {
 fn req_str(obj: &JsonValue, key: &str) -> Result<String, String> {
     obj.get(key)
         .and_then(JsonValue::as_str)
-        .map(ToOwned::to_owned)
+        .map(|s| s.to_owned())
         .ok_or_else(|| format!("missing or non-string field {key:?}"))
 }
 
 fn opt_str(obj: &JsonValue, key: &str) -> Option<String> {
-    obj.get(key).and_then(JsonValue::as_str).map(ToOwned::to_owned)
+    obj.get(key).and_then(JsonValue::as_str).map(|s| s.to_owned())
 }
 
 fn req_i32_vec(obj: &JsonValue, key: &str) -> Result<Vec<i32>, String> {
@@ -1622,9 +1663,7 @@ fn req_i32_vec(obj: &JsonValue, key: &str) -> Result<Vec<i32>, String> {
         .ok_or_else(|| format!("missing or non-array field {key:?}"))?;
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
-        let n = item
-            .as_i64()
-            .ok_or_else(|| format!("{key}[{i}] must be integer"))?;
+        let n = item.as_i64().ok_or_else(|| format!("{key}[{i}] must be integer"))?;
         out.push(i32::try_from(n).map_err(|_| format!("{key}[{i}] overflows i32"))?);
     }
     Ok(out)
@@ -1664,6 +1703,18 @@ fn opt_f32_bits_vec(obj: &JsonValue, key: &str) -> Result<Option<Vec<f32>>, Stri
 mod tests {
     use super::*;
 
+    fn test_exp_meta(num_experts: usize) -> Vec<i32> {
+        let mut exp_meta = Vec::with_capacity(4 * num_experts);
+        for e in 0..num_experts {
+            let tbase = (e * 2) as i32;
+            let tw1 = 2i32;
+            let p_hi = (((e * 10) as u32) << 1) | ((e as u32) & 1);
+            let l_live4 = 512i32;
+            exp_meta.extend_from_slice(&[tbase, tw1, p_hi as i32, l_live4]);
+        }
+        exp_meta
+    }
+
     fn make_meta(rows: u32, valid_rows: u32, slot_rows: u32, dispatch_mode: RouteDispatchMode) -> V2RouteMeta {
         let num_experts = 64u32;
         let top_k = 4u32;
@@ -1696,6 +1747,11 @@ mod tests {
             route_source: RouteSource::Routed,
             compact,
             input_source: "unit_test".into(),
+            ref_rows_available: rows,
+            checkpoint_digest: sha256_bytes_hex(b"ckpt"),
+            input_bi_sha256: sha256_bytes_hex(b"bi"),
+            input_mx_sha256: sha256_bytes_hex(b"mx"),
+            output_sha256: sha256_bytes_hex(b"out"),
             experiment: "t7".into(),
             build: "host".into(),
         }
@@ -1707,18 +1763,8 @@ mod tests {
         rw_in: Vec<f32>,
         hist_groups: Option<usize>,
     ) -> V2RouteSnapshot {
-        let recon = reconstruct_v2_route_plan(&meta, &ids, Some(&rw_in)).unwrap();
-        let n_slots = meta.n_slots as usize;
-        let mut slot_meta = vec![0i32; 4 * n_slots];
-        for s in 0..n_slots {
-            let e = recon.slot_expert[s];
-            slot_meta[s * 4] = e;
-            if e >= 0 {
-                slot_meta[s * 4 + 1] = e * 2;
-                slot_meta[s * 4 + 2] = 0x0010_0004;
-                slot_meta[s * 4 + 3] = ((e * 10) << 7) | (recon.slot_used[s] as i32);
-            }
-        }
+        let exp_meta = test_exp_meta(meta.num_experts as usize);
+        let recon = reconstruct_v2_route_plan(&meta, &exp_meta, &ids, Some(&rw_in)).unwrap();
         let row_map = recon.row_map.into_iter().map(|v| v.unwrap_or(-1)).collect();
         let hist = hist_groups.map(|g_cnt| {
             let e_cnt = meta.num_experts as usize;
@@ -1739,13 +1785,14 @@ mod tests {
         });
         V2RouteSnapshot {
             meta,
+            exp_meta,
             ids,
             rw_in: Some(rw_in),
             rw_sorted: recon.rw_sorted,
             hist,
             row_map,
             slot_map: recon.slot_map,
-            slot_meta,
+            slot_meta: recon.slot_meta,
             route_words: recon.route_words,
         }
     }
@@ -1787,7 +1834,6 @@ mod tests {
         let meta = make_meta(96, 80, 32, RouteDispatchMode::Compact);
         let mut ids = Vec::with_capacity(96 * 4);
         for row in 0..96 {
-            // Force experts 0, 1, 2, 3 on every row so expert 0 occupies ceil(96/32)=3 slots (duplicate wave pair).
             if row % 2 == 0 {
                 ids.extend_from_slice(&[3, 1, 0, 2]);
             } else {
@@ -1795,12 +1841,11 @@ mod tests {
             }
         }
         let rw: Vec<f32> = (0..ids.len()).map(|i| 0.25 + (i % 7) as f32 * 0.05).collect();
-        let snap = build_valid_snapshot(meta.clone(), ids, rw, Some(6));
+        let snap = build_valid_snapshot(meta, ids, rw, Some(6));
 
-        // d_lat = 256 -> 2 groups, E = 64
         let mut ovf_idx = vec![0i32; 2 * 2 * 64];
-        ovf_idx[(0 * 2 + 1) * 2 + 1] = 5; // expert 0, group 1 has 5 overflow entries
-        ovf_idx[(2 * 2 + 0) * 2 + 1] = 3; // expert 2, group 0 has 3 overflow entries
+        ovf_idx[(0 * 2 + 1) * 2 + 1] = 5;
+        ovf_idx[(2 * 2 + 0) * 2 + 1] = 3;
 
         let census = validate_v2_route_snapshot(&snap, Some(&ovf_idx)).expect("3-pass valid");
         assert_eq!(census.hist_groups, Some(6));
@@ -1818,68 +1863,110 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_data_cases() {
+    fn rejects_bad_data_cases_and_every_slot_meta_word() {
         let meta = make_meta(16, 16, 16, RouteDispatchMode::Compact);
-        let ids: Vec<i32> = (0..16).flat_map(|r| [r % 64, (r + 1) % 64, (r + 2) % 64, (r + 3) % 64]).collect();
+        let ids: Vec<i32> = (0..16)
+            .flat_map(|r| [r % 64, (r + 1) % 64, (r + 2) % 64, (r + 3) % 64])
+            .collect();
         let rw: Vec<f32> = (0..ids.len()).map(|i| 0.1 + i as f32 * 0.001).collect();
-        let good = build_valid_snapshot(meta.clone(), ids, rw, Some(4));
+        let good = build_valid_snapshot(meta, ids, rw, Some(4));
 
-        // 1. Unknown schema version
+        // Unknown schema version
         let mut bad = good.clone();
         bad.meta.schema_version = 99;
         assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("schema_version"));
 
-        // 2. Duplicate winner inside one row
+        // Duplicate winner inside one row
         let mut bad = good.clone();
         bad.ids[1] = bad.ids[0];
         assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("duplicate winner"));
 
-        // 3. Out-of-bounds expert ID
+        // Out-of-bounds expert ID
         let mut bad = good.clone();
         bad.ids[2] = 64;
         assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("out of range"));
 
-        // 4. Bad histogram sum
+        // Bad histogram sum & negative value
         let mut bad = good.clone();
         bad.hist.as_mut().unwrap()[0] += 1;
         assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("hist sum"));
-
-        // 5. Negative histogram value
         let mut bad = good.clone();
         bad.hist.as_mut().unwrap()[0] = -1;
         assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("negative"));
 
-        // 6. Broken row_map inverse
+        // Broken row_map inverse
         let mut bad = good.clone();
         let first_rg = bad.slot_map[2] as usize;
         bad.row_map[first_rg] = 15;
         assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("row_map"));
 
-        // 7. Non-empty payload on empty slot
+        // Non-empty payload on empty slot
         let mut bad = good.clone();
         let last = (bad.meta.n_slots as usize - 1) * 4;
         assert_eq!(bad.slot_meta[last], -1);
         bad.slot_meta[last + 1] = 1;
         assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("empty slot_meta"));
 
-        // 8. Corrupted sorted weight
+        // Corrupt slot_meta word 1 (w1_tile_base)
+        let mut bad = good.clone();
+        bad.slot_meta[1] += 1;
+        assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("w1_tile_base"));
+
+        // Corrupt slot_meta word 2 (l_live4/tiles_w1/uhi)
+        let mut bad = good.clone();
+        bad.slot_meta[2] ^= 1;
+        assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("word 2"));
+
+        // Corrupt slot_meta word 3 high bits (p_base_w2)
+        let mut bad = good.clone();
+        bad.slot_meta[3] ^= 1 << 7;
+        assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("p_base_w2"));
+
+        // Corrupted sorted weight & compact route word
         let mut bad = good.clone();
         bad.rw_sorted.as_mut().unwrap()[0] += 1.0;
         assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("rw_sorted"));
-
-        // 9. Corrupted compact route word
         let mut bad = good.clone();
         bad.route_words.as_mut().unwrap()[0] ^= 1;
         assert!(validate_v2_route_snapshot(&bad, None).unwrap_err().contains("route_words"));
 
-        // 10. Tampered JSON digest
+        // Every metadata identity field is covered by plan_digest
         let good_json = dump_snapshot_to_json(&good).unwrap();
-        let tampered = good_json.replacen("\"rows\":16", "\"rows\":16,\"extra\":0", 1);
-        assert!(parse_and_validate_dump_json(&tampered).is_ok());
-        let bad_digest = good_json.replacen("\"valid_rows\":16", "\"valid_rows\":15", 1);
-        assert!(parse_and_validate_dump_json(&bad_digest).unwrap_err().contains("plan_digest mismatch"));
-
-        // 11. Unknown schema version in JSON
+        for (old, new) in [
+            ("\"valid_rows\":16", "\"valid_rows\":15"),
+            ("\"input_source\":\"unit_test\"", "\"input_source\":\"other\""),
+            ("\"experiment\":\"t7\"", "\"experiment\":\"t8\""),
+            ("\"build\":\"host\"", "\"build\":\"other\""),
+            ("\"ref_rows_available\":16", "\"ref_rows_available\":8"),
+        ] {
+            let tampered = good_json.replacen(old, new, 1);
+            assert!(
+                parse_and_validate_dump_json(&tampered)
+                    .unwrap_err()
+                    .contains("plan_digest mismatch"),
+                "tampering {old} must fail digest check"
+            );
+        }
+        let alt_hash = sha256_bytes_hex(b"other");
+        for field in ["checkpoint_digest", "input_bi_sha256", "input_mx_sha256", "output_sha256"] {
+            let old = match field {
+                "checkpoint_digest" => &good.meta.checkpoint_digest,
+                "input_bi_sha256" => &good.meta.input_bi_sha256,
+                "input_mx_sha256" => &good.meta.input_mx_sha256,
+                _ => &good.meta.output_sha256,
+            };
+            let tampered = good_json.replacen(
+                &format!("\"{field}\":\"{old}\""),
+                &format!("\"{field}\":\"{alt_hash}\""),
+                1,
+            );
+            assert!(
+                parse_and_validate_dump_json(&tampered)
+                    .unwrap_err()
+                    .contains("plan_digest mismatch"),
+                "tampering {field} must fail digest check"
+            );
+        }
         let bad_ver = good_json.replacen("\"schema_version\":1", "\"schema_version\":2", 1);
         assert!(parse_and_validate_dump_json(&bad_ver).unwrap_err().contains("schema_version"));
     }
@@ -1897,11 +1984,18 @@ mod tests {
         assert_eq!(ok.mode, RouteCaptureMode::Full);
         assert_eq!(ok.experiment, "e21");
 
+        // Default mode adapts to presence of out=
+        assert_eq!(parse_route_census_cli_spec("blocks=13,rows=1024").unwrap().mode, RouteCaptureMode::Counts);
+        assert_eq!(parse_route_census_cli_spec("blocks=13,rows=1024,out=/o").unwrap().mode, RouteCaptureMode::Full);
+
+        assert!(parse_route_census_cli_spec("mode=full,blocks=13,rows=1024").unwrap_err().contains("requires out="));
         assert!(parse_route_census_cli_spec("bogus=1").unwrap_err().contains("unknown"));
         assert!(parse_route_census_cli_spec("slot_h=128").unwrap_err().contains("unsupported slot_h"));
         assert!(parse_route_census_cli_spec("slot_h=32,rows=8192").unwrap_err().contains("exceeds limit"));
         assert!(parse_route_census_cli_spec("dispatch=auto").unwrap_err().contains("invalid dispatch"));
         assert!(parse_route_census_cli_spec("slot_h=32,slot_h=64").unwrap_err().contains("duplicate key"));
-        assert!(parse_route_census_cli_spec("replay=/tmp/r.json,blocks=11;13").unwrap_err().contains("exactly one block"));
+        assert!(parse_route_census_cli_spec("replay=/tmp/r.json,blocks=11;13,rows=1024").unwrap_err().contains("exactly one block"));
+        assert!(parse_route_census_cli_spec("replay=/tmp/r.json,blocks=13,rows=1;4").unwrap_err().contains("exactly one row"));
+        assert!(parse_route_census_cli_spec("replay=/tmp/r.json,blocks=13").unwrap_err().contains("exactly one row"));
     }
 }

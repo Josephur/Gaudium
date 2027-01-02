@@ -1977,8 +1977,8 @@ Generate options:
                         v2-route-census:<spec> captures, validates and optionally
                         replays drained V2 routing tables (one card; keys: flash,
                         ref, blocks, rows, slot_h, dispatch, mode, replay, out,
-                        experiment, valid_rows; forced replay requires BF16
-                        latent/shared and packed V2 weights).
+                        experiment, valid_rows; forced replay reuses the V2
+                        schedule without running the router).
   --q3-direct-batch     Run standalone Qwen3 / Qwen3.8 Direct-SCAL batched generation.
   --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.
                         Both require --model <dir>, --kernels <dir> and --h6 <file>.
